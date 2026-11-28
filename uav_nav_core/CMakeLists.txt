@@ -26,6 +26,7 @@ add_library(${PROJECT_NAME} SHARED
   src/occupancy_map.cpp
   src/polyline.cpp
   src/voxel_map.cpp
+  src/voxel_map_update.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -58,6 +59,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_occupancy_map ${PROJECT_NAME})
   ament_add_gtest(test_polyline test/test_polyline.cpp)
   target_link_libraries(test_polyline ${PROJECT_NAME})
+  ament_add_gtest(test_voxel_map_update test/test_voxel_map_update.cpp)
+  target_link_libraries(test_voxel_map_update ${PROJECT_NAME})
   ament_add_gtest(test_voxel_map test/test_voxel_map.cpp SKIP_LINKING_MAIN_LIBRARIES)
   target_link_libraries(test_voxel_map ${PROJECT_NAME} gtest)
 endif()
