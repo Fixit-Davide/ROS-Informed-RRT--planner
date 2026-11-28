@@ -19,6 +19,9 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::string>("topics.cloud", "/lidar/points");
   declare_parameter<std::string>("topics.map", "voxel_map");
+  declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
+  declare_parameter<double>("updates.keyframe_period", 5.0);
+  declare_parameter<std::string>("map_file", "");
   declare_parameter<double>("resolution", 0.2);
   declare_parameter<double>("max_range", 15.0);
   declare_parameter<double>("min_z", 0.3);
@@ -41,6 +44,9 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   map_frame_ = get_parameter("map_frame").as_string();
   cloud_topic_ = get_parameter("topics.cloud").as_string();
   map_topic_ = get_parameter("topics.map").as_string();
+  updates_topic_ = get_parameter("topics.map_updates").as_string();
+  keyframe_period_ = get_parameter("updates.keyframe_period").as_double();
+  map_file_ = get_parameter("map_file").as_string();
   map_options_.resolution = get_parameter("resolution").as_double();
   map_options_.max_range = get_parameter("max_range").as_double();
   map_options_.min_z = get_parameter("min_z").as_double();
@@ -61,7 +67,20 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   }
 
   map_ = std::make_unique<uav_nav_core::OccupancyMap>(map_options_);
+  if (!map_file_.empty()) {
+    try {
+      map_->load(map_file_);
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Cannot load map_file: %s", e.what());
+      map_.reset();
+      return CallbackReturn::FAILURE;
+    }
+  }
   last_snapshot_ = map_->snapshot();
+  if (!map_file_.empty()) {
+    RCLCPP_INFO(
+      get_logger(), "Loaded %s: %zu occupied voxels", map_file_.c_str(), last_snapshot_->size());
+  }
 
   // A plain rclcpp publisher: LifecyclePublisher has no type-adapted publish(unique_ptr).
   // publishMap() only runs while active.
@@ -69,6 +88,16 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
     *this, map_topic_, uav_nav_core::voxelMapQoS());
   marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "~/occupied_voxels", rclcpp::QoS(1).transient_local());
+  updates_pub_ = create_publisher<uav_nav_msgs::msg::VoxelMapUpdate>(
+    updates_topic_, uav_nav_core::voxelMapUpdateQoS());
+  save_srv_ = create_service<uav_nav_msgs::srv::SaveMap>(
+    "~/save_map",
+    [this](const std::shared_ptr<uav_nav_msgs::srv::SaveMap::Request> req,
+    std::shared_ptr<uav_nav_msgs::srv::SaveMap::Response> res) {saveMap(req, res);});
+  load_srv_ = create_service<uav_nav_msgs::srv::LoadMap>(
+    "~/load_map",
+    [this](const std::shared_ptr<uav_nav_msgs::srv::LoadMap::Request> req,
+    std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res) {loadMap(req, res);});
   reset_srv_ = create_service<std_srvs::srv::Empty>(
     "~/reset_map",
     [this](const std::shared_ptr<std_srvs::srv::Empty::Request>,
@@ -91,6 +120,7 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
 MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &)
 {
   marker_pub_->on_activate();
+  updates_pub_->on_activate();
   active_ = true;
   // Scans are held back until map_frame -> cloud frame is known at their stamp.
   cloud_sub_ = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
@@ -105,11 +135,16 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
     // Without scans (lidar off, map just reset) subscribers still get a map regularly.
     republish_timer_ = create_wall_timer(
       std::chrono::duration<double>(republish_period_), [this]() {
-        if (!published_since_tick_) {publishMap(now());}
+        if (!published_since_tick_) {publishMap(now(), true);}
         published_since_tick_ = false;
       });
   }
-  publishMap(now());
+  if (keyframe_period_ > 0.0) {
+    // Lets late subscribers of the updates (and recordings) start from a whole map.
+    keyframe_timer_ = create_wall_timer(
+      std::chrono::duration<double>(keyframe_period_), [this]() {publishUpdate(now(), true);});
+  }
+  publishMap(now(), true);
   return CallbackReturn::SUCCESS;
 }
 
@@ -117,9 +152,11 @@ MapServer::CallbackReturn MapServer::on_deactivate(const rclcpp_lifecycle::State
 {
   active_ = false;
   republish_timer_.reset();
+  keyframe_timer_.reset();
   cloud_filter_.reset();
   cloud_sub_.reset();
   marker_pub_->on_deactivate();
+  updates_pub_->on_deactivate();
   return CallbackReturn::SUCCESS;
 }
 
@@ -129,8 +166,12 @@ MapServer::CallbackReturn MapServer::on_cleanup(const rclcpp_lifecycle::State &)
   tf_listener_.reset();
   tf_buffer_.reset();
   reset_srv_.reset();
+  save_srv_.reset();
+  load_srv_.reset();
   marker_pub_.reset();
+  updates_pub_.reset();
   map_pub_.reset();
+  last_marker_snapshot_.reset();
   last_snapshot_.reset();
   map_.reset();
   last_marker_publish_.reset();
@@ -195,24 +236,61 @@ void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
   }
 }
 
-void MapServer::publishMap(const rclcpp::Time & stamp)
+void MapServer::publishMap(const rclcpp::Time & stamp, bool force)
 {
   if (!active_ || !map_) {return;}
-  last_snapshot_ = map_->snapshot();
-  auto msg = std::make_unique<uav_nav_core::VoxelMap>();
-  msg->header.frame_id = map_frame_;
-  msg->header.stamp = stamp;
-  msg->snapshot = last_snapshot_;
-  map_pub_->publish(std::move(msg));
-  published_since_tick_ = true;
+  // Incremental: only the chunks the last scans changed are rebuilt.
+  const auto snap = map_->snapshot(&delta_);
+  const bool changed = snap != last_snapshot_;
+  last_snapshot_ = snap;
+  if (changed || force) {
+    auto msg = std::make_unique<uav_nav_core::VoxelMap>();
+    msg->header.frame_id = map_frame_;
+    msg->header.stamp = stamp;
+    msg->snapshot = last_snapshot_;
+    map_pub_->publish(std::move(msg));
+    published_since_tick_ = true;
+  }
+  if (changed || keyframe_pending_) {publishUpdate(stamp, keyframe_pending_);}
 
   const auto t = now();
-  if (marker_period_ > 0.0 && marker_pub_->get_subscription_count() > 0 &&
+  const size_t marker_subs = marker_pub_->get_subscription_count();
+  if (marker_period_ > 0.0 && marker_subs > 0 &&
+    (last_snapshot_ != last_marker_snapshot_ || marker_subs > last_marker_subs_) &&
     (!last_marker_publish_ || (t - *last_marker_publish_).seconds() >= marker_period_))
   {
     last_marker_publish_ = t;
+    last_marker_snapshot_ = last_snapshot_;
     publishMarkers(*last_snapshot_, t);
   }
+  last_marker_subs_ = marker_subs;
+}
+
+void MapServer::publishUpdate(const rclcpp::Time & stamp, bool keyframe)
+{
+  if (!active_ || !updates_pub_ || !last_snapshot_) {return;}
+  const size_t subs = updates_pub_->get_subscription_count();
+  if (subs == 0) {
+    last_update_subs_ = 0;
+    return;
+  }
+  // A new subscriber knows nothing yet: give it the whole map.
+  keyframe = keyframe || keyframe_pending_ || subs > last_update_subs_;
+  last_update_subs_ = subs;
+  keyframe_pending_ = false;
+  uav_nav_msgs::msg::VoxelMapUpdate msg;
+  msg.header.frame_id = map_frame_;
+  msg.header.stamp = stamp;
+  msg.resolution = last_snapshot_->resolution();
+  msg.sequence = ++update_sequence_;
+  msg.keyframe = keyframe;
+  if (keyframe) {
+    uav_nav_core::toCells(last_snapshot_->voxels(), msg.added);
+  } else {
+    uav_nav_core::toCells(delta_.added, msg.added);
+    uav_nav_core::toCells(delta_.removed, msg.removed);
+  }
+  updates_pub_->publish(msg);
 }
 
 void MapServer::publishMarkers(
@@ -256,9 +334,71 @@ void MapServer::resetMap()
 {
   if (!map_) {return;}
   map_->reset();
+  std::string restored;
+  if (!map_file_.empty()) {
+    // Back to the known map, not to nothing.
+    try {
+      map_->load(map_file_);
+      restored = " to " + map_file_;
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR(get_logger(), "Cannot reload map_file, map left empty: %s", e.what());
+    }
+  }
   last_marker_publish_.reset();
-  publishMap(now());
-  RCLCPP_INFO(get_logger(), "Map reset");
+  keyframe_pending_ = true;
+  publishMap(now(), true);
+  RCLCPP_INFO(get_logger(), "Map reset%s", restored.c_str());
+}
+
+void MapServer::saveMap(
+  const std::shared_ptr<uav_nav_msgs::srv::SaveMap::Request> req,
+  std::shared_ptr<uav_nav_msgs::srv::SaveMap::Response> res)
+{
+  const std::string file = req->filename.empty() ? map_file_ : req->filename;
+  if (!map_ || file.empty()) {
+    res->success = false;
+    res->message = map_ ? "no filename given and no map_file set" : "map server not configured";
+    return;
+  }
+  try {
+    map_->save(file);
+    res->success = true;
+    res->message = "saved " + std::to_string(last_snapshot_ ? last_snapshot_->size() : 0) +
+      " occupied voxels (and the free space) to " + file;
+    RCLCPP_INFO(get_logger(), "Map %s", res->message.c_str());
+  } catch (const std::exception & e) {
+    res->success = false;
+    res->message = e.what();
+    RCLCPP_ERROR(get_logger(), "Cannot save the map: %s", e.what());
+  }
+}
+
+void MapServer::loadMap(
+  const std::shared_ptr<uav_nav_msgs::srv::LoadMap::Request> req,
+  std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res)
+{
+  const std::string file = req->filename.empty() ? map_file_ : req->filename;
+  if (!map_ || file.empty()) {
+    res->success = false;
+    res->message = map_ ? "no filename given and no map_file set" : "map server not configured";
+    return;
+  }
+  try {
+    map_->load(file);  // leaves the current map as it is if the file is unusable
+  } catch (const std::exception & e) {
+    res->success = false;
+    res->message = e.what();
+    RCLCPP_ERROR(get_logger(), "Cannot load the map: %s", e.what());
+    return;
+  }
+  keyframe_pending_ = true;
+  last_marker_publish_.reset();
+  publishMap(now(), true);
+  if (!active_) {last_snapshot_ = map_->snapshot();}
+  res->success = true;
+  res->occupied_voxels = last_snapshot_->size();
+  res->message = "loaded " + std::to_string(res->occupied_voxels) + " occupied voxels from " + file;
+  RCLCPP_INFO(get_logger(), "Map %s", res->message.c_str());
 }
 
 void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
@@ -285,6 +425,8 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   }
 
   stat.add("cloud topic", cloud_topic_);
+  if (!map_file_.empty()) {stat.add("map file", map_file_);}
+  if (updates_pub_) {stat.addf("update subscribers", "%zu", updates_pub_->get_subscription_count());}
   stat.addf("scan rate [Hz]", "%.1f", period > 0.0 ? diag_inserted_ / period : 0.0);
   stat.addf("scans dropped", "%zu", dropped);
   stat.addf("last scan age [s]", "%.2f", scan_age);

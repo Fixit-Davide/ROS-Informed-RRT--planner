@@ -40,7 +40,12 @@ map_server:
       min: 0.12
       max: 0.97
     exact_rays: true                  # false: Bresenham rays, ~20 % faster, slightly coarser
-    republish_period: 1.0             # [s] republish the map when no scan came in
+    republish_period: 1.0             # [s] republish the map when it did not change
+    updates:
+      keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
+    # Bonxai map to start from (saved with ~/save_map): a known area need not be mapped
+    # again. ~/reset_map (called on takeoff) goes back to it instead of to an empty map.
+    map_file: ""
     markers:
       publish_rate_hz: 2.0            # ~/occupied_voxels for RViz (0 = off)
       max_z: 5.0                      # [m] top of the colour scale
