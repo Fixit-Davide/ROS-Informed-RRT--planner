@@ -17,6 +17,7 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_srvs/srv/empty.hpp>
 #include <tf2_ros/buffer.hpp>
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <tf2_ros/message_filter.hpp>
 #include <tf2_ros/transform_listener.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
@@ -48,6 +49,8 @@ private:
   void publishMap(const rclcpp::Time & stamp);
   void publishMarkers(const uav_nav_core::OccupancySnapshot & snap, const rclcpp::Time & stamp);
   void resetMap();
+  // /diagnostics: scan rate and age, dropped scans, map size, insert and publish times.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // parameters
   std::string map_frame_, cloud_topic_, map_topic_;
@@ -55,6 +58,7 @@ private:
   double marker_period_{0.5};    // [s] (0 = no markers)
   double republish_period_{1.0}; // [s] republish the last snapshot when no scan arrives
   double marker_max_z_{5.0};     // [m] top of the marker colour scale
+  double scan_timeout_{1.0};     // [s] diagnostics: WARN when no scan was inserted for this long
 
   std::unique_ptr<uav_nav_core::OccupancyMap> map_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
@@ -68,12 +72,17 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
   std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   bool active_{false};
   std::optional<rclcpp::Time> last_marker_publish_;
   bool published_since_tick_{false};
   double insert_ms_sum_{0.0}, snapshot_ms_sum_{0.0};
   size_t scans_since_log_{0}, scans_total_{0};
+  // Diagnostics, since the last /diagnostics update: scans received / inserted, time spent.
+  size_t diag_received_{0}, diag_inserted_{0};
+  double diag_insert_ms_{0.0}, diag_publish_ms_{0.0};
+  std::optional<rclcpp::Time> last_scan_time_, last_diag_time_;
 };
 
 }  // namespace uav_map_server

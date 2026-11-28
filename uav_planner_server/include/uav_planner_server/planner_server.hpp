@@ -8,11 +8,14 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <Eigen/Core>
+#include <diagnostic_updater/diagnostic_updater.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -67,6 +70,10 @@ private:
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   void publishMarkers(const std::vector<Eigen::Vector3d> & pts);
   void stopWorker();
+  // Counts the outcome of a request for /diagnostics (worker thread).
+  void recordOutcome(uint16_t error, const std::string & msg, const Plan & p);
+  // /diagnostics: map age, plugins, plan outcomes and times.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // parameters
   std::string map_frame_, map_topic_;
@@ -75,6 +82,8 @@ private:
   bool use_global_{true}, direct_if_visible_{true}, fallback_to_route_{true};
   double horizon_{10.0}, window_margin_{2.0}, waypoint_spacing_{1.0}, solve_time_{0.5};
   double check_resolution_{0.1};
+  double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
+  std::string global_type_, local_type_;
 
   // The loaders must outlive the plugins they created: declared first, destroyed last.
   std::unique_ptr<pluginlib::ClassLoader<uav_nav_core::GlobalPlanner>> global_loader_;
@@ -91,6 +100,20 @@ private:
   std::shared_ptr<const uav_nav_core::CollisionWorld> world_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
   bool warned_frame_{false};
+  std::optional<rclcpp::Time> last_map_time_;  // executor thread only
+
+  // Plan outcomes, written by the worker thread, read by the diagnostics.
+  struct Stats
+  {
+    size_t succeeded{0}, failed{0}, canceled{0};
+    uint16_t last_error{ComputePath::Result::NONE};
+    std::string last_error_msg;
+    double last_route_time{0.0}, last_local_time{0.0};
+  };
+  mutable std::mutex stats_mutex_;
+  Stats stats_;
+  std::atomic<bool> busy_{false};
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   mutable std::mutex goal_mutex_;
   std::condition_variable goal_cv_;

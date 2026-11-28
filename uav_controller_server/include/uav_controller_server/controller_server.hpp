@@ -13,6 +13,8 @@
 #include <vector>
 
 #include <Eigen/Core>
+#include <diagnostic_updater/diagnostic_updater.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -96,6 +98,8 @@ private:
   bool isArmed() const;
   uint64_t px4Timestamp() const;
   void requestMapReset();
+  // /diagnostics: PX4 link (odometry and status age, mode, arming), map age, path following.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // ---- parameters ----
   std::string map_frame_;
@@ -108,6 +112,7 @@ private:
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
+  double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
@@ -122,6 +127,8 @@ private:
   rclcpp::Service<uav_nav_msgs::srv::GetReplanStart>::SharedPtr replan_srv_;
   rclcpp::Client<std_srvs::srv::Empty>::SharedPtr reset_client_;
   rclcpp::TimerBase::SharedPtr control_timer_, block_timer_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
+  std::optional<rclcpp::Time> last_odom_time_, last_status_time_, last_map_time_;
 
   // ---- path follower plugin ----
   pluginlib::ClassLoader<uav_nav_core::PathFollower> follower_loader_{

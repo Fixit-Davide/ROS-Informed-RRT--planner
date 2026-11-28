@@ -18,6 +18,7 @@
   <depend>sensor_msgs</depend>
   <depend>std_srvs</depend>
   <depend>visualization_msgs</depend>
+  <depend>diagnostic_updater</depend>
   <depend>message_filters</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>

@@ -15,6 +15,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
+find_package(diagnostic_updater REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(std_srvs REQUIRED)
@@ -35,6 +36,7 @@ target_link_libraries(${PROJECT_NAME}
   rclcpp_action::rclcpp_action
   rclcpp_components::component
   rclcpp_lifecycle::rclcpp_lifecycle
+  diagnostic_updater::diagnostic_updater
   ${nav_msgs_TARGETS}
   pluginlib::pluginlib
   ${std_srvs_TARGETS}

@@ -17,6 +17,7 @@ find_package(rclcpp_components REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(diagnostic_updater REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(uav_nav_core REQUIRED)
 find_package(uav_nav_msgs REQUIRED)
@@ -35,6 +36,7 @@ target_link_libraries(${PROJECT_NAME}
   rclcpp_lifecycle::rclcpp_lifecycle
   ${nav_msgs_TARGETS}
   ${visualization_msgs_TARGETS}
+  diagnostic_updater::diagnostic_updater
   pluginlib::pluginlib
 )
 

@@ -52,6 +52,9 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
   declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
   declare_parameter<std::string>("topics.map", "voxel_map");
+  declare_parameter<double>("diagnostics.odometry_timeout", 0.5);
+  declare_parameter<double>("diagnostics.status_timeout", 3.0);
+  declare_parameter<double>("diagnostics.map_timeout", 3.0);
 }
 
 // ============================================================================
@@ -87,6 +90,9 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   t_setpoint_ = get_parameter("topics.trajectory_setpoint").as_string();
   t_command_ = get_parameter("topics.vehicle_command").as_string();
   t_map_ = get_parameter("topics.map").as_string();
+  odom_timeout_ = get_parameter("diagnostics.odometry_timeout").as_double();
+  status_timeout_ = get_parameter("diagnostics.status_timeout").as_double();
+  map_timeout_ = get_parameter("diagnostics.map_timeout").as_double();
   if (!(control_rate_ > 2.0) || !(block_check_rate_ > 0.0)) {
     RCLCPP_ERROR(get_logger(), "rate_hz must be > 2 (PX4 offboard) and block_check_rate_hz > 0");
     return CallbackReturn::FAILURE;
@@ -112,6 +118,9 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
     get_logger(), "Configured: %.0f Hz, frame %s, auto_arm %s, follower %s", control_rate_,
     world_frame_ == WorldFrame::ENU ? "ENU" : "NWU", auto_arm_ ? "true" : "false",
     follower_type_.c_str());
+  diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
+  diagnostics_->setHardwareID("px4 system " + std::to_string(target_system_));
+  diagnostics_->add("controller", this, &ControllerServer::diagnose);
   return CallbackReturn::SUCCESS;
 }
 
@@ -183,6 +192,7 @@ ControllerServer::CallbackReturn ControllerServer::on_cleanup(const rclcpp_lifec
   command_pub_.reset();
   state_pub_.reset();
   traj_pub_.reset();
+  diagnostics_.reset();
   reset_client_.reset();
   world_.reset();
   if (follower_) {follower_->cleanup();}
@@ -214,6 +224,7 @@ void ControllerServer::odometryCallback(const VehicleOdometry::SharedPtr msg)
   position_ = nedToWorld({msg->position[0], msg->position[1], msg->position[2]}, world_frame_);
   yaw_ = nedYawToWorld(yawFromPx4Quaternion(msg->q.data()), world_frame_);
   odom_received_ = true;
+  last_odom_time_ = now();
 }
 
 void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
@@ -221,12 +232,14 @@ void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
   nav_state_ = msg->nav_state;
   arming_state_ = msg->arming_state;
   status_received_ = true;
+  last_status_time_ = now();
 }
 
 void ControllerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map)
 {
   if (map && map->snapshot) {
     world_ = std::make_shared<const uav_nav_core::CollisionWorld>(map->snapshot, robot_size_);
+    last_map_time_ = now();
   }
 }
 
@@ -609,6 +622,60 @@ void ControllerServer::requestMapReset()
     return;
   }
   reset_client_->async_send_request(std::make_shared<std_srvs::srv::Empty::Request>());
+}
+
+void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
+{
+  using diagnostic_msgs::msg::DiagnosticStatus;
+  static const char * kStates[] = {"WAIT_FOR_ODOM", "PRE_OFFBOARD", "TAKEOFF", "HOVER", "FOLLOW_PATH"};
+  const rclcpp::Time t = now();
+  const auto age = [&t](const std::optional<rclcpp::Time> & s) {
+      return s ? (t - *s).seconds() : -1.0;
+    };
+  const double odom_age = age(last_odom_time_), status_age = age(last_status_time_);
+  const double map_age = age(last_map_time_);
+  const bool airborne =
+    state_ == State::TAKEOFF || state_ == State::HOVER || state_ == State::FOLLOW_PATH;
+  const bool active = get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+  const std::string state = state_ < 5 ? kStates[state_] : std::to_string(state_);
+
+  if (!active) {
+    stat.summary(DiagnosticStatus::WARN, "inactive: no setpoints, PX4 fails over");
+  } else if (!last_odom_time_) {
+    stat.summary(DiagnosticStatus::WARN, "waiting for odometry on " + t_odom_);
+  } else if (odom_age > odom_timeout_) {
+    stat.summaryf(
+      airborne ? DiagnosticStatus::ERROR : DiagnosticStatus::WARN,
+      "odometry is %.2f s old", odom_age);
+  } else if (!last_status_time_ || status_age > status_timeout_) {
+    stat.summary(DiagnosticStatus::WARN, "no vehicle status on " + t_status_);
+  } else if (pilot_override_) {
+    stat.summary(DiagnosticStatus::WARN, "pilot override: not commanding until disarmed");
+  } else if (state_ == State::FOLLOW_PATH && !last_map_time_) {
+    stat.summary(DiagnosticStatus::WARN, "following a path without a map");
+  } else if (state_ == State::FOLLOW_PATH && map_age > map_timeout_) {
+    stat.summaryf(DiagnosticStatus::WARN, "following a path on a map %.1f s old", map_age);
+  } else if (blocked_) {
+    stat.summary(DiagnosticStatus::OK, "braking before a blocked section");
+  } else {
+    stat.summary(DiagnosticStatus::OK, state);
+  }
+
+  stat.add("state", state);
+  stat.add("offboard", isOffboard() ? "true" : "false");
+  stat.add("armed", isArmed() ? "true" : "false");
+  stat.add("path follower", follower_type_);
+  stat.addf("odometry age [s]", "%.3f", odom_age);
+  stat.addf("vehicle status age [s]", "%.2f", status_age);
+  stat.addf("map age [s]", "%.2f", map_age);
+  stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
+  stat.addf("hold position", "%.2f %.2f %.2f", hold_position_.x(), hold_position_.y(), hold_position_.z());
+  stat.add("goal active", goal_ ? "true" : "false");
+  if (state_ == State::FOLLOW_PATH && following()) {
+    stat.addf("speed [m/s]", "%.2f", ref_.v);
+    stat.addf("distance remaining [m]", "%.2f", std::max(0.0, path_->length() - ref_.s));
+    stat.add("blocked", blocked_ ? "true" : "false");
+  }
 }
 
 // ============================================================================
