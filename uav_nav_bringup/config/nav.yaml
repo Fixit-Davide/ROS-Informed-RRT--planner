@@ -83,16 +83,21 @@ controller_server:
     block_check_rate_hz: 2.0          # path-ahead collision check against the latest map
     acceptance_radius: 0.3            # [m]
     takeoff_altitude: 2.0             # [m] above the arming position
-    # Path following: a reference moves along the path with bounded acceleration and PX4 gets
-    # position + velocity feed-forward, so the drone flies through waypoints without stopping.
-    max_speed: 1.5                    # [m/s]
-    max_accel: 1.0                    # [m/s^2] along the path (braking uses up to 2x)
-    max_lateral_accel: 1.0            # [m/s^2] sets the corner speeds
-    max_jerk: 2.0                     # [m/s^3] smooths the start and end of accelerations
-    max_yaw_rate: 1.0                 # [rad/s] yaw follows the path tangent
-    tracking_lag_soft: 1.0            # [m] reference slows down above this distance from the drone
-    tracking_lag_max: 2.0             # [m] ... and waits for the drone at this distance
     stop_margin: 0.5                  # [m] stop this far before a newly blocked path section
+    # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
+    # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
+    # position + velocity + acceleration feed-forward, so the drone flies through waypoints
+    # without stopping. Its limits can be changed in flight, e.g.
+    #   ros2 param set /controller_server path_follower.max_speed 1.0
+    path_follower:
+      plugin: uav_controllers::JerkLimitedFollower
+      max_speed: 1.5                  # [m/s]
+      max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
+      max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
+      max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
+      max_yaw_rate: 1.0               # [rad/s] yaw follows the path tangent
+      tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
+      tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
     auto_arm: false                   # true: switch to OFFBOARD and arm by itself (SITL)
     reset_map_on_takeoff: true        # forget what the lidar saw on the ground
     map_reset_service: /map_server/reset_map
