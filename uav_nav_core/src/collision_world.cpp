@@ -48,17 +48,17 @@ double CollisionWorld::clearance(const Eigen::Vector3d & p) const
   const Eigen::Vector3d box_min = p - half_;
   const Eigen::Vector3d box_max = p + half_;
   double best2 = std::numeric_limits<double>::max();
-  for (const auto & b : map_->blocks()) {
-    // Lower bound: distance between the box and the block's bounds.
-    const Eigen::Vector3d gap =
-      (b.min - box_max).cwiseMax(box_min - b.max).cwiseMax(Eigen::Vector3d::Zero());
-    if (gap.squaredNorm() >= best2) {continue;}
-    for (const auto & c : b.centres) {
-      const Eigen::Vector3d d = ((c - p).cwiseAbs() - reach).cwiseMax(Eigen::Vector3d::Zero());
-      best2 = std::min(best2, d.squaredNorm());
-    }
-    if (best2 == 0.0) {return 0.0;}
-  }
+  map_->forEachChunk([&](const OccupancyChunk & b) {
+      // Lower bound: distance between the box and the chunk's bounds.
+      const Eigen::Vector3d gap =
+        (b.min - box_max).cwiseMax(box_min - b.max).cwiseMax(Eigen::Vector3d::Zero());
+      if (gap.squaredNorm() >= best2) {return true;}
+      for (const auto & c : b.centres) {
+        const Eigen::Vector3d d = ((c - p).cwiseAbs() - reach).cwiseMax(Eigen::Vector3d::Zero());
+        best2 = std::min(best2, d.squaredNorm());
+      }
+      return best2 > 0.0;
+    });
   return std::sqrt(best2);
 }
 
