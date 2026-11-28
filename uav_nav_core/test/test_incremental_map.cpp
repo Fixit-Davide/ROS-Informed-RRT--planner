@@ -160,3 +160,31 @@ TEST(IncrementalMap, AnyOccupiedMatchesBruteForce)
   EXPECT_FALSE(snap.isOccupied({100, 100, 100}));
 }
 
+TEST(IncrementalMap, SaveAndLoad)
+{
+  MapOptions opt;
+  OccupancyMap map(opt);
+  std::mt19937 rng(11);
+  for (int i = 0; i < 5; ++i) {map.insert(randomScan(rng, {0.0, 0.0, 2.0}), {0.0, 0.0, 2.0});}
+  const auto before = toSet(map.snapshot()->voxels());
+  ASSERT_FALSE(before.empty());
+  const std::string file = ::testing::TempDir() + "uav_map_test.bonxai";
+  map.save(file);
+
+  OccupancyMap loaded(opt);
+  loaded.load(file);
+  EXPECT_EQ(toSet(loaded.snapshot()->voxels()), before);
+  // The free space came back too: a ray through it does not turn it occupied by mistake, and
+  // the probabilities continue from where they were.
+  const Eigen::Vector3d far(0.0, 0.0, 30.0);
+  map.insert({far}, {0.0, 0.0, 2.0});
+  loaded.insert({far}, {0.0, 0.0, 2.0});
+  EXPECT_EQ(toSet(loaded.snapshot()->voxels()), toSet(map.snapshot()->voxels()));
+
+  MapOptions other = opt;
+  other.resolution = 0.1;
+  OccupancyMap wrong(other);
+  EXPECT_THROW(wrong.load(file), std::runtime_error);
+  EXPECT_THROW(wrong.load(file + ".missing"), std::runtime_error);
+  std::remove(file.c_str());
+}

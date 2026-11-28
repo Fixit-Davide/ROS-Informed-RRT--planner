@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -179,11 +180,17 @@ public:
   size_t memoryUsage() const;  // [bytes]
   const MapOptions & options() const {return options_;}
 
+  // The whole probabilistic map (free space included) as a Bonxai serialized grid. load()
+  // throws std::runtime_error if the file cannot be read or its resolution differs.
+  void save(const std::string & filename) const;
+  void load(const std::string & filename);
+
 private:
   using Grid = Bonxai::VoxelGrid<MapCell>;
   bool occupied(const MapCell & c) const {return c.probability_log > threshold_;}
   // Chunk bits of the occupied voxels of the grid leaf with this chunk key.
   ChunkBits readChunk(const Bonxai::CoordT & key) const;
+  void markAllChunks();
 
   MapOptions options_;
   int32_t hit_, miss_, clamp_min_, clamp_max_, threshold_;

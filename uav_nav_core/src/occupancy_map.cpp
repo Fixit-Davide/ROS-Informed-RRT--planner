@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <fstream>
+#include <stdexcept>
 #include <utility>
 
+#include "bonxai/serialization.hpp"
 #include "bonxai_map/probabilistic_map.hpp"  // ray iterators and log-odds helpers
 
 namespace uav_nav_core
@@ -323,6 +326,46 @@ std::shared_ptr<const OccupancySnapshot> OccupancyMap::snapshot(MapDelta * delta
 size_t OccupancyMap::memoryUsage() const
 {
   return grid_->memUsage();
+}
+
+void OccupancyMap::save(const std::string & filename) const
+{
+  std::ofstream out(filename, std::ios::binary);
+  if (!out) {throw std::runtime_error("cannot write " + filename);}
+  Bonxai::Serialize(out, *grid_);
+  if (!out) {throw std::runtime_error("error writing " + filename);}
+}
+
+void OccupancyMap::load(const std::string & filename)
+{
+  std::ifstream in(filename, std::ios::binary);
+  if (!in) {throw std::runtime_error("cannot read " + filename);}
+  std::string header;
+  std::getline(in, header);
+  Bonxai::HeaderInfo info;
+  try {
+    info = Bonxai::GetHeaderInfo(header);
+  } catch (const std::exception & e) {
+    throw std::runtime_error(filename + " is not a Bonxai map: " + e.what());
+  }
+  if (std::abs(info.resolution - options_.resolution) > 1e-9) {
+    throw std::runtime_error(
+      filename + " has " + std::to_string(info.resolution) + " m voxels, the map uses " +
+      std::to_string(options_.resolution) + " m");
+  }
+  auto grid = std::make_unique<Grid>(Bonxai::Deserialize<MapCell, Bonxai::StaticShape<>>(in, info));
+  grid_ = std::move(grid);
+  markAllChunks();
+}
+
+void OccupancyMap::markAllChunks()
+{
+  // Start from an empty snapshot and rebuild every chunk with an occupied voxel.
+  snapshot_ = std::make_shared<const OccupancySnapshot>(options_.resolution);
+  dirty_.clear();
+  grid_->forEachCell([this](const MapCell & cell, const CoordT & c) {
+      if (occupied(cell)) {dirty_.insert(ChunkBits::keyOf(c));}
+    });
 }
 
 }  // namespace uav_nav_core
