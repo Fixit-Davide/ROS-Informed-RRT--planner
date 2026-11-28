@@ -17,6 +17,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
+from nav2_common.launch import RewrittenYaml
 
 # (package, component plugin, executable, node name), in lifecycle start-up order.
 SERVERS = [
@@ -30,13 +31,15 @@ SERVERS = [
 
 def generate_launch_description():
     share = get_package_share_directory('uav_nav_bringup')
-    params = LaunchConfiguration('params_file')
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
-    overrides = {
-        'use_sim_time': use_sim_time,
-        'auto_arm': ParameterValue(LaunchConfiguration('auto_arm'), value_type=bool),
-    }
-    server_params = [params, overrides]
+    # auto_arm sits in the controller's own section of the params file, and a node's own
+    # section beats any override passed as a dict or with -p (both land under /**): rewrite it
+    # in the file instead, the way Nav2's bringup does.
+    params = RewrittenYaml(
+        source_file=LaunchConfiguration('params_file'),
+        param_rewrites={'auto_arm': LaunchConfiguration('auto_arm')},
+        convert_types=True)
+    server_params = [params, {'use_sim_time': use_sim_time}]
     log_args = ['--ros-args', '--log-level', LaunchConfiguration('log_level')]
 
     composed = ComposableNodeContainer(
