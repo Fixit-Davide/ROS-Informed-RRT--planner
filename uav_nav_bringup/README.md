@@ -15,14 +15,15 @@ cd ~/ros2_ws && colcon build --packages-up-to uav_nav_bringup drone_pose
 
 Dependencies: `px4_msgs` (must match your PX4 firmware commit, or the topic type hashes
 differ and nothing connects), `bonxai_ros` (Bonxai; needs PCL), OMPL, Eigen, `nav2_msgs` and
-`nav2_lifecycle_manager`. Mapping launch: `drone_pose` (`map -> base_link` tf),
+`nav2_lifecycle_manager`, `nav2_behavior_tree` and `behaviortree_cpp` (navigator tree),
+`diagnostic_updater`. Mapping launch: `drone_pose` (`map -> base_link` tf),
 `ros_gz_bridge` (SITL only). Visualisation: `rviz2`.
 
 Unit tests:
 
 ```bash
 colcon build --packages-up-to uav_nav_bringup --cmake-args -DBUILD_TESTING=ON
-colcon test --packages-select uav_nav_core uav_planners uav_controller_server
+colcon test --packages-select uav_nav_core uav_planners uav_controllers uav_navigator
 colcon test-result --verbose
 ```
 
@@ -77,11 +78,30 @@ its path and hovers.
 
 | Node | Package | In | Out |
 |-|-|-|-|
-| `map_server` | `uav_map_server` | `/lidar/points`, tf | `voxel_map` (`uav_nav_core::VoxelMap`), `~/occupied_voxels`, `~/reset_map` |
+| `map_server` | `uav_map_server` | `/lidar/points`, tf | `voxel_map` (`uav_nav_core::VoxelMap`), `voxel_map_updates` (changes), `~/occupied_voxels`, `~/reset_map`, `~/save_map`, `~/load_map` |
 | `planner_server` | `uav_planner_server` + `uav_planners` plugins | `voxel_map` | `compute_path` action, `~/global_path`, `~/local_path`, `~/path_markers` |
-| `controller_server` | `uav_controller_server` | `voxel_map`, `/fmu/out/vehicle_odometry`, `/fmu/out/vehicle_status` | `/fmu/in/*` setpoints and commands, `follow_path` action, `~/get_replan_start`, `~/state`, `~/trajectory` |
-| `navigator` | `uav_navigator` | `/goal_pose`, `/controller_server/state` | `navigate_to_pose` action (`nav2_msgs`) |
+| `controller_server` | `uav_controller_server` + `uav_controllers` follower plugin | `voxel_map`, `/fmu/out/vehicle_odometry`, `/fmu/out/vehicle_status` | `/fmu/in/*` setpoints and commands, `follow_path` action, `~/get_replan_start`, `~/state`, `~/trajectory` |
+| `navigator` | `uav_navigator` (+ its BT node plugin) | `/goal_pose`, `/controller_server/state` | `navigate_to_pose` action (`nav2_msgs`) |
 | `lifecycle_manager_navigation` | `nav2_lifecycle_manager` | | brings the four servers up in that order |
+
+Every server also publishes `/diagnostics` once a second (`ros2 topic echo /diagnostics`
+or `rqt_runtime_monitor`).
+
+### Changing things without code
+
+- **Flight limits, in flight:** `ros2 param set /controller_server path_follower.max_speed 1.0`
+  (also `max_accel`, `max_lateral_accel`, `max_jerk`, `max_yaw_rate`, `tracking_lag_*`).
+- **Path follower:** `controller_server.path_follower.plugin` (default
+  `uav_controllers::JerkLimitedFollower`).
+- **Known area:** `ros2 service call /map_server/save_map uav_nav_msgs/srv/SaveMap "{filename: /tmp/area.bonxai}"`,
+  then start with `map_server.map_file: /tmp/area.bonxai` (reset on takeoff goes back to it).
+- **Map transport:** `map_source: updates` makes the planner and controller rebuild the map
+  from `voxel_map_updates` (set automatically with `use_composition:=false`); record that
+  topic, not `voxel_map`, in bags.
+- **Navigation logic:** `navigator.bt.xml_file`. The default tree is
+  `uav_navigator/behavior_trees/navigate_segments.xml` (solve time, attempts,
+  `replan_distance` are XML attributes); `navigate_segments_wait_and_retry.xml` adds a
+  hover-and-retry recovery. `navigator.bt.groot_port` > 0 shows the tree live in Groot2.
 
 `voxel_map` is volatile, keep-last-1 on purpose: with transient-local durability rclcpp
 converts every message to keep it for late joiners, and the zero-copy path is lost. The map

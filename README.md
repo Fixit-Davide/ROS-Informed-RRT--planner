@@ -24,12 +24,13 @@ package, brought up by `nav2_lifecycle_manager`:
 | Package | What it holds |
 |-|-|
 | [`uav_nav_msgs`](uav_nav_msgs/) | the map message, `ComputePath` and `FollowPath` actions, `GetReplanStart` service |
-| [`uav_nav_core`](uav_nav_core/) | Bonxai map, collision checks, the zero-copy `VoxelMap` type adapter, planner plugin interfaces |
+| [`uav_nav_core`](uav_nav_core/) | Bonxai map, collision checks, the zero-copy `VoxelMap` type adapter, the planner and path follower plugin interfaces |
 | [`uav_map_server`](uav_map_server/) | lidar → 3D occupancy map |
 | [`uav_planner_server`](uav_planner_server/) | `compute_path`: global route + local path, through plugins |
 | [`uav_planners`](uav_planners/) | the plugins: A* (global) and Informed-RRT* (local) |
-| [`uav_controller_server`](uav_controller_server/) | `follow_path`: PX4 offboard control, trajectory following, blocked-path detection |
-| [`uav_navigator`](uav_navigator/) | `navigate_to_pose` (`nav2_msgs`): drives the planner and the controller |
+| [`uav_controller_server`](uav_controller_server/) | `follow_path`: PX4 offboard control, path following through a plugin, blocked-path detection |
+| [`uav_controllers`](uav_controllers/) | the path follower plugin: jerk-limited speed profile with feed-forward |
+| [`uav_navigator`](uav_navigator/) | `navigate_to_pose` (`nav2_msgs`): a BehaviorTree.CPP tree drives the planner and the controller |
 | [`uav_nav_bringup`](uav_nav_bringup/) | launch, parameters, RViz view, PX4 SITL model and worlds |
 
 The bringup [README](uav_nav_bringup/README.md) is the short reference for build commands,
@@ -119,7 +120,8 @@ flowchart TB
 | Exchange | Kind | From → to | Message | Notes |
 |-|-|-|-|-|
 | `/lidar/points` | topic | lidar → map_server | `sensor_msgs/PointCloud2` | sensor-data QoS, held until its tf is known |
-| `voxel_map` | topic | map_server → planner, controller | `uav_nav_core::VoxelMap` ⇄ `uav_nav_msgs/VoxelMap` | volatile, keep last 1, after every scan; zero-copy in the container |
+| `voxel_map` | topic | map_server → planner, controller | `uav_nav_core::VoxelMap` ⇄ `uav_nav_msgs/VoxelMap` | volatile, keep last 1, when the map changed (else every 1 s); zero-copy in the container |
+| `voxel_map_updates` | topic | map_server → outside subscribers | `uav_nav_msgs/VoxelMapUpdate` | voxels added / removed per snapshot, keyframes every 5 s; `map_source: updates` |
 | `compute_path` | action | navigator → planner_server | `uav_nav_msgs/ComputePath` | goal: start, goal, solve time; result: path, route, `final` |
 | `get_replan_start` | service | navigator → controller_server | `uav_nav_msgs/GetReplanStart` | where the next plan must start; the controller splices there |
 | `follow_path` | action | navigator → controller_server | `uav_nav_msgs/FollowPath` | a new goal replaces the old one (`REPLACED`); cancel = brake and hover |
@@ -127,6 +129,7 @@ flowchart TB
 | `/map_server/reset_map` | service | controller_server → map_server | `std_srvs/Empty` | on takeoff |
 | `/fmu/in/*`, `/fmu/out/*` | topics | controller_server ⇄ PX4 | `px4_msgs/*` | setpoint stream at `rate_hz` (20 Hz) |
 | `navigate_to_pose`, `/goal_pose` | action, topic | client → navigator | `nav2_msgs/NavigateToPose`, `geometry_msgs/PoseStamped` | Nav2's own goal interface |
+| `/diagnostics` | topic | every server → monitor | `diagnostic_msgs/DiagnosticArray` | health once a second, see [Health](#7-health-diagnostics) |
 
 **One navigation, step by step.** The goal arrives while the drone hovers. The first
 segment ends `local.horizon` along the route, the second is planned before the first ends,
@@ -204,7 +207,9 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
 
 - **Ray casting:** each ray lowers the occupancy of the voxels it crosses and raises it where
   it hits, with the same sensor model as octomap_server (hit 0.7, miss 0.4, clamping
-  0.12–0.97). Rays longer than `max_range` (15 m) only clear free space.
+  0.12–0.97). Rays longer than `max_range` (15 m) only clear free space. The update loop is
+  Bonxai's `ProbabilisticMap` one (a unit test checks they give the same voxels), run on a
+  Bonxai grid by `uav_nav_core::OccupancyMap` itself so it can note which voxels change state.
 - **Ground filter:** points outside `min_z`–`max_z` (0.3–6 m) in the map frame are
   dropped, so the ground is not mapped as an obstacle.
 - **Timing:** a scan is held back by a tf message filter until `map → lidar frame` is known
@@ -213,20 +218,55 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
 - **Visualization:** the occupied voxels are published as height-coloured cubes on
   `~/occupied_voxels` at `markers.publish_rate_hz` (2 Hz).
 
-**Zero-copy map transport.** After every scan the map server copies the occupied voxels into
-an immutable snapshot and publishes it on `voxel_map` as a `uav_nav_core::VoxelMap`: a header
-plus a `shared_ptr` to that snapshot. An `rclcpp::TypeAdapter` ties this C++ type to the
+**Incremental snapshots.** The servers plan and check against immutable snapshots of the
+occupied voxels. A snapshot is made of chunks of 8³ voxels (aligned with Bonxai's leaves),
+grouped by 8³ into regions, all held by `shared_ptr`. A new snapshot rebuilds only the chunks
+in which a voxel changed state since the previous one and shares every other chunk, so its
+cost follows what the last scan changed, not the size of the map; a scan that changes no
+voxel's state gives back the same snapshot, and nothing is republished. Box collision
+queries test a chunk's bitmask one 8 × 8 layer at a time. On a synthetic flight over a
+200 × 200 m pillar field (16 × 900-point scans):
+
+| Occupied voxels | Insert (Bonxai's `ProbabilisticMap`) | Snapshot, incremental | Snapshot, full rebuild |
+|-|-|-|-|
+| 132 000 | 6.6 ms (7.4 ms) | 0.23 ms | 22 ms |
+| 361 000 | 6.7 ms (7.8 ms) | 0.35 ms | 90 ms |
+| 704 000 | 6.8 ms (7.9 ms) | 0.46 ms | 195 ms |
+
+**Zero-copy map transport.** The map server publishes each new snapshot on `voxel_map` as a
+`uav_nav_core::VoxelMap`: a header plus a `shared_ptr` to that snapshot. An `rclcpp::TypeAdapter` ties this C++ type to the
 `uav_nav_msgs/VoxelMap` message (resolution + cell coordinates):
 
 - **Inside the container**, with intra-process comms on, the planner and controller servers
   receive the published object itself. Nothing is converted, serialized or copied, and since
   the snapshot is immutable no lock is needed either.
-- **Outside the container** (`ros2 topic echo`, or `use_composition:=false`), subscribers get
-  the ROS message. rclcpp builds it only when such a subscriber exists.
+- **Outside the container** (`ros2 topic echo`), subscribers get the ROS message. rclcpp
+  builds it only when such a subscriber exists, and it holds the whole map.
 
 The topic is volatile on purpose: with transient-local durability rclcpp converts every
-message to keep it for late joiners. The map is republished every second when no scan comes
-in, so a late subscriber still gets one. Measured:
+message to keep it for late joiners. When the map does not change it is republished every
+second (`republish_period`), so a late subscriber still gets one.
+
+**Changes only, for everything outside the container.** The map server also publishes
+`voxel_map_updates` (`uav_nav_msgs/VoxelMapUpdate`): the voxels that became occupied and
+those that became free with each new snapshot, numbered in sequence, plus the whole map as a
+keyframe every `updates.keyframe_period` (5 s), when a new subscriber appears, and after the
+map is reset or loaded. `uav_nav_core::VoxelMapAssembler` rebuilds the map from that stream,
+sharing unchanged chunks like the map server does; after a lost update it waits for the next
+keyframe. The planner and controller take the map from either topic (`map_source`: `full`,
+or `updates`, which the launch file sets with `use_composition:=false`), and a recording of
+`voxel_map_updates` is a replayable map history at a fraction of the size.
+
+On the obstacle-course tour (34 000 voxels at the end), an outside subscriber received
+836 MB on `voxel_map` (348 kB per message) and 19.7 MB on `voxel_map_updates` (8 kB per
+message, keyframes included): 42 times less. With `use_composition:=false` nobody subscribes
+to `voxel_map` at all, and the planner and controller flew the whole tour on maps rebuilt
+from the updates.
+
+In SITL, snapshot + publish now takes about 0.2 ms per scan in the container. An outside
+subscriber on `voxel_map` still costs a whole conversion per changed snapshot (about 2 ms at
+34 000 voxels), which is what `voxel_map_updates` avoids. Measured before the incremental
+snapshots:
 
 - **SITL:** the map server reports `2 intra-process / 2 total subscribers`. At about 11 000
   voxels, snapshot + publish takes 2.6 ms per scan in the container, and 4.9 ms with
@@ -234,6 +274,21 @@ in, so a late subscriber still gets one. Measured:
   message.
 - **Unit test:** a 200 000-voxel map reaches two subscribers in 0.13 ms, against 17 ms
   (2.4 MB) just to convert it to and from the message.
+
+**Saving and loading.** `~/save_map` (`uav_nav_msgs/SaveMap`) writes the whole probabilistic
+map, free space included, as a Bonxai serialized grid; `~/load_map` (`LoadMap`) replaces the
+map with one. With `map_file` set, the map server starts from that file and `~/reset_map`
+(called on takeoff) goes back to it rather than to an empty map, so a known area does not
+have to be mapped again:
+
+```bash
+ros2 service call /map_server/save_map uav_nav_msgs/srv/SaveMap "{filename: /tmp/course.bonxai}"
+ros2 launch uav_nav_bringup bringup.launch.py ...   # with map_server.map_file: /tmp/course.bonxai
+```
+
+The obstacle-course map after one tour saved to 1.6 MB. Flying the same tour again from it,
+the drone knew the maze from the start: 4 blocked-path replans instead of 13 (1 instead of 7
+in the maze), all four goals reached.
 
 The map server used to be `octomap_server`. [docs/bonxai_eval](docs/bonxai_eval/) compares
 the two on recorded SITL scans. Bonxai inserts scans 8.8× faster at 0.2 m, and 16.6× faster
@@ -290,6 +345,14 @@ plugin of the `uav_nav_core::GlobalPlanner` / `LocalPlanner` interfaces, picked 
   node within 1.2 m.
 - **Shortcutting:** the node chain is shortcut by line of sight, so the route is a few
   straight segments.
+- **Reuse** (`route_reuse.*`, on by default): a request for the same goal keeps the last
+  route as long as it is still usable. The start is joined to the route (straight to its
+  next point, or via the closest point, at most `max_deviation` (2 m) away), and every
+  segment from there on is checked against the current map, which takes well under a
+  millisecond. A* runs again only when the goal changes, the drone left the route, or the
+  map blocks it.On the obstacle-course tours it kept the route for
+7 of 29 requests, and for 11 of 21 when flying on a saved map, where fewer new obstacles
+appear.
 - **Cost:** in the walls world, A* takes 2–86 ms (14 ms on average), versus the 1 s that
   Informed-RRT* spent on every request before.
 
@@ -306,7 +369,7 @@ plugin of the `uav_nav_core::GlobalPlanner` / `LocalPlanner` interfaces, picked 
   the window. It's an anytime planner: it uses the whole solve time (0.5 s) budget,
   and once it has a solution it samples only inside the ellipsoid that could still improve
   on it.
-- **Next segment:** when less than the navigator's `replan_distance` (5 m) of a segment is
+- **Next segment:** when less than the navigator tree's `replan_distance` (5 m) of a segment is
   left, the next one is planned from the segment's end, which lies on the route. The drone flies the
   current segment to its end, the two meet roughly in line, and every join on the walls tours
   kept cruise speed (1.35–1.5 m/s). Only the last segment ends at the goal.
@@ -329,8 +392,8 @@ Common to both modes:
   the drone hovers close to a wall, is moved to the nearest valid state within 1.2 m.
 - **Post-processing:** the solution is shortcut, smoothed with a B-spline (kept only if still
   collision-free), and the server re-samples every local path every `waypoint_spacing` (1 m).
-- **Retries:** the navigator retries a failed plan up to `max_attempts` (3) times, each with
-  twice the previous solve time (0.5, 1, then 2 s).
+- **Retries:** the navigator's tree retries a failed plan (3 attempts in the default tree),
+  each with twice the previous solve time (0.5, 1, then 2 s, at most `max_solve_time`).
 
 Compared with Informed-RRT* to the goal (1 s solves), three SITL walls tours gave:
 
@@ -372,8 +435,14 @@ action (`uav_nav_msgs/FollowPath`). A waypoint list fed to PX4 as bare position 
 makes the drone surge toward each waypoint and brake at it. Instead, the path is flown as a
 trajectory.
 
-- **Speed profile** (`PathTrajectory`): the path is parameterized by arc length, with a speed
-  limit along it:
+How the reference moves along the path is a plugin, the way Nav2's controller server loads
+its controllers: `path_follower.plugin` names a `uav_nav_core::PathFollower`. The server
+keeps everything measured along the path (where the reference is, where it must stop,
+splicing, the block check, the replan start, the feedback). Each tick the plugin moves the
+reference and returns the setpoint, so an MPC or a trajectory optimiser can replace the
+follower without touching any of that. The default, `uav_controllers::JerkLimitedFollower`:
+
+- **Speed profile:** the path is parameterized by arc length, with a speed limit along it:
   - at most `max_speed` (1.5 m/s);
   - corner speeds from `max_lateral_accel` and the turn angle at each waypoint;
   - a stop at the goal;
@@ -387,6 +456,10 @@ trajectory.
   `max_yaw_rate`.
 - **Lag guard:** if the drone falls more than `tracking_lag_soft` (1 m) behind, the
   reference slows down, and it waits at `tracking_lag_max` (2 m).
+- **Limits in flight:** all of these are `path_follower.*` parameters that can be changed at
+  runtime, e.g. `ros2 param set /controller_server path_follower.max_speed 1.0`. Values that
+  make no sense (zero or negative limits, `tracking_lag_max` below `tracking_lag_soft`) are
+  rejected; accepted ones apply from the next tick, to the path being flown too.
 
 In SITL this turned a stop-and-go 10 m leg (speed oscillating between 0.6 and 0.8 m/s,
 16.6 s) into one acceleration, a 1.5 m/s cruise and one stop (10.5 s), with under 0.2 m of
@@ -400,14 +473,38 @@ tracking error.
 
 The navigator turns a goal, from `/goal_pose` (RViz) or the `nav2_msgs/NavigateToPose`
 action, into `compute_path` requests and `follow_path` goals, the role Nav2's bt_navigator
-plays there:
+plays there, and the same way: it runs a [BehaviorTree.CPP](https://www.behaviortree.dev/)
+tree. The navigator itself only puts the goal and the controller state on the tree's
+blackboard, ticks the tree at `bt.loop_rate_hz` (20 Hz) while a navigation runs, and reports
+the outcome. What happens in between is the tree, read from `bt.xml_file`:
 
-- **Before takeoff** it waits until the controller reports `HOVER`.
-- **Where a plan starts** comes from the controller's `~/get_replan_start` service: the hold
-  point when hovering, the end of the current segment for the next segment, or the point the
-  reference will have reached when the plan is ready (it keeps moving meanwhile). The
-  controller splices the next `follow_path` goal exactly there.
-- **Next segments** are requested from the controller's feedback (`distance_remaining`).
+```
+Sequence
+├── WaitForAirborne                      RUNNING until the controller hovers (after takeoff)
+└── PipelineSequence                     ticks both children every cycle once the first succeeded
+    ├── RetryUntilSuccessful (3)
+    │   └── PlanSegment                  plans when needed, SUCCESS at once when not
+    └── FollowPath                       flies the newest path; SUCCESS at the goal
+```
+
+- **PlanSegment** decides whether a plan is needed on every tick: a new goal, the segment
+  being flown reported blocked, or less than `replan_distance` left on a segment that is not
+  the last. It asks the controller's `~/get_replan_start` service where the plan must start
+  (the hold point when hovering, the end of the current segment for the next segment, or
+  the point the reference will have reached when the plan is ready, since it keeps moving
+  meanwhile), then the planner for the path. A failure doubles the solve time for the next
+  attempt.
+- **FollowPath** sends each new path to the controller as a new `follow_path` goal, which
+  the controller splices onto the reference, and passes the controller's feedback
+  (`distance_remaining`, `blocked`) back to PlanSegment through the blackboard. Halting it
+  cancels the goal: the controller brakes along the path and hovers.
+- **The tree is configuration.** Solve time, attempts, `replan_distance`, recoveries and the
+  action and service names are attributes in the XML. Nav2's control nodes
+  (`PipelineSequence`, `RecoveryNode`, `RateController`, `RoundRobin`) and BehaviorTree.CPP's
+  own nodes can be used: `navigate_segments_wait_and_retry.xml`, next to the default tree,
+  wraps the pipeline in a `RecoveryNode` that hovers 3 s and starts again instead of aborting.
+  New node types go in a plugin library listed in `bt.plugin_libs`. With `bt.groot_port`
+  set, [Groot2](https://www.behaviortree.dev/groot/) shows the tree running live.
 
 At `block_check_rate_hz` (2 Hz) the controller rechecks the rest of the path against the
 newest map. When newly mapped obstacles block it:
@@ -417,9 +514,10 @@ newest map. When newly mapped obstacles block it:
 - **The navigator replans** from just ahead of the reference, with a fresh global route.
 - **The new path is spliced on**, as above.
 
-A new goal sent mid-flight is handled the same way. When every retry fails, the navigator
-cancels the `follow_path` goal (the drone stops along the path and hovers) and aborts the
-navigation.
+A new goal sent mid-flight is handled the same way: the drone keeps flying the old path
+until the plan to the new goal is spliced on. When every retry fails, the pipeline fails,
+FollowPath is halted (the drone stops along the path and hovers) and the navigation is
+aborted.
 
 ### 6. Flight state machine (`controller_server`)
 
@@ -451,17 +549,37 @@ The state is published on `~/state` (`uav_nav_msgs/ControllerState`).
 `follow_path` goal aborted (`PILOT_OVERRIDE`). The controller will not request OFFBOARD again
 until the vehicle has been disarmed, so it never fights the pilot.
 
+### 7. Health (`/diagnostics`)
+
+Every server publishes its health on `/diagnostics` once a second with
+[`diagnostic_updater`](https://github.com/ros/diagnostics), like any ROS 2 driver, so the
+standard tools show it: `ros2 topic echo /diagnostics`, `rqt_runtime_monitor`, or a
+`diagnostic_aggregator`. The `diagnostics.*` parameters of each server set when a missing
+input turns its status to WARN or ERROR.
+
+| Status | WARN / ERROR when | Also reports |
+|-|-|-|
+| `map_server: map` | no scan inserted for `scan_timeout` (1 s); ERROR if every scan is dropped for want of a transform | scan rate, dropped scans, voxels, memory, insert and publish time, intra-process subscribers |
+| `planner_server: planner` | no map for `map_timeout` (3 s); the last plan failed | plugins, busy, plans succeeded / failed / superseded, last route and local time |
+| `controller_server: controller` | odometry older than `odometry_timeout` (0.5 s): ERROR when airborne; no vehicle status; pilot override; following a path on a map older than `map_timeout` | state, OFFBOARD, armed, follower plugin, input ages, position, speed, distance left, blocked |
+| `navigator: navigator` | no controller state for `controller_state_timeout` (2 s) | tree file, goal, navigation time, replans, last outcome |
+
+A server that is configured but not active reports WARN `inactive`.
+
 ## Repository layout
 
 ```
 uav_nav_msgs/                 VoxelMap, ControllerState, ComputePath, FollowPath, GetReplanStart
 uav_nav_core/
-├── occupancy_map.hpp         Bonxai lidar map + immutable occupied-voxel snapshots
+├── occupancy_map.hpp         Bonxai lidar map + incremental, chunked snapshots, save / load
 ├── collision_world.hpp       robot box collision and clearance queries on a snapshot
 ├── voxel_map.hpp             VoxelMap + its rclcpp::TypeAdapter (zero-copy map transport)
+├── voxel_map_update.hpp      change stream: VoxelMapAssembler, MapSubscription (full / updates)
 ├── polyline.hpp              length, point at arc length, truncate, densify
+├── arc_length_path.hpp       arc-length path: position, tangent, projection, slices
 ├── global_planner.hpp        plugin interfaces of the planner server
-└── local_planner.hpp
+├── local_planner.hpp
+└── path_follower.hpp         plugin interface of the controller server
 uav_map_server/               MapServer: lidar -> map -> voxel_map
 uav_planners/
 ├── astar.hpp                 A* route on a lattice of robot positions + shortcutting (no ROS)
@@ -470,9 +588,14 @@ uav_planners/
 uav_planner_server/           PlannerServer: compute_path, route + local path through plugins
 uav_controller_server/
 ├── controller_server.hpp     ControllerServer: PX4 offboard, follow_path, get_replan_start
-├── path_trajectory.hpp       arc-length path, speed profile, projection
 └── px4_frames.hpp            NED/FRD <-> map frame (NWU or ENU) conversions
-uav_navigator/                Navigator: navigate_to_pose, segment chaining, replans, retries
+uav_controllers/
+├── speed_profile.hpp         speed limit along the path: corners, braking to the end
+└── jerk_limited_follower.hpp PathFollower plugin: jerk-limited reference + feed-forward
+uav_navigator/
+├── navigator.hpp             Navigator: navigate_to_pose, runs the behavior tree
+├── bt_nodes.hpp              tree nodes: WaitForAirborne, PlanSegment, FollowPath
+└── behavior_trees/           navigate_segments.xml (default), ..._wait_and_retry.xml
 uav_nav_bringup/
 ├── config/nav.yaml           parameters of every server (commented)
 ├── config/nav.rviz           RViz2 view: map, cloud, route, trajectory, drone
@@ -486,9 +609,14 @@ docs/bonxai_eval/             Bonxai vs octomap benchmark, scripts and results
 docs/images/                  screenshots used in this README
 ```
 
-Unit tests (gtest): map and collision checks, polylines and the `VoxelMap` adapter
-(`uav_nav_core`), A* and both plugins loaded through pluginlib (`uav_planners`), and the
-trajectory (`uav_controller_server`).
+Unit tests (gtest): map and collision checks, the incremental snapshots (same voxels as
+Bonxai's `ProbabilisticMap`, shared chunks, exact deltas, box queries, save / load), the
+change stream and its assembler, polylines, the arc-length path and the `VoxelMap` adapter
+(`uav_nav_core`), A* and both plugins loaded through pluginlib
+(`uav_planners`), the speed profile and the follower plugin with its runtime limits
+(`uav_controllers`), and the navigator running both trees against fake planner and
+controller servers: segment chaining, blocked-path replans, retries, cancel, new goals in
+flight and the wait-and-retry recovery (`uav_navigator`).
 
 ## Requirements
 
@@ -499,7 +627,7 @@ trajectory (`uav_controller_server`).
 | Gazebo | Jetty (gz-sim 10), the `gz_*_vendor` packages of ROS 2 |
 | Middleware | `rmw_zenoh_cpp` + PX4's Zenoh client (or uXRCE-DDS) |
 | Libraries | OMPL 1.6, Eigen 3, PCL (for Bonxai's ROS package) |
-| ROS packages | [`px4_msgs`](https://github.com/PX4/px4_msgs), [`bonxai_ros`](https://github.com/facontidavide/Bonxai) (clone into the workspace), [`drone_pose`](https://github.com/Fixit-Davide/PX4-ROS2-Drone-Composable), `nav2_msgs`, `nav2_lifecycle_manager`, `ros_gz_bridge`, `rviz2` |
+| ROS packages | [`px4_msgs`](https://github.com/PX4/px4_msgs), [`bonxai_ros`](https://github.com/facontidavide/Bonxai) (clone into the workspace), [`drone_pose`](https://github.com/Fixit-Davide/PX4-ROS2-Drone-Composable), `nav2_msgs`, `nav2_lifecycle_manager`, `nav2_behavior_tree`, `behaviortree_cpp` (4.x), `diagnostic_updater`, `ros_gz_bridge`, `rviz2` |
 
 `px4_msgs` must match the PX4 commit you fly. Zenoh topic names carry the message type hash,
 so a different message definition silently fails to connect.
@@ -516,7 +644,7 @@ Unit tests:
 
 ```bash
 colcon build --packages-up-to uav_nav_bringup --cmake-args -DBUILD_TESTING=ON
-colcon test --packages-select uav_nav_core uav_planners uav_controller_server
+colcon test --packages-select uav_nav_core uav_planners uav_controllers uav_navigator
 colcon test-result --verbose
 ```
 
@@ -589,7 +717,9 @@ A goal below `bounds.min` z, such as RViz's z = 0, is flown at the navigator's
 | `/lidar/points` | `sensor_msgs/PointCloud2` | in: map_server |
 | `voxel_map` | `uav_nav_msgs/VoxelMap` (as `uav_nav_core::VoxelMap` in the container) | map_server → planner_server, controller_server |
 | `/map_server/occupied_voxels` | `visualization_msgs/MarkerArray` | out (transient local), map cubes |
-| `/map_server/reset_map` | `std_srvs/Empty` | service: clear the map (also done on takeoff) |
+| `/map_server/reset_map` | `std_srvs/Empty` | service: clear the map, or back to `map_file` (also done on takeoff) |
+| `voxel_map_updates` | `uav_nav_msgs/VoxelMapUpdate` | map_server → outside subscribers: changes + keyframes |
+| `/map_server/save_map`, `load_map` | `uav_nav_msgs/SaveMap`, `LoadMap` | services: map to / from a Bonxai file |
 | `compute_path` | `uav_nav_msgs/ComputePath` | action: planner_server |
 | `/planner_server/global_path` | `nav_msgs/Path` | out (transient local), A* route |
 | `/planner_server/local_path`, `path_markers` | `nav_msgs/Path`, `MarkerArray` | out (transient local), last local path |
@@ -601,6 +731,7 @@ A goal below `bounds.min` z, such as RViz's z = 0, is flown at the navigator's
 | `/fmu/in/offboard_control_mode`, `trajectory_setpoint`, `vehicle_command` | `px4_msgs` | out: controller_server |
 | `navigate_to_pose` | `nav2_msgs/NavigateToPose` | action: navigator |
 | `/goal_pose` | `geometry_msgs/PoseStamped` | in: navigator |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | out: every server, once a second |
 
 All topic names are parameters (`topics.*`). The uXRCE-DDS bridge may add a `_vN` suffix to
 versioned PX4 messages. Check `ros2 topic list` and adjust them if so.
@@ -624,7 +755,7 @@ up. With `nwu`, RViz shows the scene mirrored compared with Gazebo's ENU world.
   `NearestNeighborsSqrtApprox`.
 - **Overshoot and corner clearance:** PX4 briefly overshoots the commanded speed, to about
   1.8–1.9 m/s at 1.5 m/s, when reaching cruise speed or leaving a corner. The tightest SITL
-  pass left about 0.17 m between airframe and wall. Lower the controller's `max_speed` or
+  pass left about 0.17 m between airframe and wall. Lower `path_follower.max_speed` or
   `max_lateral_accel` for more clearance.
 - **NaN samples on open legs:** when the straight line to the goal is free, Informed-RRT*
   finds an almost optimal path at once, its informed ellipsoid collapses, and OMPL samples
@@ -649,7 +780,10 @@ Compared with the ROS 1 version:
   the planning margin are new.
 - **Servers:** the single `path_planning` node was split, Nav2 style, into map, planner,
   controller and navigator lifecycle servers, with the planners as plugins and the map
-  shared zero-copy between them.
+  shared zero-copy between them. The path follower became a plugin too, with limits that
+  change in flight, the navigator runs a BehaviorTree.CPP tree, and every server reports on
+  `/diagnostics`. Snapshots became incremental, the map is also sent as a change stream,
+  A* routes are reused while free, and maps can be saved and loaded.
 - **Bug fixes:** several ROS 1 bugs, such as the undefined clearance objective, an infinite
   loop in the objective selection and blocking planning in callbacks.
 
