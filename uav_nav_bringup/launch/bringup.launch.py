@@ -3,8 +3,8 @@
 use_composition:=true (default) loads the four servers into one component container with
 intra-process comms, so the map server's voxel_map snapshots reach the planner and controller
 servers without being copied or serialized. use_composition:=false runs each server in its
-own process (the map then travels as uav_nav_msgs/VoxelMap messages), useful to debug or
-restart one server alone.
+own process (the planner and controller then rebuild the map from the uav_nav_msgs/VoxelMapUpdate
+change stream), useful to debug or restart one server alone.
 """
 import os
 
@@ -55,9 +55,13 @@ def generate_launch_description():
         ],
         condition=IfCondition(LaunchConfiguration('use_composition')),
     )
+    # Separate processes: the planner and controller rebuild the map from the change stream
+    # (voxel_map_updates) instead of receiving the whole map with every scan.
+    from_updates = {'planner_server', 'controller_server'}
     separate = GroupAction(
         [Node(package=pkg, executable=exe, name=name, output='screen',
-              parameters=server_params, arguments=log_args)
+              parameters=server_params + ([{'map_source': 'updates'}] if name in from_updates else []),
+              arguments=log_args)
          for pkg, _, exe, name in SERVERS],
         condition=UnlessCondition(LaunchConfiguration('use_composition')),
     )

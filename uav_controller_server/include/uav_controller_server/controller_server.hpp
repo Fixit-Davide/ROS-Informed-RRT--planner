@@ -33,6 +33,7 @@
 #include "uav_nav_core/collision_world.hpp"
 #include "uav_nav_core/path_follower.hpp"
 #include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/action/follow_path.hpp"
 #include "uav_nav_msgs/msg/controller_state.hpp"
 #include "uav_nav_msgs/srv/get_replan_start.hpp"
@@ -112,12 +113,13 @@ private:
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
+  std::string t_map_updates_, map_source_;
   double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
-  rclcpp::Subscription<uav_nav_core::VoxelMap>::SharedPtr map_sub_;
+  std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_pub_;

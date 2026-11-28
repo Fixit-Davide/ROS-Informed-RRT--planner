@@ -22,6 +22,11 @@
       max: [20.0, 20.0, 4.0]
     topics:
       map: voxel_map                  # map_server -> planner_server, controller_server
+      map_updates: voxel_map_updates  # the same map as a stream of changes (other processes)
+    # Where the planner and controller take the map from: "full" = voxel_map, shared without
+    # a copy in the container; "updates" = rebuilt from voxel_map_updates (the launch file
+    # sets this with use_composition:=false).
+    map_source: full
     collision_check_resolution: 0.1   # [m]
 
 map_server:

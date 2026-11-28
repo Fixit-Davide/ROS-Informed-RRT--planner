@@ -27,6 +27,7 @@
 #include "uav_nav_core/global_planner.hpp"
 #include "uav_nav_core/local_planner.hpp"
 #include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/action/compute_path.hpp"
 
 namespace uav_planner_server
@@ -76,7 +77,7 @@ private:
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // parameters
-  std::string map_frame_, map_topic_;
+  std::string map_frame_, map_topic_, map_updates_topic_, map_source_;
   uav_nav_core::Bounds bounds_;
   Eigen::Vector3d plan_box_;
   bool use_global_{true}, direct_if_visible_{true}, fallback_to_route_{true};
@@ -91,7 +92,7 @@ private:
   uav_nav_core::GlobalPlanner::Ptr global_;
   uav_nav_core::LocalPlanner::Ptr local_;
 
-  rclcpp::Subscription<uav_nav_core::VoxelMap>::SharedPtr map_sub_;
+  std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr route_pub_, path_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp_action::Server<ComputePath>::SharedPtr action_server_;

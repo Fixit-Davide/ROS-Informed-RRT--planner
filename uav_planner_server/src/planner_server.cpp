@@ -31,6 +31,8 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
 {
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::string>("topics.map", "voxel_map");
+  declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
+  declare_parameter<std::string>("map_source", "full");  // or "updates" (separate processes)
   declare_parameter<std::vector<double>>("robot.size", {0.90, 0.90, 0.60});
   declare_parameter<double>("robot.planning_margin", 0.15);
   declare_parameter<std::vector<double>>("bounds.min", {-20.0, -20.0, 0.5});
@@ -58,6 +60,11 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
   try {
     map_frame_ = get_parameter("map_frame").as_string();
     map_topic_ = get_parameter("topics.map").as_string();
+    map_updates_topic_ = get_parameter("topics.map_updates").as_string();
+    map_source_ = get_parameter("map_source").as_string();
+    if (map_source_ != "full" && map_source_ != "updates") {
+      throw std::invalid_argument("map_source must be \"full\" or \"updates\"");
+    }
     const Eigen::Vector3d size = toVec(get_parameter("robot.size").as_double_array(), "robot.size");
     // Paths are planned with a slightly larger box than the one the controller checks them
     // with, so a few new voxels next to a fresh path do not immediately trigger a replan.
@@ -114,8 +121,8 @@ PlannerServer::CallbackReturn PlannerServer::on_activate(const rclcpp_lifecycle:
   route_pub_->on_activate();
   path_pub_->on_activate();
   marker_pub_->on_activate();
-  map_sub_ = create_subscription<uav_nav_core::VoxelMap>(
-    map_topic_, uav_nav_core::voxelMapQoS(),
+  map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
+    *this, map_source_, map_topic_, map_updates_topic_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
 
   stop_ = false;
@@ -332,7 +339,7 @@ void PlannerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   if (!active) {
     stat.summary(DiagnosticStatus::WARN, "inactive");
   } else if (!last_map_time_) {
-    stat.summary(DiagnosticStatus::WARN, "no map received on " + map_topic_);
+    stat.summary(DiagnosticStatus::WARN, "no map received on " + (map_sub_ ? map_sub_->topic() : map_topic_));
   } else if (map_age > map_timeout_) {
     stat.summaryf(DiagnosticStatus::WARN, "no map for %.1f s: planning on an old map", map_age);
   } else if (st.last_error != ComputePath::Result::NONE) {

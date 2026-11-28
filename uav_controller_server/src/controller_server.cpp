@@ -52,6 +52,8 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
   declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
   declare_parameter<std::string>("topics.map", "voxel_map");
+  declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
+  declare_parameter<std::string>("map_source", "full");  // or "updates" (separate processes)
   declare_parameter<double>("diagnostics.odometry_timeout", 0.5);
   declare_parameter<double>("diagnostics.status_timeout", 3.0);
   declare_parameter<double>("diagnostics.map_timeout", 3.0);
@@ -90,6 +92,12 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   t_setpoint_ = get_parameter("topics.trajectory_setpoint").as_string();
   t_command_ = get_parameter("topics.vehicle_command").as_string();
   t_map_ = get_parameter("topics.map").as_string();
+  t_map_updates_ = get_parameter("topics.map_updates").as_string();
+  map_source_ = get_parameter("map_source").as_string();
+  if (map_source_ != "full" && map_source_ != "updates") {
+    RCLCPP_ERROR(get_logger(), "map_source must be \"full\" or \"updates\"");
+    return CallbackReturn::FAILURE;
+  }
   odom_timeout_ = get_parameter("diagnostics.odometry_timeout").as_double();
   status_timeout_ = get_parameter("diagnostics.status_timeout").as_double();
   map_timeout_ = get_parameter("diagnostics.map_timeout").as_double();
@@ -138,8 +146,8 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
     t_odom_, px4_qos, [this](VehicleOdometry::SharedPtr m) {odometryCallback(m);});
   status_sub_ = create_subscription<VehicleStatus>(
     t_status_, px4_qos, [this](VehicleStatus::SharedPtr m) {statusCallback(m);});
-  map_sub_ = create_subscription<uav_nav_core::VoxelMap>(
-    t_map_, uav_nav_core::voxelMapQoS(),
+  map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
+    *this, map_source_, t_map_, t_map_updates_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
 
   action_server_ = rclcpp_action::create_server<FollowPath>(
