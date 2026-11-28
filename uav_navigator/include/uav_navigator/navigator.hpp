@@ -1,14 +1,22 @@
 // Navigator: turns a goal (nav2_msgs/NavigateToPose action, or a PoseStamped on /goal_pose
 // from RViz) into compute_path requests to the planner server and follow_path goals to the
-// controller server, the way Nav2's bt_navigator drives its servers:
+// controller server by running a BehaviorTree.CPP tree, the way Nav2's bt_navigator does.
+//
+// The tree comes from bt.xml_file and is built once, at configure, from the node types in
+// bt.plugin_libs (uav_navigator_bt_nodes: WaitForAirborne, PlanSegment, FollowPath; Nav2's
+// control nodes such as PipelineSequence and RecoveryNode; BehaviorTree.CPP's own nodes).
+// The default tree (behavior_trees/navigate_segments.xml):
 //
 //  - waits for the controller to hover (takeoff) before the first plan;
-//  - plans the next local segment while the current one still has local.replan_distance
-//    left, from its end, so the vehicle never stops between segments;
+//  - plans the next local segment while the current one still has replan_distance left, from
+//    its end, so the vehicle never stops between segments;
 //  - replans from just ahead of the reference when the controller reports the path blocked,
 //    or when a new goal comes in while flying;
-//  - retries failed plans with twice the solve time, up to max_attempts, then has the
-//    controller stop along the path (cancel) and aborts the navigation.
+//  - retries failed plans with twice the solve time, up to 3 attempts, then has the controller
+//    stop along the path (cancel) and aborts the navigation.
+//
+// The navigator only feeds the blackboard (goal, controller state), ticks the tree at
+// bt.loop_rate_hz while a navigation runs, and reports its outcome.
 #ifndef UAV_NAVIGATOR__NAVIGATOR_HPP_
 #define UAV_NAVIGATOR__NAVIGATOR_HPP_
 
@@ -16,8 +24,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <Eigen/Core>
+#include <behaviortree_cpp/bt_factory.h>
+#include <behaviortree_cpp/loggers/groot2_publisher.h>
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -26,10 +38,7 @@
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
-#include "uav_nav_msgs/action/compute_path.hpp"
-#include "uav_nav_msgs/action/follow_path.hpp"
 #include "uav_nav_msgs/msg/controller_state.hpp"
-#include "uav_nav_msgs/srv/get_replan_start.hpp"
 
 namespace uav_navigator
 {
@@ -40,14 +49,10 @@ public:
   using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
   using NavigateToPose = nav2_msgs::action::NavigateToPose;
   using NavGoalHandle = rclcpp_action::ServerGoalHandle<NavigateToPose>;
-  using ComputePath = uav_nav_msgs::action::ComputePath;
-  using FollowPath = uav_nav_msgs::action::FollowPath;
-  using FollowGoalHandle = rclcpp_action::ClientGoalHandle<FollowPath>;
-  using GetReplanStart = uav_nav_msgs::srv::GetReplanStart;
   using ControllerState = uav_nav_msgs::msg::ControllerState;
 
   explicit Navigator(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
-  ~Navigator() override = default;
+  ~Navigator() override;
 
 protected:
   CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override;
@@ -57,65 +62,54 @@ protected:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
 
 private:
-  // Why a plan is requested: decides where it starts and which requests may replace it.
-  enum class PlanKind { FROM_HOVER, NEW_GOAL, NEXT_SEGMENT, BLOCKED };
-
   // ---- goals ----
   void goalTopicCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
   void acceptNavigation(const std::shared_ptr<NavGoalHandle> & gh);
   // Goal in map_frame, z defaulted and clamped to the bounds; nullopt if it cannot be used.
   std::optional<Eigen::Vector3d> toMapGoal(const geometry_msgs::msg::PoseStamped & pose);
+  // Puts the goal on the blackboard; starts the tree, or lets the running one switch to it.
   void startNavigation(const Eigen::Vector3d & goal);
   void finishNavigation(bool success, uint16_t code, const std::string & msg);
+  // Halts the tree (its nodes cancel what they started: the vehicle brakes and hovers).
+  void stopNavigation(const std::string & why);
 
-  // ---- planning / following ----
-  void stateCallback(const ControllerState::SharedPtr msg);
-  void requestPlan(PlanKind kind, int attempt = 1);
-  void onPlanResult(uint64_t seq, const rclcpp_action::ClientGoalHandle<ComputePath>::WrappedResult & r);
-  void onPlanFailed(const std::string & why);
-  void sendFollow(const nav_msgs::msg::Path & path, bool final);
-  void onFollowFeedback(
-    FollowGoalHandle::SharedPtr gh, const std::shared_ptr<const FollowPath::Feedback> fb);
-  void onFollowResult(const FollowGoalHandle::WrappedResult & r);
-  void stopVehicle();  // cancel the follow_path goal: brake along the path, hover
-  void tick();         // navigation cancel, NavigateToPose feedback
-  double solveTime(int attempt) const;
+  // ---- tree ----
+  void tick();  // timer: navigation cancel, one tree tick, NavigateToPose feedback
+  void tickTree();
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // ---- parameters ----
-  std::string map_frame_, goal_topic_, compute_path_action_, follow_path_action_;
-  std::string replan_service_, controller_state_topic_;
+  std::string map_frame_, goal_topic_, controller_state_topic_, bt_xml_file_;
+  std::vector<std::string> bt_plugin_libs_;
   Eigen::Vector3d bounds_min_, bounds_max_;
-  double default_goal_altitude_{2.0}, solve_time_{0.5}, replan_distance_{5.0};
-  int max_attempts_{3};
+  double default_goal_altitude_{2.0}, loop_rate_{20.0}, state_timeout_{2.0};
+  int groot_port_{0};
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<ControllerState>::SharedPtr state_sub_;
   rclcpp_action::Server<NavigateToPose>::SharedPtr nav_server_;
-  rclcpp_action::Client<ComputePath>::SharedPtr plan_client_;
-  rclcpp_action::Client<FollowPath>::SharedPtr follow_client_;
-  rclcpp::Client<GetReplanStart>::SharedPtr replan_client_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
+
+  // ---- behavior tree ----
+  // Declared before the tree: the factory holds the plugin libraries the tree's nodes come from.
+  std::unique_ptr<BT::BehaviorTreeFactory> factory_;
+  BT::Blackboard::Ptr blackboard_;
+  std::unique_ptr<BT::Tree> tree_;
+  std::unique_ptr<BT::Groot2Publisher> groot_;
 
   // ---- navigation state (all on this node's executor thread) ----
   std::optional<Eigen::Vector3d> goal_;
-  uint64_t nav_id_{0};            // bumped for every new goal
-  uint64_t follow_nav_id_{0};     // goal the path being flown belongs to
+  uint64_t goal_id_{0};           // bumped for every new goal
+  bool navigating_{false};        // the tree is being ticked
   std::shared_ptr<NavGoalHandle> nav_goal_;  // null for goals from the topic
   rclcpp::Time nav_start_{0, 0, RCL_ROS_TIME};
-  bool waiting_for_hover_{false};
   std::optional<ControllerState> controller_state_;
-  uint64_t plan_seq_{0};          // id of the newest plan request; older answers are ignored
-  bool plan_in_flight_{false};
-  PlanKind plan_kind_{PlanKind::FROM_HOVER};
-  int attempt_{1};
-  bool segment_final_{true};      // the path being flown ends at the goal
-  bool follow_pending_{false};    // follow_path goal sent, not accepted yet
-  FollowGoalHandle::SharedPtr follow_goal_;
-  double distance_remaining_{0.0};
-  int16_t replans_{0};
+  std::optional<rclcpp::Time> last_state_time_;
+  std::string last_result_;       // outcome of the last navigation, for diagnostics
 };
 
 }  // namespace uav_navigator

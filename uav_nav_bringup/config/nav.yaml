@@ -126,15 +126,25 @@ controller_server:
 navigator:
   ros__parameters:
     default_goal_altitude: 2.0        # [m] used when the goal z is below bounds.min (RViz 2D goal)
-    solve_time: 0.5                   # [s] local planner budget, doubled on each retry
-    max_attempts: 3
-    replan_distance: 5.0              # [m] plan the next segment (from this one's end) when this much is left
     topics:
       goal: /goal_pose                # RViz2 "2D Goal Pose"
       controller_state: /controller_server/state
-    compute_path_action: compute_path
-    follow_path_action: follow_path
-    replan_start_service: /controller_server/get_replan_start
+    # The navigation logic is a BehaviorTree.CPP tree. Solve time, retries, replan distance,
+    # recoveries and the action / service names are set in its XML, not here. Empty xml_file:
+    # uav_navigator/behavior_trees/navigate_segments.xml. navigate_segments_wait_and_retry.xml
+    # next to it adds a hover-wait-and-retry recovery.
+    bt:
+      xml_file: ""
+      plugin_libs:                    # node types the trees may use
+        - uav_navigator_bt_nodes      # WaitForAirborne, PlanSegment, FollowPath
+        - nav2_pipeline_sequence_bt_node
+        - nav2_recovery_node_bt_node
+        - nav2_rate_controller_bt_node
+        - nav2_round_robin_node_bt_node
+      loop_rate_hz: 20.0
+      groot_port: 0                   # > 0: watch the tree live in Groot2 on this port
+    diagnostics:
+      controller_state_timeout: 2.0   # [s] WARN without controller state for this long
 
 lifecycle_manager_navigation:
   ros__parameters:

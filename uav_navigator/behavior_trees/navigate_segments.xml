@@ -1,0 +1,37 @@
+<?xml version="1.0"?>
+<!--
+  Default navigation tree of the uav_navigator (bt.xml_file).
+
+  Wait for takeoff, then plan and follow segment after segment. PipelineSequence ticks
+  PlanSegment on every cycle while FollowPath flies: PlanSegment returns SUCCESS at once when
+  nothing needs planning, plans the next segment when the current one has replan_distance left,
+  replans when the controller reports the path blocked or a new goal comes in, and FollowPath
+  sends each new path to the controller, which splices it onto the reference. The navigation
+  succeeds when FollowPath reaches the end of a final path.
+
+  A plan that fails is retried with twice the solve time (PlanSegment doubles it per failure
+  in a row), 3 attempts in all. Then the pipeline fails: FollowPath is halted, the controller
+  brakes along the path and hovers, and the navigation is aborted.
+-->
+<root BTCPP_format="4" main_tree_to_execute="NavigateSegments">
+  <BehaviorTree ID="NavigateSegments">
+    <Sequence name="Navigate">
+      <WaitForAirborne controller_state="{controller_state}"/>
+      <PipelineSequence name="PlanAndFollow">
+        <RetryUntilSuccessful num_attempts="3" name="RetryPlan">
+          <PlanSegment solve_time="0.5" max_solve_time="2.0" replan_distance="5.0"
+                       replan_on_block="true"
+                       goal="{goal}" goal_id="{goal_id}"
+                       segment_id="{segment_id}" segment_final="{segment_final}"
+                       distance_remaining="{distance_remaining}" blocked="{blocked}"
+                       path="{path}" final="{final}" path_id="{path_id}"
+                       path_goal_id="{path_goal_id}" replans="{replans}"/>
+        </RetryUntilSuccessful>
+        <FollowPath path="{path}" final="{final}" path_id="{path_id}"
+                    path_goal_id="{path_goal_id}" goal_id="{goal_id}"
+                    segment_id="{segment_id}" segment_final="{segment_final}"
+                    distance_remaining="{distance_remaining}" blocked="{blocked}"/>
+      </PipelineSequence>
+    </Sequence>
+  </BehaviorTree>
+</root>
