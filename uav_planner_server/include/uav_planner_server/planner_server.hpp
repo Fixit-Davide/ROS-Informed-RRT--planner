@@ -5,6 +5,7 @@
 #define UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -57,6 +58,7 @@ private:
     std::string error_msg;
     std::vector<Eigen::Vector3d> path, route;
     bool final{true};
+    bool route_reused{false};
     double route_time{0.0}, local_time{0.0};
   };
 
@@ -68,6 +70,11 @@ private:
   Plan plan(
     const Eigen::Vector3d & start, const Eigen::Vector3d & goal, double solve_time,
     const std::function<bool()> & cancelled);
+  // The last route, continued from `start`, if it is still usable: same goal, start within
+  // route_reuse.max_deviation of it, and every segment still free in `world`. Else empty.
+  std::vector<Eigen::Vector3d> reuseRoute(
+    const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
+    const Eigen::Vector3d & goal) const;
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   void publishMarkers(const std::vector<Eigen::Vector3d> & pts);
   void stopWorker();
@@ -84,6 +91,8 @@ private:
   double horizon_{10.0}, window_margin_{2.0}, waypoint_spacing_{1.0}, solve_time_{0.5};
   double check_resolution_{0.1};
   double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
+  bool reuse_route_{true};
+  double route_max_deviation_{2.0};  // [m] route_reuse.max_deviation
   std::string global_type_, local_type_;
 
   // The loaders must outlive the plugins they created: declared first, destroyed last.
@@ -107,6 +116,7 @@ private:
   struct Stats
   {
     size_t succeeded{0}, failed{0}, canceled{0};
+    size_t routes_planned{0}, routes_reused{0};
     uint16_t last_error{ComputePath::Result::NONE};
     std::string last_error_msg;
     double last_route_time{0.0}, last_local_time{0.0};
@@ -114,6 +124,10 @@ private:
   mutable std::mutex stats_mutex_;
   Stats stats_;
   std::atomic<bool> busy_{false};
+
+  // The last route planned by the global planner and its goal (worker thread only).
+  std::vector<Eigen::Vector3d> cached_route_;
+  Eigen::Vector3d cached_goal_{Eigen::Vector3d::Constant(std::nan(""))};
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   mutable std::mutex goal_mutex_;

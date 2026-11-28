@@ -62,6 +62,9 @@ map_server:
 planner_server:
   ros__parameters:
     use_global: true                  # false: the local planner plans all the way to the goal
+    route_reuse:                      # keep the last A* route while it is still free
+      enabled: true                   # and the goal is the same: no A* on every segment
+      max_deviation: 2.0              # [m] ... and the start is at most this far from it
     waypoint_spacing: 1.0             # [m] local paths are re-sampled to this spacing (0 = off)
     global_planner:
       plugin: uav_planners::AStarPlanner

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 #include "uav_nav_core/polyline.hpp"
@@ -40,6 +41,9 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<bool>("use_global", true);
   declare_parameter<std::string>("global_planner.plugin", "uav_planners::AStarPlanner");
   declare_parameter<std::string>("local_planner.plugin", "uav_planners::InformedRRTStar");
+  // Keep flying the last A* route while it stays free and the goal is the same.
+  declare_parameter<bool>("route_reuse.enabled", true);
+  declare_parameter<double>("route_reuse.max_deviation", 2.0);
   declare_parameter<double>("local.horizon", 10.0);
   declare_parameter<double>("local.window_margin", 2.0);
   declare_parameter<bool>("local.direct_if_visible", true);
@@ -74,6 +78,8 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     bounds_.max = toVec(get_parameter("bounds.max").as_double_array(), "bounds.max");
     use_global_ = get_parameter("use_global").as_bool();
     horizon_ = get_parameter("local.horizon").as_double();
+    reuse_route_ = get_parameter("route_reuse.enabled").as_bool();
+    route_max_deviation_ = get_parameter("route_reuse.max_deviation").as_double();
     window_margin_ = get_parameter("local.window_margin").as_double();
     direct_if_visible_ = get_parameter("local.direct_if_visible").as_bool();
     fallback_to_route_ = get_parameter("local.fallback_to_route").as_bool();
@@ -227,6 +233,40 @@ void PlannerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> ma
   last_map_time_ = now();
 }
 
+std::vector<Eigen::Vector3d> PlannerServer::reuseRoute(
+  const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
+  const Eigen::Vector3d & goal) const
+{
+  const auto & r = cached_route_;
+  if (r.size() < 2 || !((goal - cached_goal_).norm() < 1e-6) || !world.isFree(start)) {return {};}
+  // Where the start is along the route: the closest point of its closest segment.
+  size_t best_i = 0;
+  double best_d = std::numeric_limits<double>::max();
+  Eigen::Vector3d best_q = r.front();
+  for (size_t i = 0; i + 1 < r.size(); ++i) {
+    const Eigen::Vector3d d = r[i + 1] - r[i];
+    const double len2 = d.squaredNorm();
+    const double t = len2 > 0.0 ? std::clamp((start - r[i]).dot(d) / len2, 0.0, 1.0) : 0.0;
+    const Eigen::Vector3d q = r[i] + t * d;
+    const double dist = (q - start).norm();
+    if (dist < best_d) {
+      best_d = dist;
+      best_i = i;
+      best_q = q;
+    }
+  }
+  if (best_d > route_max_deviation_) {return {};}
+  // From the start straight to the next route point if that is free, else via the closest
+  // point; then the rest of the route.
+  std::vector<Eigen::Vector3d> out{start};
+  if (!world.isSegmentFree(start, r[best_i + 1], check_resolution_)) {out.push_back(best_q);}
+  out.insert(out.end(), r.begin() + static_cast<std::ptrdiff_t>(best_i) + 1, r.end());
+  for (size_t i = 0; i + 1 < out.size(); ++i) {
+    if (!world.isSegmentFree(out[i], out[i + 1], check_resolution_)) {return {};}
+  }
+  return out;
+}
+
 std::shared_ptr<const uav_nav_core::CollisionWorld> PlannerServer::world() const
 {
   std::lock_guard<std::mutex> lk(world_mutex_);
@@ -317,6 +357,7 @@ void PlannerServer::recordOutcome(uint16_t error, const std::string & msg, const
   } else {
     ++stats_.failed;
   }
+  if (!p.route.empty()) {++(p.route_reused ? stats_.routes_reused : stats_.routes_planned);}
   if (error != ComputePath::Result::CANCELED) {
     stats_.last_error = error;
     stats_.last_error_msg = msg;
@@ -354,6 +395,7 @@ void PlannerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   stat.addf("plans succeeded", "%zu", st.succeeded);
   stat.addf("plans failed", "%zu", st.failed);
   stat.addf("plans canceled or superseded", "%zu", st.canceled);
+  stat.addf("routes planned / reused", "%zu / %zu", st.routes_planned, st.routes_reused);
   stat.addf("last route time [s]", "%.3f", st.last_route_time);
   stat.addf("last local time [s]", "%.3f", st.last_local_time);
 }
@@ -383,9 +425,19 @@ PlannerServer::Plan PlannerServer::plan(
     return out;
   }
 
-  // ---- global: route over the whole planning volume ----
+  // ---- global: route over the whole planning volume, or the last one while it is free ----
   const auto t0 = std::chrono::steady_clock::now();
-  out.route = global_->plan(*w, bounds_, start, goal);
+  if (reuse_route_) {out.route = reuseRoute(*w, start, goal);}
+  out.route_reused = !out.route.empty();
+  if (out.route_reused) {
+    RCLCPP_INFO(
+      get_logger(), "Route reused: %zu points, %.1f m left (%.1f ms check)", out.route.size(),
+      uav_nav_core::polylineLength(out.route), 1e3 * secondsSince(t0));
+  } else {
+    out.route = global_->plan(*w, bounds_, start, goal);
+    cached_route_ = out.route;
+    cached_goal_ = goal;
+  }
   out.route_time = secondsSince(t0);
   if (out.route.empty()) {
     out.error = ComputePath::Result::NO_ROUTE;
