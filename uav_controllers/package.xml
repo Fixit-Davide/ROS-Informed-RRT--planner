@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>uav_controllers</name>
+  <version>3.0.0</version>
+  <description>
+    Controller server plugins: path followers that move the reference along the path and turn
+    it into PX4 setpoints. JerkLimitedFollower: speed profile with corner speeds, jerk-limited
+    acceleration, velocity and acceleration feed-forward; limits can be changed at runtime.
+  </description>
+  <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>rclcpp_lifecycle</depend>
+  <depend>pluginlib</depend>
+  <depend>uav_nav_core</depend>
+  <depend>eigen</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

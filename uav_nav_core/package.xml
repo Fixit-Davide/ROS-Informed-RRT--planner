@@ -6,7 +6,8 @@
   <description>
     Shared pieces of the UAV navigation servers: the Bonxai occupancy map and its immutable
     snapshots, box collision checks, the VoxelMap type adapter (zero-copy intra-process map
-    transport) and the global / local planner plugin interfaces.
+    transport), the arc-length path and the global planner, local planner and path
+    follower plugin interfaces.
   </description>
   <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
   <license>TODO</license>

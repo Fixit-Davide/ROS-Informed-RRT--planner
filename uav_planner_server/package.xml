@@ -18,6 +18,7 @@
   <depend>rclcpp_lifecycle</depend>
   <depend>nav_msgs</depend>
   <depend>visualization_msgs</depend>
+  <depend>diagnostic_updater</depend>
   <depend>pluginlib</depend>
   <depend>uav_nav_core</depend>
   <depend>uav_nav_msgs</depend>

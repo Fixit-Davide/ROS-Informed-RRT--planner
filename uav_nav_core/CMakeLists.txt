@@ -18,13 +18,15 @@ find_package(uav_nav_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(bonxai_ros REQUIRED)   # Bonxai: bonxai_core + bonxai_map (ProbabilisticMap)
 
-# Map, collision checks, polylines, the VoxelMap type adapter and the planner plugin
-# interfaces: everything the servers share.
+# Map, collision checks, polylines, the VoxelMap type adapter and the planner and path
+# follower plugin interfaces: everything the servers share.
 add_library(${PROJECT_NAME} SHARED
+  src/arc_length_path.cpp
   src/collision_world.cpp
   src/occupancy_map.cpp
   src/polyline.cpp
   src/voxel_map.cpp
+  src/voxel_map_update.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -49,10 +51,16 @@ install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_arc_length_path test/test_arc_length_path.cpp)
+  target_link_libraries(test_arc_length_path ${PROJECT_NAME})
+  ament_add_gtest(test_incremental_map test/test_incremental_map.cpp)
+  target_link_libraries(test_incremental_map ${PROJECT_NAME})
   ament_add_gtest(test_occupancy_map test/test_occupancy_map.cpp)
   target_link_libraries(test_occupancy_map ${PROJECT_NAME})
   ament_add_gtest(test_polyline test/test_polyline.cpp)
   target_link_libraries(test_polyline ${PROJECT_NAME})
+  ament_add_gtest(test_voxel_map_update test/test_voxel_map_update.cpp)
+  target_link_libraries(test_voxel_map_update ${PROJECT_NAME})
   ament_add_gtest(test_voxel_map test/test_voxel_map.cpp SKIP_LINKING_MAIN_LIBRARIES)
   target_link_libraries(test_voxel_map ${PROJECT_NAME} gtest)
 endif()

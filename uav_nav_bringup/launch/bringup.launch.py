@@ -3,8 +3,8 @@
 use_composition:=true (default) loads the four servers into one component container with
 intra-process comms, so the map server's voxel_map snapshots reach the planner and controller
 servers without being copied or serialized. use_composition:=false runs each server in its
-own process (the map then travels as uav_nav_msgs/VoxelMap messages), useful to debug or
-restart one server alone.
+own process (the planner and controller then rebuild the map from the uav_nav_msgs/VoxelMapUpdate
+change stream), useful to debug or restart one server alone.
 """
 import os
 
@@ -17,6 +17,7 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
+from nav2_common.launch import RewrittenYaml
 
 # (package, component plugin, executable, node name), in lifecycle start-up order.
 SERVERS = [
@@ -30,13 +31,15 @@ SERVERS = [
 
 def generate_launch_description():
     share = get_package_share_directory('uav_nav_bringup')
-    params = LaunchConfiguration('params_file')
     use_sim_time = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
-    overrides = {
-        'use_sim_time': use_sim_time,
-        'auto_arm': ParameterValue(LaunchConfiguration('auto_arm'), value_type=bool),
-    }
-    server_params = [params, overrides]
+    # auto_arm sits in the controller's own section of the params file, and a node's own
+    # section beats any override passed as a dict or with -p (both land under /**): rewrite it
+    # in the file instead, the way Nav2's bringup does.
+    params = RewrittenYaml(
+        source_file=LaunchConfiguration('params_file'),
+        param_rewrites={'auto_arm': LaunchConfiguration('auto_arm')},
+        convert_types=True)
+    server_params = [params, {'use_sim_time': use_sim_time}]
     log_args = ['--ros-args', '--log-level', LaunchConfiguration('log_level')]
 
     composed = ComposableNodeContainer(
@@ -55,9 +58,13 @@ def generate_launch_description():
         ],
         condition=IfCondition(LaunchConfiguration('use_composition')),
     )
+    # Separate processes: the planner and controller rebuild the map from the change stream
+    # (voxel_map_updates) instead of receiving the whole map with every scan.
+    from_updates = {'planner_server', 'controller_server'}
     separate = GroupAction(
         [Node(package=pkg, executable=exe, name=name, output='screen',
-              parameters=server_params, arguments=log_args)
+              parameters=server_params + ([{'map_source': 'updates'}] if name in from_updates else []),
+              arguments=log_args)
          for pkg, _, exe, name in SERVERS],
         condition=UnlessCondition(LaunchConfiguration('use_composition')),
     )

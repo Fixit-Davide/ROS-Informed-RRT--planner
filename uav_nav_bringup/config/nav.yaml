@@ -6,6 +6,10 @@
 #
 # In the default composition mode all four run in one component container with
 # intra-process comms, so voxel_map snapshots are shared, not copied.
+#
+# Every server reports its health on /diagnostics once a second (diagnostic_updater):
+#   ros2 topic echo /diagnostics   or   ros2 run rqt_runtime_monitor rqt_runtime_monitor
+# The diagnostics.* parameters set when a missing input turns a status to WARN or ERROR.
 
 /**:
   ros__parameters:
@@ -18,6 +22,11 @@
       max: [20.0, 20.0, 4.0]
     topics:
       map: voxel_map                  # map_server -> planner_server, controller_server
+      map_updates: voxel_map_updates  # the same map as a stream of changes (other processes)
+    # Where the planner and controller take the map from: "full" = voxel_map, shared without
+    # a copy in the container; "updates" = rebuilt from voxel_map_updates (the launch file
+    # sets this with use_composition:=false).
+    map_source: full
     collision_check_resolution: 0.1   # [m]
 
 map_server:
@@ -36,16 +45,26 @@ map_server:
       min: 0.12
       max: 0.97
     exact_rays: true                  # false: Bresenham rays, ~20 % faster, slightly coarser
-    republish_period: 1.0             # [s] republish the map when no scan came in
+    republish_period: 1.0             # [s] republish the map when it did not change
+    updates:
+      keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
+    # Bonxai map to start from (saved with ~/save_map): a known area need not be mapped
+    # again. ~/reset_map (called on takeoff) goes back to it instead of to an empty map.
+    map_file: ""
     markers:
       publish_rate_hz: 2.0            # ~/occupied_voxels for RViz (0 = off)
       max_z: 5.0                      # [m] top of the colour scale
+    diagnostics:
+      scan_timeout: 1.0               # [s] WARN when no scan was inserted for this long
 
 # Two levels: a global route over the whole planning volume, then the local planner plans the
 # flyable path along its first local.horizon metres, inside a window around that part of it.
 planner_server:
   ros__parameters:
     use_global: true                  # false: the local planner plans all the way to the goal
+    route_reuse:                      # keep the last A* route while it is still free
+      enabled: true                   # and the goal is the same: no A* on every segment
+      max_deviation: 2.0              # [m] ... and the start is at most this far from it
     waypoint_spacing: 1.0             # [m] local paths are re-sampled to this spacing (0 = off)
     global_planner:
       plugin: uav_planners::AStarPlanner
@@ -72,6 +91,8 @@ planner_server:
       direct_if_visible: true         # straight line, no solve, when the local goal is in sight
       fallback_to_route: true         # if the local planner finds nothing, fly the route instead
       solve_time: 0.5                 # [s] default budget (the navigator sends its own)
+    diagnostics:
+      map_timeout: 3.0                # [s] WARN when no map arrived for this long
 
 controller_server:
   ros__parameters:
@@ -83,16 +104,21 @@ controller_server:
     block_check_rate_hz: 2.0          # path-ahead collision check against the latest map
     acceptance_radius: 0.3            # [m]
     takeoff_altitude: 2.0             # [m] above the arming position
-    # Path following: a reference moves along the path with bounded acceleration and PX4 gets
-    # position + velocity feed-forward, so the drone flies through waypoints without stopping.
-    max_speed: 1.5                    # [m/s]
-    max_accel: 1.0                    # [m/s^2] along the path (braking uses up to 2x)
-    max_lateral_accel: 1.0            # [m/s^2] sets the corner speeds
-    max_jerk: 2.0                     # [m/s^3] smooths the start and end of accelerations
-    max_yaw_rate: 1.0                 # [rad/s] yaw follows the path tangent
-    tracking_lag_soft: 1.0            # [m] reference slows down above this distance from the drone
-    tracking_lag_max: 2.0             # [m] ... and waits for the drone at this distance
     stop_margin: 0.5                  # [m] stop this far before a newly blocked path section
+    # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
+    # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
+    # position + velocity + acceleration feed-forward, so the drone flies through waypoints
+    # without stopping. Its limits can be changed in flight, e.g.
+    #   ros2 param set /controller_server path_follower.max_speed 1.0
+    path_follower:
+      plugin: uav_controllers::JerkLimitedFollower
+      max_speed: 1.5                  # [m/s]
+      max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
+      max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
+      max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
+      max_yaw_rate: 1.0               # [rad/s] yaw follows the path tangent
+      tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
+      tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
     auto_arm: false                   # true: switch to OFFBOARD and arm by itself (SITL)
     reset_map_on_takeoff: true        # forget what the lidar saw on the ground
     map_reset_service: /map_server/reset_map
@@ -105,19 +131,33 @@ controller_server:
       offboard_control_mode: /fmu/in/offboard_control_mode
       trajectory_setpoint: /fmu/in/trajectory_setpoint
       vehicle_command: /fmu/in/vehicle_command
+    diagnostics:
+      odometry_timeout: 0.5           # [s] older odometry: ERROR when airborne, WARN on the ground
+      status_timeout: 3.0             # [s] WARN without vehicle_status for this long
+      map_timeout: 3.0                # [s] WARN when following a path on an older map
 
 navigator:
   ros__parameters:
     default_goal_altitude: 2.0        # [m] used when the goal z is below bounds.min (RViz 2D goal)
-    solve_time: 0.5                   # [s] local planner budget, doubled on each retry
-    max_attempts: 3
-    replan_distance: 5.0              # [m] plan the next segment (from this one's end) when this much is left
     topics:
       goal: /goal_pose                # RViz2 "2D Goal Pose"
       controller_state: /controller_server/state
-    compute_path_action: compute_path
-    follow_path_action: follow_path
-    replan_start_service: /controller_server/get_replan_start
+    # The navigation logic is a BehaviorTree.CPP tree. Solve time, retries, replan distance,
+    # recoveries and the action / service names are set in its XML, not here. Empty xml_file:
+    # uav_navigator/behavior_trees/navigate_segments.xml. navigate_segments_wait_and_retry.xml
+    # next to it adds a hover-wait-and-retry recovery.
+    bt:
+      xml_file: ""
+      plugin_libs:                    # node types the trees may use
+        - uav_navigator_bt_nodes      # WaitForAirborne, PlanSegment, FollowPath
+        - nav2_pipeline_sequence_bt_node
+        - nav2_recovery_node_bt_node
+        - nav2_rate_controller_bt_node
+        - nav2_round_robin_node_bt_node
+      loop_rate_hz: 20.0
+      groot_port: 0                   # > 0: watch the tree live in Groot2 on this port
+    diagnostics:
+      controller_state_timeout: 2.0   # [s] WARN without controller state for this long
 
 lifecycle_manager_navigation:
   ros__parameters:

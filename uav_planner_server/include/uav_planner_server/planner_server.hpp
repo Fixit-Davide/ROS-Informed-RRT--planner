@@ -5,14 +5,18 @@
 #define UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <Eigen/Core>
+#include <diagnostic_updater/diagnostic_updater.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -24,6 +28,7 @@
 #include "uav_nav_core/global_planner.hpp"
 #include "uav_nav_core/local_planner.hpp"
 #include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/action/compute_path.hpp"
 
 namespace uav_planner_server
@@ -53,6 +58,7 @@ private:
     std::string error_msg;
     std::vector<Eigen::Vector3d> path, route;
     bool final{true};
+    bool route_reused{false};
     double route_time{0.0}, local_time{0.0};
   };
 
@@ -64,17 +70,30 @@ private:
   Plan plan(
     const Eigen::Vector3d & start, const Eigen::Vector3d & goal, double solve_time,
     const std::function<bool()> & cancelled);
+  // The last route, continued from `start`, if it is still usable: same goal, start within
+  // route_reuse.max_deviation of it, and every segment still free in `world`. Else empty.
+  std::vector<Eigen::Vector3d> reuseRoute(
+    const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
+    const Eigen::Vector3d & goal) const;
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   void publishMarkers(const std::vector<Eigen::Vector3d> & pts);
   void stopWorker();
+  // Counts the outcome of a request for /diagnostics (worker thread).
+  void recordOutcome(uint16_t error, const std::string & msg, const Plan & p);
+  // /diagnostics: map age, plugins, plan outcomes and times.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // parameters
-  std::string map_frame_, map_topic_;
+  std::string map_frame_, map_topic_, map_updates_topic_, map_source_;
   uav_nav_core::Bounds bounds_;
   Eigen::Vector3d plan_box_;
   bool use_global_{true}, direct_if_visible_{true}, fallback_to_route_{true};
   double horizon_{10.0}, window_margin_{2.0}, waypoint_spacing_{1.0}, solve_time_{0.5};
   double check_resolution_{0.1};
+  double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
+  bool reuse_route_{true};
+  double route_max_deviation_{2.0};  // [m] route_reuse.max_deviation
+  std::string global_type_, local_type_;
 
   // The loaders must outlive the plugins they created: declared first, destroyed last.
   std::unique_ptr<pluginlib::ClassLoader<uav_nav_core::GlobalPlanner>> global_loader_;
@@ -82,7 +101,7 @@ private:
   uav_nav_core::GlobalPlanner::Ptr global_;
   uav_nav_core::LocalPlanner::Ptr local_;
 
-  rclcpp::Subscription<uav_nav_core::VoxelMap>::SharedPtr map_sub_;
+  std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr route_pub_, path_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp_action::Server<ComputePath>::SharedPtr action_server_;
@@ -91,6 +110,25 @@ private:
   std::shared_ptr<const uav_nav_core::CollisionWorld> world_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
   bool warned_frame_{false};
+  std::optional<rclcpp::Time> last_map_time_;  // executor thread only
+
+  // Plan outcomes, written by the worker thread, read by the diagnostics.
+  struct Stats
+  {
+    size_t succeeded{0}, failed{0}, canceled{0};
+    size_t routes_planned{0}, routes_reused{0};
+    uint16_t last_error{ComputePath::Result::NONE};
+    std::string last_error_msg;
+    double last_route_time{0.0}, last_local_time{0.0};
+  };
+  mutable std::mutex stats_mutex_;
+  Stats stats_;
+  std::atomic<bool> busy_{false};
+
+  // The last route planned by the global planner and its goal (worker thread only).
+  std::vector<Eigen::Vector3d> cached_route_;
+  Eigen::Vector3d cached_goal_{Eigen::Vector3d::Constant(std::nan(""))};
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   mutable std::mutex goal_mutex_;
   std::condition_variable goal_cv_;

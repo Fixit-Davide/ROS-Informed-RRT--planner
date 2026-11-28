@@ -1,0 +1,5 @@
+# Write the whole probabilistic map (occupied and free space) to a file, in Bonxai's format.
+string filename
+---
+bool success
+string message

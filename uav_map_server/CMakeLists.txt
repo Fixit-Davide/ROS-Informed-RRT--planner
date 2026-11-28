@@ -17,6 +17,7 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(visualization_msgs REQUIRED)
+find_package(diagnostic_updater REQUIRED)
 find_package(message_filters REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -35,6 +36,7 @@ target_link_libraries(${PROJECT_NAME}
   ${sensor_msgs_TARGETS}
   ${std_srvs_TARGETS}
   ${visualization_msgs_TARGETS}
+  diagnostic_updater::diagnostic_updater
   message_filters::message_filters
   tf2::tf2
   tf2_ros::tf2_ros

@@ -1,0 +1,36 @@
+<?xml version="1.0"?>
+<!--
+  navigate_segments.xml with a recovery behaviour, as an example of changing the navigation
+  without touching code: select it with the navigator parameter
+    bt.xml_file: <share>/uav_navigator/behavior_trees/navigate_segments_wait_and_retry.xml
+
+  When planning fails 3 times in a row (or the controller gives up on a path), the pipeline is
+  halted: the controller brakes along the path and hovers. Instead of aborting, the tree waits
+  3 s in hover (the lidar keeps mapping, a moving obstacle may clear) and starts again with a
+  plan from the hover point, up to 2 times.
+-->
+<root BTCPP_format="4" main_tree_to_execute="NavigateSegmentsWaitAndRetry">
+  <BehaviorTree ID="NavigateSegmentsWaitAndRetry">
+    <Sequence name="Navigate">
+      <WaitForAirborne controller_state="{controller_state}"/>
+      <RecoveryNode number_of_retries="2" name="WaitAndRetry">
+        <PipelineSequence name="PlanAndFollow">
+          <RetryUntilSuccessful num_attempts="3" name="RetryPlan">
+            <PlanSegment solve_time="0.5" max_solve_time="2.0" replan_distance="5.0"
+                         replan_on_block="true"
+                         goal="{goal}" goal_id="{goal_id}"
+                         segment_id="{segment_id}" segment_final="{segment_final}"
+                         distance_remaining="{distance_remaining}" blocked="{blocked}"
+                         path="{path}" final="{final}" path_id="{path_id}"
+                         path_goal_id="{path_goal_id}" replans="{replans}"/>
+          </RetryUntilSuccessful>
+          <FollowPath path="{path}" final="{final}" path_id="{path_id}"
+                      path_goal_id="{path_goal_id}" goal_id="{goal_id}"
+                      segment_id="{segment_id}" segment_final="{segment_final}"
+                      distance_remaining="{distance_remaining}" blocked="{blocked}"/>
+        </PipelineSequence>
+        <Sleep msec="3000" name="HoverAndWait"/>
+      </RecoveryNode>
+    </Sequence>
+  </BehaviorTree>
+</root>

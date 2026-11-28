@@ -39,13 +39,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("collision_check_resolution", 0.1);
   declare_parameter<double>("acceptance_radius", 0.3);
   declare_parameter<double>("takeoff_altitude", 2.0);
-  declare_parameter<double>("max_speed", 1.5);
-  declare_parameter<double>("max_accel", 1.0);
-  declare_parameter<double>("max_lateral_accel", 1.0);
-  declare_parameter<double>("max_jerk", 2.0);
-  declare_parameter<double>("max_yaw_rate", 1.0);
-  declare_parameter<double>("tracking_lag_soft", 1.0);
-  declare_parameter<double>("tracking_lag_max", 2.0);
+  declare_parameter<std::string>("path_follower.plugin", "uav_controllers::JerkLimitedFollower");
   declare_parameter<double>("stop_margin", 0.5);
   declare_parameter<bool>("auto_arm", false);
   declare_parameter<bool>("reset_map_on_takeoff", true);
@@ -58,6 +52,11 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
   declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
   declare_parameter<std::string>("topics.map", "voxel_map");
+  declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
+  declare_parameter<std::string>("map_source", "full");  // or "updates" (separate processes)
+  declare_parameter<double>("diagnostics.odometry_timeout", 0.5);
+  declare_parameter<double>("diagnostics.status_timeout", 3.0);
+  declare_parameter<double>("diagnostics.map_timeout", 3.0);
 }
 
 // ============================================================================
@@ -80,17 +79,11 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   check_resolution_ = get_parameter("collision_check_resolution").as_double();
   acceptance_radius_ = get_parameter("acceptance_radius").as_double();
   takeoff_altitude_ = get_parameter("takeoff_altitude").as_double();
-  traj_limits_.max_speed = get_parameter("max_speed").as_double();
-  traj_limits_.max_accel = get_parameter("max_accel").as_double();
-  traj_limits_.max_lateral_accel = get_parameter("max_lateral_accel").as_double();
-  traj_limits_.max_jerk = get_parameter("max_jerk").as_double();
-  max_yaw_rate_ = get_parameter("max_yaw_rate").as_double();
-  lag_soft_ = get_parameter("tracking_lag_soft").as_double();
-  lag_max_ = get_parameter("tracking_lag_max").as_double();
   stop_margin_ = get_parameter("stop_margin").as_double();
   auto_arm_ = get_parameter("auto_arm").as_bool();
   reset_map_on_takeoff_ = get_parameter("reset_map_on_takeoff").as_bool();
   reset_service_ = get_parameter("map_reset_service").as_string();
+  follower_type_ = get_parameter("path_follower.plugin").as_string();
   target_system_ = static_cast<int>(get_parameter("px4.target_system").as_int());
   target_component_ = static_cast<int>(get_parameter("px4.target_component").as_int());
   t_odom_ = get_parameter("topics.vehicle_odometry").as_string();
@@ -99,6 +92,15 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   t_setpoint_ = get_parameter("topics.trajectory_setpoint").as_string();
   t_command_ = get_parameter("topics.vehicle_command").as_string();
   t_map_ = get_parameter("topics.map").as_string();
+  t_map_updates_ = get_parameter("topics.map_updates").as_string();
+  map_source_ = get_parameter("map_source").as_string();
+  if (map_source_ != "full" && map_source_ != "updates") {
+    RCLCPP_ERROR(get_logger(), "map_source must be \"full\" or \"updates\"");
+    return CallbackReturn::FAILURE;
+  }
+  odom_timeout_ = get_parameter("diagnostics.odometry_timeout").as_double();
+  status_timeout_ = get_parameter("diagnostics.status_timeout").as_double();
+  map_timeout_ = get_parameter("diagnostics.map_timeout").as_double();
   if (!(control_rate_ > 2.0) || !(block_check_rate_ > 0.0)) {
     RCLCPP_ERROR(get_logger(), "rate_hz must be > 2 (PX4 offboard) and block_check_rate_hz > 0");
     return CallbackReturn::FAILURE;
@@ -111,11 +113,22 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   traj_pub_ = create_publisher<nav_msgs::msg::Path>("~/trajectory", rclcpp::QoS(1).transient_local());
   reset_client_ = create_client<std_srvs::srv::Empty>(reset_service_);
   world_ = std::make_shared<const uav_nav_core::CollisionWorld>(nullptr, robot_size_);
+  try {
+    follower_ = follower_loader_.createSharedInstance(follower_type_);
+    follower_->configure(shared_from_this(), "path_follower");
+  } catch (const std::exception & e) {
+    RCLCPP_ERROR(get_logger(), "Cannot load path follower '%s': %s", follower_type_.c_str(), e.what());
+    follower_.reset();
+    return CallbackReturn::FAILURE;
+  }
 
   RCLCPP_INFO(
-    get_logger(), "Configured: %.0f Hz, frame %s, auto_arm %s, %.1f m/s max", control_rate_,
+    get_logger(), "Configured: %.0f Hz, frame %s, auto_arm %s, follower %s", control_rate_,
     world_frame_ == WorldFrame::ENU ? "ENU" : "NWU", auto_arm_ ? "true" : "false",
-    traj_limits_.max_speed);
+    follower_type_.c_str());
+  diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
+  diagnostics_->setHardwareID("px4 system " + std::to_string(target_system_));
+  diagnostics_->add("controller", this, &ControllerServer::diagnose);
   return CallbackReturn::SUCCESS;
 }
 
@@ -126,14 +139,15 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
   command_pub_->on_activate();
   state_pub_->on_activate();
   traj_pub_->on_activate();
+  follower_->activate();
 
   const auto px4_qos = rclcpp::SensorDataQoS().keep_last(5);
   odom_sub_ = create_subscription<VehicleOdometry>(
     t_odom_, px4_qos, [this](VehicleOdometry::SharedPtr m) {odometryCallback(m);});
   status_sub_ = create_subscription<VehicleStatus>(
     t_status_, px4_qos, [this](VehicleStatus::SharedPtr m) {statusCallback(m);});
-  map_sub_ = create_subscription<uav_nav_core::VoxelMap>(
-    t_map_, uav_nav_core::voxelMapQoS(),
+  map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
+    *this, map_source_, t_map_, t_map_updates_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
 
   action_server_ = rclcpp_action::create_server<FollowPath>(
@@ -171,8 +185,8 @@ ControllerServer::CallbackReturn ControllerServer::on_deactivate(const rclcpp_li
   command_pub_->on_deactivate();
   state_pub_->on_deactivate();
   traj_pub_->on_deactivate();
-  traj_ = PathTrajectory();
-  ++traj_version_;
+  follower_->deactivate();
+  clearPath();
   state_ = State::WAIT_FOR_ODOM;
   odom_received_ = status_received_ = false;
   last_tick_.reset();
@@ -186,8 +200,11 @@ ControllerServer::CallbackReturn ControllerServer::on_cleanup(const rclcpp_lifec
   command_pub_.reset();
   state_pub_.reset();
   traj_pub_.reset();
+  diagnostics_.reset();
   reset_client_.reset();
   world_.reset();
+  if (follower_) {follower_->cleanup();}
+  follower_.reset();
   return CallbackReturn::SUCCESS;
 }
 
@@ -215,6 +232,7 @@ void ControllerServer::odometryCallback(const VehicleOdometry::SharedPtr msg)
   position_ = nedToWorld({msg->position[0], msg->position[1], msg->position[2]}, world_frame_);
   yaw_ = nedYawToWorld(yawFromPx4Quaternion(msg->q.data()), world_frame_);
   odom_received_ = true;
+  last_odom_time_ = now();
 }
 
 void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
@@ -222,12 +240,14 @@ void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
   nav_state_ = msg->nav_state;
   arming_state_ = msg->arming_state;
   status_received_ = true;
+  last_status_time_ = now();
 }
 
 void ControllerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map)
 {
   if (map && map->snapshot) {
     world_ = std::make_shared<const uav_nav_core::CollisionWorld>(map->snapshot, robot_size_);
+    last_map_time_ = now();
   }
 }
 
@@ -266,7 +286,7 @@ void ControllerServer::acceptPath(const std::shared_ptr<GoalHandle> & gh)
   finishGoal(false, FollowPath::Result::REPLACED, "replaced by a newer path");
   goal_ = gh;
   goal_final_ = goal->final;
-  if (!startTrajectory(std::move(pts))) {
+  if (!startPath(pts)) {
     if (goal_final_) {
       RCLCPP_INFO(get_logger(), "GOAL REACHED (already there)");
       finishGoal(true, FollowPath::Result::NONE, "");
@@ -282,18 +302,18 @@ void ControllerServer::replanStart(
   std::shared_ptr<uav_nav_msgs::srv::GetReplanStart::Response> res)
 {
   Eigen::Vector3d start = hold_position_;
-  res->following = state_ == State::FOLLOW_PATH && !traj_.empty() && !stop_and_hover_;
+  res->following = state_ == State::FOLLOW_PATH && following() && !stop_and_hover_;
   if (res->following) {
     // Plan from where the reference will be when the plan arrives (it keeps moving
     // meanwhile), but not beyond the point where it has to stop.
-    double s = traj_.length();
+    double s = path_->length();
     if (!req->from_end) {
-      const double s_stop = brake_s_ ? *brake_s_ : traj_.length();
       s = std::clamp(
-        s_ref_ + v_ref_ * std::max(0.0, req->lookahead_time), s_ref_, std::max(s_ref_, s_stop));
+        ref_.s + ref_.v * std::max(0.0, req->lookahead_time), ref_.s,
+        std::max(ref_.s, stopArcLength()));
     }
-    replan_from_ = std::make_pair(traj_version_, s);
-    start = traj_.position(s);
+    replan_from_ = std::make_pair(path_version_, s);
+    start = path_->position(s);
   }
   res->start.x = start.x();
   res->start.y = start.y();
@@ -321,13 +341,7 @@ void ControllerServer::controlLoop()
   {
     RCLCPP_WARN(get_logger(), "Vehicle left offboard mode or disarmed: path aborted");
     finishGoal(false, FollowPath::Result::PILOT_OVERRIDE, "vehicle left OFFBOARD or disarmed");
-    traj_ = PathTrajectory();
-    ++traj_version_;
-    v_ref_ = 0.0;
-    brake_s_.reset();
-    blocked_ = false;
-    stop_and_hover_ = false;
-    replan_from_.reset();
+    clearPath();
     hold_position_ = position_;
     hold_yaw_ = yaw_;
     offboard_counter_ = 0;
@@ -339,8 +353,8 @@ void ControllerServer::controlLoop()
 
   // A canceled goal: brake along the path, then hover (followTrajectory ends the goal).
   if (goal_ && goal_->is_canceling() && !stop_and_hover_) {
-    if (state_ == State::FOLLOW_PATH && !traj_.empty()) {
-      const double stop = s_ref_ + v_ref_ * v_ref_ / (2.0 * traj_limits_.max_accel);
+    if (state_ == State::FOLLOW_PATH && following()) {
+      const double stop = ref_.s + follower_->stoppingDistance(ref_);
       brake_s_ = brake_s_ ? std::min(*brake_s_, stop) : stop;
       stop_and_hover_ = true;
       RCLCPP_INFO(get_logger(), "Path canceled: stopping along the path, then hovering");
@@ -401,7 +415,7 @@ void ControllerServer::controlLoop()
       break;
 
     case State::FOLLOW_PATH:
-      followTrajectory(dt);
+      followPath(dt);
       break;
   }
 
@@ -412,20 +426,26 @@ void ControllerServer::controlLoop()
 void ControllerServer::enterHover(const Eigen::Vector3d & p)
 {
   hold_position_ = p;
-  v_ref_ = 0.0;
-  a_ref_ = 0.0;
+  clearPath();
+  state_ = State::HOVER;
+  publishState(true);
+}
+
+void ControllerServer::clearPath()
+{
+  path_.reset();
+  ++path_version_;
+  ref_.s = ref_.v = ref_.a = 0.0;
   brake_s_.reset();
   blocked_ = false;
   stop_and_hover_ = false;
   replan_from_.reset();
-  state_ = State::HOVER;
-  publishState(true);
 }
 
 // Checks the remaining part of the path against the latest map; brakes before a block.
 void ControllerServer::blockCheck()
 {
-  if (state_ != State::FOLLOW_PATH || traj_.empty() || !goal_ || blocked_ || stop_and_hover_ ||
+  if (state_ != State::FOLLOW_PATH || !following() || !goal_ || blocked_ || stop_and_hover_ ||
     !world_)
   {
     return;
@@ -437,140 +457,97 @@ void ControllerServer::blockCheck()
   const double step = std::max(check_resolution_, 0.05);
   std::optional<double> s_block;
   bool seen_free = false;
-  for (double s = s_ref_; s <= traj_.length() + 1e-9; s += step) {
-    if (world_->isFree(traj_.position(s))) {
+  for (double s = ref_.s; s <= path_->length() + 1e-9; s += step) {
+    if (world_->isFree(path_->position(s))) {
       seen_free = true;
-    } else if (seen_free || s - s_ref_ > stop_margin_) {
-      s_block = seen_free ? s : s_ref_;
+    } else if (seen_free || s - ref_.s > stop_margin_) {
+      s_block = seen_free ? s : ref_.s;
       break;
     }
   }
   if (s_block) {
-    const double brake = std::max(s_ref_, *s_block - stop_margin_);
+    const double brake = std::max(ref_.s, *s_block - stop_margin_);
     brake_s_ = brake_s_ ? std::min(*brake_s_, brake) : brake;
     blocked_ = true;
     blocked_s_ = *s_block;
     RCLCPP_WARN(
       get_logger(), "Path blocked %.1f m ahead: braking, replan needed",
-      std::max(0.0, *s_block - s_ref_));
+      std::max(0.0, *s_block - ref_.s));
     publishFeedback();
   }
 }
 
-bool ControllerServer::startTrajectory(std::vector<Eigen::Vector3d> waypoints)
+bool ControllerServer::startPath(const std::vector<Eigen::Vector3d> & waypoints)
 {
   std::vector<Eigen::Vector3d> pts;
-  if (state_ == State::FOLLOW_PATH && !traj_.empty()) {
+  if (state_ == State::FOLLOW_PATH && following()) {
     // Splice: keep the reference where it is and continue along the old (free) path to the
     // replan start, then the new path. If the reference already passed the replan start (or
-    // the path did not come from a get_replan_start answer on this trajectory), join the new
-    // path at the point closest to the reference instead.
-    const Eigen::Vector3d ref = traj_.position(s_ref_);
-    const bool known = replan_from_ && replan_from_->first == traj_version_;
-    if (known && s_ref_ <= replan_from_->second + 1e-6) {
-      pts = traj_.slice(s_ref_, replan_from_->second);
+    // the path did not come from a get_replan_start answer on this path), join the new path
+    // at the point closest to the reference instead. Speed, acceleration and yaw carry over.
+    const Eigen::Vector3d ref = path_->position(ref_.s);
+    const bool known = replan_from_ && replan_from_->first == path_version_;
+    if (known && ref_.s <= replan_from_->second + 1e-6) {
+      pts = path_->slice(ref_.s, replan_from_->second);
       pts.insert(pts.end(), waypoints.begin() + (waypoints.size() > 1 ? 1 : 0), waypoints.end());
     } else {
-      const PathTrajectory fresh(waypoints, traj_limits_);
+      const uav_nav_core::ArcLengthPath fresh(waypoints);
       pts.push_back(ref);
       const auto rest = fresh.slice(fresh.project(ref), fresh.length());
       pts.insert(pts.end(), rest.begin(), rest.end());
     }
   } else {
-    // From hover: start at the hold point so the reference does not jump.
+    // From hover: start at rest at the hold point so the reference does not jump.
     pts.push_back(hold_position_);
     pts.insert(pts.end(), waypoints.begin(), waypoints.end());
-    v_ref_ = 0.0;
-    a_ref_ = 0.0;
-    yaw_ref_ = hold_yaw_;
+    ref_ = uav_nav_core::Reference{};
+    ref_.yaw = hold_yaw_;
   }
-  traj_ = PathTrajectory(std::move(pts), traj_limits_);
-  ++traj_version_;
-  s_ref_ = 0.0;
+  auto path = std::make_shared<const uav_nav_core::ArcLengthPath>(pts);
+  path_.reset();
+  ++path_version_;
+  ref_.s = 0.0;
   brake_s_.reset();
   blocked_ = false;
   stop_and_hover_ = false;
   replan_from_.reset();
-  if (traj_.empty()) {return false;}
+  if (path->empty()) {return false;}
+  path_ = std::move(path);
+  follower_->setPath(path_);
   state_ = State::FOLLOW_PATH;
   publishTrajectory();
   publishState(true);
   RCLCPP_INFO(
-    get_logger(), "Following path: %.1f m, %zu points, entry speed %.2f m/s%s", traj_.length(),
-    traj_.points().size(), v_ref_, goal_final_ ? "" : " (more segments follow)");
+    get_logger(), "Following path: %.1f m, %zu points, entry speed %.2f m/s%s", path_->length(),
+    path_->points().size(), ref_.v, goal_final_ ? "" : " (more segments follow)");
   return true;
 }
 
-// Moves the reference along the trajectory with bounded acceleration and sends PX4 position,
-// velocity feed-forward and a rate-limited yaw, so the vehicle flies through the waypoints
-// instead of stopping at each of them.
-void ControllerServer::followTrajectory(double dt)
+// The follower plugin moves the reference along the path (up to the stop point) and gives
+// the setpoint; this server sends it and decides when the path is done.
+void ControllerServer::followPath(double dt)
 {
-  if (traj_.empty()) {
-    finishGoal(false, FollowPath::Result::INVALID_PATH, "no trajectory to follow");
+  if (!following()) {
+    finishGoal(false, FollowPath::Result::INVALID_PATH, "no path to follow");
     enterHover(position_);
     return;
   }
-  const double a = traj_limits_.max_accel;
-  // Speed limit here and where the reference will be once a jerk-limited deceleration has
-  // ramped in (a / max_jerk seconds), so braking starts early enough to be smooth.
-  const double s_ahead = s_ref_ + v_ref_ * a / traj_limits_.max_jerk;
-  double v_cap = std::min(traj_.speedLimit(s_ref_), traj_.speedLimit(s_ahead));
-  if (brake_s_) {
-    const double d = std::max(0.0, *brake_s_ - std::max(s_ref_, std::min(s_ahead, *brake_s_)));
-    v_cap = std::min(v_cap, std::sqrt(2.0 * a * d));
-  }
-  // Do not run away from a vehicle that cannot keep up.
-  const double lag = (traj_.position(s_ref_) - position_).norm();
-  if (lag > lag_soft_) {v_cap *= std::clamp((lag_max_ - lag) / (lag_max_ - lag_soft_), 0.0, 1.0);}
+  const double s_stop = std::min(stopArcLength(), path_->length());
+  const auto sp = follower_->update(ref_, s_stop, position_, dt);
+  publishSetpoint(sp.position, sp.yaw, sp.velocity, sp.acceleration);
+  hold_position_ = sp.position;
+  hold_yaw_ = sp.yaw;
 
-  // Jerk-limited speed control: the acceleration needed to reach v_cap within one control
-  // period (at least 0.1 s) is clamped to [-2a, a] and may change by at most max_jerk * dt
-  // per tick. The braking profile uses a, so the jerk-limited ramp up to 2a has room to
-  // follow it; if it falls behind, the clamp below holds the speed at v_cap.
-  const double j = traj_limits_.max_jerk;
-  double a_des = dt > 0.0 ? (v_cap - v_ref_) / std::max(dt, 0.1) : 0.0;
-  a_des = std::clamp(a_des, -2.0 * a, a);
-  // Taper the acceleration so it reaches zero as the speed reaches v_cap (v + a^2 / 2j).
-  if (a_des > 0.0) {a_des = std::min(a_des, std::sqrt(2.0 * j * std::max(0.0, v_cap - v_ref_)));}
-  a_ref_ = std::clamp(a_des, a_ref_ - j * dt, a_ref_ + j * dt);
-  // Never exceed the speed limit, even if the jerk limit is still ramping the braking up.
-  const double v_prev = v_ref_;
-  v_ref_ = std::clamp(v_ref_ + a_ref_ * dt, 0.0, std::max(v_cap, 0.0));
-  if (dt > 0.0) {a_ref_ = (v_ref_ - v_prev) / dt;}
-  const double s_end = brake_s_ ? std::max(s_ref_, *brake_s_) : traj_.length();
-  // The braking profile tends to zero at the stop point: creep the last centimetres.
-  if (v_ref_ < 0.05 && s_ref_ < s_end - 1e-3 && lag < lag_soft_) {
-    v_ref_ = 0.05;
-    a_ref_ = 0.0;  // the creep is a constant speed: no acceleration feed-forward
-  }
-  s_ref_ = std::min(s_ref_ + v_ref_ * dt, s_end);
-  if (s_ref_ >= s_end - 1e-6) {
-    v_ref_ = std::min(v_ref_, v_cap);
-    a_ref_ = 0.0;
-  }
-
-  const Eigen::Vector3d p = traj_.position(s_ref_);
-  const Eigen::Vector3d t = traj_.tangent(s_ref_);
-  if (t.head<2>().norm() > 0.3) {
-    const double dyaw = wrapPi(std::atan2(t.y(), t.x()) - yaw_ref_);
-    yaw_ref_ = wrapPi(yaw_ref_ + std::clamp(dyaw, -max_yaw_rate_ * dt, max_yaw_rate_ * dt));
-  }
-  const bool stopped_at_end = s_ref_ >= s_end - 1e-6;
-  publishSetpoint(
-    p, yaw_ref_, stopped_at_end ? Eigen::Vector3d::Zero() : Eigen::Vector3d(v_ref_ * t),
-    stopped_at_end ? Eigen::Vector3d::Zero() : Eigen::Vector3d(a_ref_ * t));
-  hold_position_ = p;
-  hold_yaw_ = yaw_ref_;
-
-  if (goal_final_ && !stop_and_hover_ && s_ref_ >= traj_.length() - 1e-6 &&
-    (position_ - traj_.end()).norm() < acceptance_radius_)
+  const bool stopped = ref_.s >= s_stop - 1e-6;
+  if (goal_final_ && !stop_and_hover_ && ref_.s >= path_->length() - 1e-6 &&
+    (position_ - path_->end()).norm() < acceptance_radius_)
   {
     RCLCPP_INFO(get_logger(), "GOAL REACHED");
+    const Eigen::Vector3d end = path_->end();
     finishGoal(true, FollowPath::Result::NONE, "");
-    enterHover(traj_.end());
-  } else if (stop_and_hover_ && stopped_at_end) {
-    enterHover(p);
+    enterHover(end);
+  } else if (stop_and_hover_ && stopped) {
+    enterHover(sp.position);
     finishGoal(false, FollowPath::Result::CANCELED, "canceled", true);
   }
 }
@@ -597,11 +574,11 @@ void ControllerServer::publishFeedback()
 {
   if (!goal_ || !goal_->is_executing()) {return;}
   auto fb = std::make_shared<FollowPath::Feedback>();
-  const bool following = state_ == State::FOLLOW_PATH && !traj_.empty();
-  fb->distance_remaining = following ? std::max(0.0, traj_.length() - s_ref_) : 0.0;
-  fb->speed = v_ref_;
+  const bool moving = state_ == State::FOLLOW_PATH && following();
+  fb->distance_remaining = moving ? std::max(0.0, path_->length() - ref_.s) : 0.0;
+  fb->speed = moving ? ref_.v : 0.0;
   fb->blocked = blocked_;
-  fb->blocked_distance = blocked_ ? std::max(0.0, blocked_s_ - s_ref_) : 0.0;
+  fb->blocked_distance = blocked_ && moving ? std::max(0.0, blocked_s_ - ref_.s) : 0.0;
   goal_->publish_feedback(fb);
 }
 
@@ -633,7 +610,8 @@ void ControllerServer::publishTrajectory()
   nav_msgs::msg::Path path;
   path.header.frame_id = map_frame_;
   path.header.stamp = now();
-  for (const auto & p : traj_.points()) {
+  if (!path_) {return;}
+  for (const auto & p : path_->points()) {
     geometry_msgs::msg::PoseStamped ps;
     ps.header = path.header;
     ps.pose.position.x = p.x();
@@ -652,6 +630,60 @@ void ControllerServer::requestMapReset()
     return;
   }
   reset_client_->async_send_request(std::make_shared<std_srvs::srv::Empty::Request>());
+}
+
+void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
+{
+  using diagnostic_msgs::msg::DiagnosticStatus;
+  static const char * kStates[] = {"WAIT_FOR_ODOM", "PRE_OFFBOARD", "TAKEOFF", "HOVER", "FOLLOW_PATH"};
+  const rclcpp::Time t = now();
+  const auto age = [&t](const std::optional<rclcpp::Time> & s) {
+      return s ? (t - *s).seconds() : -1.0;
+    };
+  const double odom_age = age(last_odom_time_), status_age = age(last_status_time_);
+  const double map_age = age(last_map_time_);
+  const bool airborne =
+    state_ == State::TAKEOFF || state_ == State::HOVER || state_ == State::FOLLOW_PATH;
+  const bool active = get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+  const std::string state = state_ < 5 ? kStates[state_] : std::to_string(state_);
+
+  if (!active) {
+    stat.summary(DiagnosticStatus::WARN, "inactive: no setpoints, PX4 fails over");
+  } else if (!last_odom_time_) {
+    stat.summary(DiagnosticStatus::WARN, "waiting for odometry on " + t_odom_);
+  } else if (odom_age > odom_timeout_) {
+    stat.summaryf(
+      airborne ? DiagnosticStatus::ERROR : DiagnosticStatus::WARN,
+      "odometry is %.2f s old", odom_age);
+  } else if (!last_status_time_ || status_age > status_timeout_) {
+    stat.summary(DiagnosticStatus::WARN, "no vehicle status on " + t_status_);
+  } else if (pilot_override_) {
+    stat.summary(DiagnosticStatus::WARN, "pilot override: not commanding until disarmed");
+  } else if (state_ == State::FOLLOW_PATH && !last_map_time_) {
+    stat.summary(DiagnosticStatus::WARN, "following a path without a map");
+  } else if (state_ == State::FOLLOW_PATH && map_age > map_timeout_) {
+    stat.summaryf(DiagnosticStatus::WARN, "following a path on a map %.1f s old", map_age);
+  } else if (blocked_) {
+    stat.summary(DiagnosticStatus::OK, "braking before a blocked section");
+  } else {
+    stat.summary(DiagnosticStatus::OK, state);
+  }
+
+  stat.add("state", state);
+  stat.add("offboard", isOffboard() ? "true" : "false");
+  stat.add("armed", isArmed() ? "true" : "false");
+  stat.add("path follower", follower_type_);
+  stat.addf("odometry age [s]", "%.3f", odom_age);
+  stat.addf("vehicle status age [s]", "%.2f", status_age);
+  stat.addf("map age [s]", "%.2f", map_age);
+  stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
+  stat.addf("hold position", "%.2f %.2f %.2f", hold_position_.x(), hold_position_.y(), hold_position_.z());
+  stat.add("goal active", goal_ ? "true" : "false");
+  if (state_ == State::FOLLOW_PATH && following()) {
+    stat.addf("speed [m/s]", "%.2f", ref_.v);
+    stat.addf("distance remaining [m]", "%.2f", std::max(0.0, path_->length() - ref_.s));
+    stat.add("blocked", blocked_ ? "true" : "false");
+  }
 }
 
 // ============================================================================

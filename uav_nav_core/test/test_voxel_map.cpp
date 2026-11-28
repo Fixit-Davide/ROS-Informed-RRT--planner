@@ -60,7 +60,7 @@ TEST(VoxelMapAdapter, RoundTrip)
   EXPECT_EQ(out.snapshot->size(), in.snapshot->size());
   for (const auto & c : in.snapshot->voxels()) {EXPECT_TRUE(out.snapshot->isOccupied(c));}
   EXPECT_FALSE(out.snapshot->isOccupied({100, 0, 0}));
-  EXPECT_EQ(out.snapshot->blocks().size(), in.snapshot->blocks().size());
+  EXPECT_EQ(out.snapshot->chunkCount(), in.snapshot->chunkCount());
 }
 
 TEST(VoxelMapAdapter, MalformedMessageGivesAnEmptyMap)

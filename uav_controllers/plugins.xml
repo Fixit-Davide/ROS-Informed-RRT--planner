@@ -1,0 +1,8 @@
+<class_libraries>
+  <library path="uav_controllers">
+    <class type="uav_controllers::JerkLimitedFollower" base_class_type="uav_nav_core::PathFollower">
+      <description>Speed profile with corner speeds and jerk-limited acceleration, position +
+        velocity + acceleration setpoints, rate-limited yaw along the path.</description>
+    </class>
+  </library>
+</class_libraries>

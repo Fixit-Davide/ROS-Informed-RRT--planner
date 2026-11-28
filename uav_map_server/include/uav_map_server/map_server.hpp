@@ -17,12 +17,16 @@
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <std_srvs/srv/empty.hpp>
 #include <tf2_ros/buffer.hpp>
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <tf2_ros/message_filter.hpp>
 #include <tf2_ros/transform_listener.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "uav_nav_core/occupancy_map.hpp"
 #include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
+#include "uav_nav_msgs/srv/load_map.hpp"
+#include "uav_nav_msgs/srv/save_map.hpp"
 
 namespace uav_map_server
 {
@@ -44,17 +48,31 @@ protected:
 
 private:
   void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg);
-  // Snapshot of the map -> voxel_map topic (and the RViz markers, throttled).
-  void publishMap(const rclcpp::Time & stamp);
+  // New snapshot of the map. When it changed (or `force`): voxel_map topic; when it changed:
+  // the changes on the updates topic; the RViz markers, throttled.
+  void publishMap(const rclcpp::Time & stamp, bool force = false);
+  // The last changes (or the whole map, for a keyframe) on the updates topic, if anyone listens.
+  void publishUpdate(const rclcpp::Time & stamp, bool keyframe);
+  void saveMap(
+    const std::shared_ptr<uav_nav_msgs::srv::SaveMap::Request> req,
+    std::shared_ptr<uav_nav_msgs::srv::SaveMap::Response> res);
+  void loadMap(
+    const std::shared_ptr<uav_nav_msgs::srv::LoadMap::Request> req,
+    std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res);
   void publishMarkers(const uav_nav_core::OccupancySnapshot & snap, const rclcpp::Time & stamp);
   void resetMap();
+  // /diagnostics: scan rate and age, dropped scans, map size, insert and publish times.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // parameters
-  std::string map_frame_, cloud_topic_, map_topic_;
+  std::string map_frame_, cloud_topic_, map_topic_, updates_topic_;
+  std::string map_file_;          // loaded at configure, restored by reset_map
+  double keyframe_period_{5.0};   // [s] whole map on the updates topic
   uav_nav_core::MapOptions map_options_;
   double marker_period_{0.5};    // [s] (0 = no markers)
   double republish_period_{1.0}; // [s] republish the last snapshot when no scan arrives
   double marker_max_z_{5.0};     // [m] top of the marker colour scale
+  double scan_timeout_{1.0};     // [s] diagnostics: WARN when no scan was inserted for this long
 
   std::unique_ptr<uav_nav_core::OccupancyMap> map_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
@@ -62,18 +80,32 @@ private:
 
   rclcpp::Publisher<uav_nav_core::VoxelMap>::SharedPtr map_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<uav_nav_msgs::msg::VoxelMapUpdate>::SharedPtr updates_pub_;
   rclcpp::Service<std_srvs::srv::Empty>::SharedPtr reset_srv_;
-  rclcpp::TimerBase::SharedPtr republish_timer_;
+  rclcpp::Service<uav_nav_msgs::srv::SaveMap>::SharedPtr save_srv_;
+  rclcpp::Service<uav_nav_msgs::srv::LoadMap>::SharedPtr load_srv_;
+  rclcpp::TimerBase::SharedPtr republish_timer_, keyframe_timer_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
   std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   bool active_{false};
   std::optional<rclcpp::Time> last_marker_publish_;
+  std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_marker_snapshot_;
+  size_t last_marker_subs_{0};
+  uav_nav_core::MapDelta delta_;    // changes of the last snapshot
+  uint64_t update_sequence_{0};
+  size_t last_update_subs_{0};
+  bool keyframe_pending_{false};    // the map was reset or loaded: the next update is whole
   bool published_since_tick_{false};
   double insert_ms_sum_{0.0}, snapshot_ms_sum_{0.0};
   size_t scans_since_log_{0}, scans_total_{0};
+  // Diagnostics, since the last /diagnostics update: scans received / inserted, time spent.
+  size_t diag_received_{0}, diag_inserted_{0};
+  double diag_insert_ms_{0.0}, diag_publish_ms_{0.0};
+  std::optional<rclcpp::Time> last_scan_time_, last_diag_time_;
 };
 
 }  // namespace uav_map_server

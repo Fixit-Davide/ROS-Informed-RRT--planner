@@ -5,8 +5,8 @@
   <version>3.0.0</version>
   <description>
     Lifecycle controller server for PX4 offboard flight: setpoint stream, takeoff and hover,
-    jerk-limited path following with segment splicing (follow_path action), and braking
-    before path sections that the zero-copy map shows blocked.
+    path following with segment splicing (follow_path action) through a path follower plugin,
+    and braking before path sections that the zero-copy map shows blocked.
   </description>
   <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
   <license>TODO</license>
@@ -17,14 +17,17 @@
   <depend>rclcpp_action</depend>
   <depend>rclcpp_components</depend>
   <depend>rclcpp_lifecycle</depend>
+  <depend>diagnostic_updater</depend>
   <depend>nav_msgs</depend>
+  <depend>pluginlib</depend>
   <depend>std_srvs</depend>
   <depend>px4_msgs</depend>
   <depend>eigen</depend>
   <depend>uav_nav_core</depend>
   <depend>uav_nav_msgs</depend>
 
-  <test_depend>ament_cmake_gtest</test_depend>
+  <!-- default path follower plugin -->
+  <exec_depend>uav_controllers</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

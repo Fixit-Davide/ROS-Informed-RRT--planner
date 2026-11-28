@@ -2,6 +2,8 @@
 // rate_hz (hold, takeoff, hover, path following), serves the follow_path action and the
 // get_replan_start service, and checks the path ahead against the zero-copy map from the map
 // server, braking before a newly blocked section and reporting it in the action feedback.
+// How the reference moves along the path is up to the path follower plugin
+// (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 #define UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 
@@ -11,7 +13,10 @@
 #include <vector>
 
 #include <Eigen/Core>
+#include <diagnostic_updater/diagnostic_updater.hpp>
+#include <lifecycle_msgs/msg/state.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <pluginlib/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
@@ -23,10 +28,12 @@
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 
-#include "uav_controller_server/path_trajectory.hpp"
 #include "uav_controller_server/px4_frames.hpp"
+#include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/path_follower.hpp"
 #include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/action/follow_path.hpp"
 #include "uav_nav_msgs/msg/controller_state.hpp"
 #include "uav_nav_msgs/srv/get_replan_start.hpp"
@@ -67,8 +74,12 @@ private:
   // ---- path following ----
   // Start following waypoints; while moving, the new path is spliced onto the reference.
   // Returns false if there is nothing to follow (degenerate path).
-  bool startTrajectory(std::vector<Eigen::Vector3d> waypoints);
-  void followTrajectory(double dt);
+  bool startPath(const std::vector<Eigen::Vector3d> & waypoints);
+  void followPath(double dt);
+  // Forget the path (and any braking, block or cancel state attached to it).
+  void clearPath();
+  bool following() const {return path_ && !path_->empty();}
+  double stopArcLength() const {return brake_s_ ? *brake_s_ : path_->length();}
   void enterHover(const Eigen::Vector3d & p);
   // Ends the active goal (if any) with the given outcome.
   void finishGoal(bool success, uint16_t code, const std::string & msg, bool canceled = false);
@@ -88,6 +99,8 @@ private:
   bool isArmed() const;
   uint64_t px4Timestamp() const;
   void requestMapReset();
+  // /diagnostics: PX4 link (odometry and status age, mode, arming), map age, path following.
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // ---- parameters ----
   std::string map_frame_;
@@ -95,17 +108,18 @@ private:
   Eigen::Vector3d robot_size_;
   double min_altitude_{0.5};   // bounds.min z: above this the vehicle counts as airborne
   double control_rate_{20.0}, block_check_rate_{2.0}, check_resolution_{0.1};
-  double acceptance_radius_{0.3}, takeoff_altitude_{2.0};
-  TrajectoryLimits traj_limits_;
-  double max_yaw_rate_{1.0}, lag_soft_{1.0}, lag_max_{2.0}, stop_margin_{0.5};
+  double acceptance_radius_{0.3}, takeoff_altitude_{2.0}, stop_margin_{0.5};
+  std::string follower_type_;
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
+  std::string t_map_updates_, map_source_;
+  double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
-  rclcpp::Subscription<uav_nav_core::VoxelMap>::SharedPtr map_sub_;
+  std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_pub_;
@@ -115,6 +129,13 @@ private:
   rclcpp::Service<uav_nav_msgs::srv::GetReplanStart>::SharedPtr replan_srv_;
   rclcpp::Client<std_srvs::srv::Empty>::SharedPtr reset_client_;
   rclcpp::TimerBase::SharedPtr control_timer_, block_timer_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
+  std::optional<rclcpp::Time> last_odom_time_, last_status_time_, last_map_time_;
+
+  // ---- path follower plugin ----
+  pluginlib::ClassLoader<uav_nav_core::PathFollower> follower_loader_{
+    "uav_nav_core", "uav_nav_core::PathFollower"};
+  uav_nav_core::PathFollower::Ptr follower_;
 
   // ---- map ----
   std::shared_ptr<const uav_nav_core::CollisionWorld> world_;  // robot box: path checks
@@ -135,16 +156,14 @@ private:
   // ---- path following ----
   std::shared_ptr<GoalHandle> goal_;   // active follow_path goal
   bool goal_final_{true};              // its path ends at the navigation goal
-  PathTrajectory traj_;
-  uint64_t traj_version_{0};           // bumped whenever traj_ is rebuilt
-  double s_ref_{0.0}, v_ref_{0.0};     // reference arc length [m] and speed [m/s]
-  double a_ref_{0.0};                  // reference along-path acceleration [m/s^2]
-  double yaw_ref_{0.0};
+  std::shared_ptr<const uav_nav_core::ArcLengthPath> path_;  // null when not following
+  uint64_t path_version_{0};           // bumped whenever path_ changes
+  uav_nav_core::Reference ref_;        // setpoint along path_: arc length, speed, accel, yaw
   std::optional<double> brake_s_;      // stop the reference before this arc length
   bool blocked_{false};                // braking before a blocked section, replan needed
   double blocked_s_{0.0};              // arc length of the blocked point
   bool stop_and_hover_{false};         // goal canceled: brake along the path, then hover
-  // Where the last get_replan_start answer lies on traj_ (valid for that traj_version_ only).
+  // Where the last get_replan_start answer lies on path_ (valid for that path_version_ only).
   std::optional<std::pair<uint64_t, double>> replan_from_;
   int feedback_counter_{0};
 };
