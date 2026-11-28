@@ -11,9 +11,12 @@ find_package(nav_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   msg/ControllerState.msg
   msg/VoxelMap.msg
+  msg/VoxelMapUpdate.msg
   action/ComputePath.action
   action/FollowPath.action
   srv/GetReplanStart.srv
+  srv/LoadMap.srv
+  srv/SaveMap.srv
   DEPENDENCIES builtin_interfaces std_msgs geometry_msgs nav_msgs
 )
 

@@ -1,0 +1,7 @@
+# Replace the map with one saved by SaveMap (same voxel size). An empty filename reloads the
+# map server's map_file.
+string filename
+---
+bool success
+string message
+uint64 occupied_voxels
