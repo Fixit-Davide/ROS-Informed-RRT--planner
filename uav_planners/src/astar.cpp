@@ -59,8 +59,10 @@ public:
     return valid_[idx] == kFree;
   }
 
-  // Closest valid node within `radius` of p (ties: lowest index), if any.
-  std::optional<Eigen::Vector3i> snap(const Eigen::Vector3d & p, double radius)
+  // Closest valid node within `radius` of p (ties: lowest index), if any. Below p counts
+  // down_weight times as far: a goal in an obstacle's box is moved up or aside rather than
+  // under it (a person in the way at 2 m is not flown under at 1 m).
+  std::optional<Eigen::Vector3i> snap(const Eigen::Vector3d & p, double radius, double down_weight)
   {
     const Eigen::Vector3i c0 = nearest(p);
     if (valid(index(c0))) {return c0;}
@@ -71,8 +73,10 @@ public:
         for (int dx = -r; dx <= r; ++dx) {
           const Eigen::Vector3i c = c0 + Eigen::Vector3i(dx, dy, dz);
           if (!inside(c)) {continue;}
-          const double d = (position(c) - p).norm();
-          if (d <= radius) {candidates.emplace_back(d, c);}
+          const Eigen::Vector3d v = position(c) - p;
+          if (v.norm() > radius) {continue;}
+          const double vz = v.z() < 0.0 ? down_weight * v.z() : v.z();
+          candidates.emplace_back(std::hypot(v.x(), v.y(), vz), c);
         }
       }
     }
@@ -106,8 +110,8 @@ AStarResult AStar::plan(
   const double res = options_.resolution;
   Lattice lat(world, bounds_min, bounds_max, res);
 
-  const auto s_cell = lat.snap(start, options_.snap_radius);
-  const auto g_cell = lat.snap(goal, options_.snap_radius);
+  const auto s_cell = lat.snap(start, options_.snap_radius, options_.snap_down_weight);
+  const auto g_cell = lat.snap(goal, options_.snap_radius, options_.snap_down_weight);
   if (!s_cell || !g_cell) {return out;}
   const int32_t s_idx = lat.index(*s_cell), g_idx = lat.index(*g_cell);
   const Eigen::Vector3d g_pos = lat.position(*g_cell);
@@ -127,7 +131,8 @@ AStarResult AStar::plan(
     for (int dy = -1; dy <= 1; ++dy) {
       for (int dx = -1; dx <= 1; ++dx) {
         if (!dx && !dy && !dz) {continue;}
-        Move m{{dx, dy, dz}, static_cast<float>(res * std::sqrt(dx * dx + dy * dy + dz * dz)), {}};
+        const double vertical = dz > 0 ? options_.climb_weight * res : dz < 0 ? options_.descent_weight * res : 0.0;
+        Move m{{dx, dy, dz}, static_cast<float>(res * std::sqrt(dx * dx + dy * dy + dz * dz) + vertical), {}};
         for (int mask = 1; mask < 7; ++mask) {
           const Eigen::Vector3i e((mask & 1) ? dx : 0, (mask & 2) ? dy : 0, (mask & 4) ? dz : 0);
           if (e != Eigen::Vector3i::Zero() && e != m.d &&
@@ -150,7 +155,9 @@ AStarResult AStar::plan(
   using Entry = std::pair<float, int32_t>;
   std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
   auto h = [&](const Eigen::Vector3i & c) {
-      return kTieBreak * static_cast<float>((lat.position(c) - g_pos).norm());
+      const Eigen::Vector3d d = g_pos - lat.position(c);
+      const double vertical = d.z() > 0.0 ? options_.climb_weight * d.z() : -options_.descent_weight * d.z();
+      return kTieBreak * static_cast<float>(d.norm() + vertical);
     };
   g[s_idx] = 0.0f;
   open.emplace(h(*s_cell), s_idx);

@@ -27,6 +27,7 @@ public:
 private:
   double range_{4.0}, cost_threshold_{10.0}, length_weight_{10.0}, clearance_weight_{1.0};
   double check_resolution_{0.1}, goal_tolerance_{0.3};
+  double climb_weight_{0.0}, descent_weight_{0.0};  // [per m] on top of the length
   bool k_nearest_{false}, smooth_{true};
   std::string objective_{"path_length_cost_to_go"};
   rclcpp::Logger logger_{rclcpp::get_logger("InformedRRTStar")};
