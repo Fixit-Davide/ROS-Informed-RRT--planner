@@ -211,18 +211,28 @@ controller_server:
       climb_rate: 1.0                 # [m/s]
       descent_rate: 0.4               # [m/s]
       hold_time: 1.0                  # [s]
-    auto_arm: false                   # true: switch to OFFBOARD and arm by itself (SITL)
+    auto_arm: false                   # true: select the mode below and arm by itself (SITL)
     reset_map_on_takeoff: true        # forget what the lidar saw on the ground
     map_reset_service: /map_server/reset_map
     px4:
       target_system: 1
       target_component: 1
-    topics:
-      vehicle_odometry: /fmu/out/vehicle_odometry
-      vehicle_status: /fmu/out/vehicle_status      # PX4 main + Zenoh: no _vN suffix; uXRCE-DDS may add one, check `ros2 topic list`
-      offboard_control_mode: /fmu/in/offboard_control_mode
-      trajectory_setpoint: /fmu/in/trajectory_setpoint
-      vehicle_command: /fmu/in/vehicle_command
+      # external_mode: a PX4 flight mode of its own, mode_name, registered with the PX4 ROS 2
+      # Interface Library: selectable in QGroundControl and on the RC switch, PX4's failsafes
+      # and arming checks cover it. offboard: PX4's OFFBOARD mode.
+      interface: external_mode
+      mode_name: UAV Nav
+    # Not arming below this battery level or at this BatteryStatus warning or worse (1 low,
+    # 2 critical); in the external mode PX4 itself then refuses to arm in it. In flight,
+    # PX4's battery failsafe acts (COM_LOW_BAT_ACT, config/px4/uav_nav_params.txt) and the
+    # path ends with FAILSAFE and the reason.
+    safety:
+      min_battery_to_fly: 0.3
+      refuse_battery_warning: 1
+    # PX4 topics (topics.vehicle_odometry, vehicle_status, vehicle_command_ack, battery_status,
+    # vehicle_land_detected, vehicle_local_position, failsafe_flags, offboard_control_mode,
+    # trajectory_setpoint, vehicle_command) default to /fmu/out|in/<name>, with the _vN
+    # version suffix uXRCE-DDS adds and PX4's native Zenoh bridge does not.
     diagnostics:
       odometry_timeout: 0.5           # [s] older odometry: ERROR when airborne, WARN on the ground
       status_timeout: 3.0             # [s] WARN without vehicle_status for this long
