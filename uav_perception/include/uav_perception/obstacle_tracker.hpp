@@ -11,8 +11,9 @@
 // the box is kept at the largest size seen over trail_time, and placed against the face
 // nearest the sensor when less of it is in view, so the centre does not slide with the view.
 //
-// A track is called moving once it has been seen confirm_hits times and, on confirm_votes
-// scans in a row: it is faster than min_speed, it has moved min_displacement from where it was
+// A track is called moving once it has been seen confirm_hits times and has confirm_votes
+// votes: each scan that passes the tests adds one, each that fails takes one away (see
+// nextVotes). A scan passes when it is faster than min_speed, it has moved min_displacement from where it was
 // first seen, enough of its points (min_free_fraction) stand deep in space the map had seen
 // free, and its box grown by structure_margin touches nothing that map had occupied. "The map"
 // is the one of map_lag seconds ago: a moving object has since left the space it stood in
@@ -65,7 +66,7 @@ struct TrackerOptions
   double alpha{0.6};                // filter gain on the position
   double beta{0.25};                // filter gain on the velocity
   int confirm_hits{4};              // scans before a track can be called moving
-  int confirm_votes{3};             // scans in a row that must pass the tests
+  int confirm_votes{3};             // votes needed: passing scans minus failing ones
   double min_speed{0.3};            // [m/s]
   double min_displacement{0.5};     // [m] from where it was first seen (horizontal)
   double min_free_fraction{0.3};    // of its points deep in space the map had seen free
@@ -100,7 +101,7 @@ struct Track
   Eigen::Vector3d first_position{Eigen::Vector3d::Zero()};
   double first_time{0.0}, last_time{0.0};
   int hits{0};
-  int votes{0};  // scans in a row that passed the moving tests
+  int votes{0};  // passing scans minus failing ones (never below 0), see nextVotes
   int partial_views{0};  // scans that saw only part of its height
   bool moving{false};
   double free_fraction{0.0};  // of the last cluster, see TrackerOptions::min_free_fraction
@@ -116,6 +117,17 @@ struct Track
   Eigen::Vector3d predicted(double t) const {return centre + velocity * std::max(0.0, t - last_time);}
   Eigen::AlignedBox3d trailBox() const;
 };
+
+// The vote count after a scan: a pass adds one, a failure takes one away (not to 0: a person
+// seen with one or two lidar rings from afar passes the free-space test on some scans and
+// not on others, and a reset on every miss kept it from ever being confirmed while it walked
+// up to the drone). A static surface fails far more often than it passes, so its count stays
+// near 0. Unsteady scans (fast turn or climb) leave it as it is.
+inline int nextVotes(int votes, bool vote, bool steady)
+{
+  if (!steady) {return votes;}
+  return vote ? votes + 1 : std::max(0, votes - 1);
+}
 
 class ObstacleTracker
 {
