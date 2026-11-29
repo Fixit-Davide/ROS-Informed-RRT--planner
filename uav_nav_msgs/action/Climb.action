@@ -1,0 +1,20 @@
+# Climb straight up from the hover point, then hover dwell_time so the lidar maps what is now
+# in view (uav_behavior_server). It only climbs through space that is free in the map and, with
+# the server's climb.require_seen, that the lidar has seen: it stops below the first box that is
+# not, and fails if that leaves less than climb.min_height.
+float64 height            # [m] to climb
+float64 max_altitude      # [m] absolute cap (0: the server's bounds.ceiling)
+float64 dwell_time        # [s] hover at the top
+---
+uint16 NONE=0
+uint16 NOT_AIRBORNE=1     # the controller is not hovering (or did not stop in time)
+uint16 NO_SPACE=2         # nothing above is free (and seen)
+uint16 CONTROLLER_FAILED=3
+uint16 CANCELED=4
+uint16 BUSY=5             # another behavior is running
+uint16 error_code
+string error_msg
+float64 climbed           # [m]
+float64 altitude          # [m] where it hovers now
+---
+float64 altitude

@@ -1,0 +1,16 @@
+# Hover until no tracked moving object (perception) is within clear_radius of the vehicle, or
+# for `duration` at most (uav_behavior_server). With clear_radius 0 it waits the full duration.
+# Succeeds either way: `cleared` says which.
+float64 duration          # [s]
+float64 clear_radius      # [m]
+---
+uint16 NONE=0
+uint16 CANCELED=4
+uint16 BUSY=5
+uint16 error_code
+string error_msg
+bool cleared              # ended because nothing moving was close any more
+float64 waited            # [s]
+---
+float64 remaining         # [s]
+uint32 obstacles_near
