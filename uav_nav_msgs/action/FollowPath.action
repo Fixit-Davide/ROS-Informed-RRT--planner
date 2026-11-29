@@ -10,7 +10,9 @@ uint16 REPLACED=1         # a newer path took over
 uint16 CANCELED=2
 uint16 INVALID_PATH=3     # fewer than two distinct points, non-finite, wrong frame
 uint16 NOT_AIRBORNE=4     # vehicle is not hovering or following a path
-uint16 PILOT_OVERRIDE=5   # vehicle left OFFBOARD or disarmed
+uint16 PILOT_OVERRIDE=5   # vehicle left the controller's mode (OFFBOARD / its own) or disarmed
+uint16 FAILSAFE=6         # PX4's failsafe took over (error_msg: why)
+uint16 VEHICLE_NOT_READY=7  # no valid position / velocity estimate from PX4
 uint16 error_code
 string error_msg
 ---
