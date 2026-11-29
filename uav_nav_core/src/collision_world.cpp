@@ -123,4 +123,32 @@ bool CollisionWorld::isSegmentFree(
   return true;
 }
 
+std::optional<WayOut> findWayOut(
+  const CollisionWorld & world, const Eigen::Vector3d & p, double max_distance, double margin,
+  double min_z, double max_z, double step)
+{
+  if (world.isFree(p) || !(step > 0.0)) {return std::nullopt;}
+  std::optional<WayOut> best;
+  for (int k = 0; k < 9; ++k) {
+    const double a = 0.25 * M_PI * (k - 1);
+    const Eigen::Vector3d dir = k == 0 ? Eigen::Vector3d::UnitZ() :
+      Eigen::Vector3d(std::cos(a), std::sin(a), 0.0);
+    std::optional<double> first_free;
+    for (double d = step; d <= max_distance + 1e-9 && (!best || d < best->distance); d += step) {
+      const Eigen::Vector3d q = p + d * dir;
+      if (q.z() > max_z + 1e-9 || q.z() < min_z - 1e-9) {break;}
+      if (!world.isFree(q)) {
+        first_free.reset();  // something behind the first free stretch: not past it
+        continue;
+      }
+      if (!first_free) {first_free = d;}
+      if (d - *first_free >= margin - 1e-9) {
+        best = WayOut{q, d, k == 0};
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 }  // namespace uav_nav_core

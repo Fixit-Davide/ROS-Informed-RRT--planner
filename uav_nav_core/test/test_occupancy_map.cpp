@@ -172,3 +172,22 @@ TEST(CollisionWorld, UnseenSpaceUnderAnObstacleIsNotFree)
   for (int i = 0; i < 3; ++i) {map.insert(beyond, {0.0, 0.0, 0.9});}
   EXPECT_TRUE(CollisionWorld(map.snapshot(), box).isFree(under));
 }
+
+TEST(CollisionWorld, WayOutOfAnObstacle)
+{
+  // A wall at x = 5.0 .. 5.2 (z up to ~4 m), the vehicle box (1 m) half in it.
+  OccupancyMap map(MapOptions{});
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  CollisionWorld w(map.snapshot(), Eigen::Vector3d::Ones());
+  // Free already: nothing to do.
+  EXPECT_FALSE(uav_nav_core::findWayOut(w, {3.0, 0.0, 2.0}, 2.0, 0.3, 0.5, 6.5));
+  // Box face at x = 5.4: the shortest way is back, to x <= 4.5, plus the margin.
+  const auto out = uav_nav_core::findWayOut(w, {4.9, 0.0, 2.0}, 2.0, 0.3, 0.5, 6.5);
+  ASSERT_TRUE(out);
+  EXPECT_FALSE(out->up);
+  EXPECT_TRUE(w.isFree(out->position));
+  EXPECT_LT(out->position.x(), 4.5 - 0.3 + 1e-6);
+  EXPECT_NEAR(out->distance, 0.7, 0.11);
+  // Not enough room within the reach: nothing.
+  EXPECT_FALSE(uav_nav_core::findWayOut(w, {4.9, 0.0, 2.0}, 0.3, 0.3, 0.5, 6.5));
+}

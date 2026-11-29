@@ -12,6 +12,7 @@
 #define UAV_NAV_CORE__COLLISION_WORLD_HPP_
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <Eigen/Core>
@@ -63,6 +64,20 @@ private:
   std::vector<Eigen::AlignedBox3d> obstacles_;
   double overhang_reach_;
 };
+
+// The shortest way out of a box that is not free at `p`: up or along one of the 8 horizontal
+// directions (never down: the ground), to the first free position plus `margin` of free space
+// beyond it, within max_distance and with z in [min_z, max_z]. The way may cross what the box
+// is in, not anything behind it. Nothing if no such way (or `p` is free: nothing to do).
+struct WayOut
+{
+  Eigen::Vector3d position;
+  double distance;
+  bool up;
+};
+std::optional<WayOut> findWayOut(
+  const CollisionWorld & world, const Eigen::Vector3d & p, double max_distance, double margin,
+  double min_z, double max_z, double step = 0.1);
 
 }  // namespace uav_nav_core
 
