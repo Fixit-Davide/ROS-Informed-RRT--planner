@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 
 #include <Eigen/Geometry>
 #include <sensor_msgs/point_cloud2_iterator.hpp>
@@ -21,6 +22,11 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("topics.map", "voxel_map");
   declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
   declare_parameter<double>("updates.keyframe_period", 5.0);
+  declare_parameter<bool>("updates.seen_layer", true);
+  declare_parameter<double>("forget.radius", 0.0);   // 0: keep everything
+  declare_parameter<double>("forget.period", 2.0);
+  declare_parameter<std::string>("dynamic_obstacles.topic", "");  // e.g. dynamic_obstacles
+  declare_parameter<double>("dynamic_obstacles.clear_margin", 0.1);
   declare_parameter<std::string>("map_file", "");
   declare_parameter<double>("resolution", 0.2);
   declare_parameter<double>("max_range", 15.0);
@@ -46,6 +52,11 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   map_topic_ = get_parameter("topics.map").as_string();
   updates_topic_ = get_parameter("topics.map_updates").as_string();
   keyframe_period_ = get_parameter("updates.keyframe_period").as_double();
+  updates_seen_ = get_parameter("updates.seen_layer").as_bool();
+  forget_radius_ = get_parameter("forget.radius").as_double();
+  forget_period_ = get_parameter("forget.period").as_double();
+  obstacles_topic_ = get_parameter("dynamic_obstacles.topic").as_string();
+  clear_margin_ = get_parameter("dynamic_obstacles.clear_margin").as_double();
   map_file_ = get_parameter("map_file").as_string();
   map_options_.resolution = get_parameter("resolution").as_double();
   map_options_.max_range = get_parameter("max_range").as_double();
@@ -108,9 +119,13 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
       get_node_base_interface(), get_node_timers_interface()));
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
+  char forget[32] = "(never)";
+  if (forget_radius_ > 0.0) {std::snprintf(forget, sizeof(forget), "%.0f m", forget_radius_);}
   RCLCPP_INFO(
-    get_logger(), "Configured: %.2f m voxels, %s rays, cloud %s -> %s", map_options_.resolution,
-    map_options_.exact_rays ? "exact" : "approximate", cloud_topic_.c_str(), map_topic_.c_str());
+    get_logger(), "Configured: %.2f m voxels, %s rays, cloud %s -> %s, forget beyond %s, "
+    "moving objects cleared from %s", map_options_.resolution,
+    map_options_.exact_rays ? "exact" : "approximate", cloud_topic_.c_str(), map_topic_.c_str(),
+    forget, obstacles_topic_.empty() ? "(off)" : obstacles_topic_.c_str());
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("none");
   diagnostics_->add("map", this, &MapServer::diagnose);
@@ -144,6 +159,15 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
     keyframe_timer_ = create_wall_timer(
       std::chrono::duration<double>(keyframe_period_), [this]() {publishUpdate(now(), true);});
   }
+  if (forget_radius_ > 0.0 && forget_period_ > 0.0) {
+    forget_timer_ = create_wall_timer(
+      std::chrono::duration<double>(forget_period_), [this]() {forgetFar();});
+  }
+  if (!obstacles_topic_.empty()) {
+    obstacles_sub_ = create_subscription<uav_nav_msgs::msg::DynamicObstacleArray>(
+      obstacles_topic_, rclcpp::QoS(5),
+      [this](const uav_nav_msgs::msg::DynamicObstacleArray & m) {obstaclesCallback(m);});
+  }
   publishMap(now(), true);
   return CallbackReturn::SUCCESS;
 }
@@ -153,6 +177,8 @@ MapServer::CallbackReturn MapServer::on_deactivate(const rclcpp_lifecycle::State
   active_ = false;
   republish_timer_.reset();
   keyframe_timer_.reset();
+  forget_timer_.reset();
+  obstacles_sub_.reset();
   cloud_filter_.reset();
   cloud_sub_.reset();
   marker_pub_->on_deactivate();
@@ -209,6 +235,7 @@ void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
     cloud_points_.push_back(rot * Eigen::Vector3d(*x, *y, *z) + origin);
   }
   map_->insert(cloud_points_, origin);
+  last_origin_ = origin;
   const auto t1 = std::chrono::steady_clock::now();
   publishMap(msg->header.stamp);
   const auto t2 = std::chrono::steady_clock::now();
@@ -286,9 +313,14 @@ void MapServer::publishUpdate(const rclcpp::Time & stamp, bool keyframe)
   msg.keyframe = keyframe;
   if (keyframe) {
     uav_nav_core::toCells(last_snapshot_->voxels(), msg.added);
+    if (updates_seen_) {
+      uav_nav_core::toSeenChunks(
+        uav_nav_core::seenChunks(*last_snapshot_), msg.seen_keys, msg.seen_words);
+    }
   } else {
     uav_nav_core::toCells(delta_.added, msg.added);
     uav_nav_core::toCells(delta_.removed, msg.removed);
+    if (updates_seen_) {uav_nav_core::toSeenChunks(delta_.seen, msg.seen_keys, msg.seen_words);}
   }
   updates_pub_->publish(msg);
 }
@@ -348,6 +380,40 @@ void MapServer::resetMap()
   keyframe_pending_ = true;
   publishMap(now(), true);
   RCLCPP_INFO(get_logger(), "Map reset%s", restored.c_str());
+}
+
+void MapServer::forgetFar()
+{
+  if (!active_ || !map_ || !last_origin_) {return;}
+  const size_t n = map_->forget(*last_origin_, forget_radius_);
+  if (n == 0) {return;}
+  forgotten_total_ += n;
+  RCLCPP_INFO(
+    get_logger(), "Forgot %zu voxels farther than %.0f m (map now %.2f MB)", n, forget_radius_,
+    static_cast<double>(map_->memoryUsage()) / (1024.0 * 1024.0));
+  publishMap(now());
+}
+
+void MapServer::obstaclesCallback(const uav_nav_msgs::msg::DynamicObstacleArray & msg)
+{
+  if (!active_ || !map_) {return;}
+  ++obstacle_msgs_;
+  if (!msg.header.frame_id.empty() && msg.header.frame_id != map_frame_) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 10000, "Moving objects are in '%s', the map in '%s': ignored",
+      msg.header.frame_id.c_str(), map_frame_.c_str());
+    return;
+  }
+  // Cleared now, mapped again by the next scan where the space is really occupied (one hit
+  // is enough from unknown); the snapshot follows with the next scan.
+  const Eigen::Vector3d m = Eigen::Vector3d::Constant(std::max(clear_margin_, 0.0));
+  for (const auto & o : msg.obstacles) {
+    const Eigen::Vector3d c(o.position.x, o.position.y, o.position.z);
+    const Eigen::Vector3d half(0.5 * std::abs(o.size.x), 0.5 * std::abs(o.size.y), 0.5 * std::abs(o.size.z));
+    Eigen::Vector3d lo = (c - half).cwiseMin(Eigen::Vector3d(o.trail_min.x, o.trail_min.y, o.trail_min.z));
+    Eigen::Vector3d hi = (c + half).cwiseMax(Eigen::Vector3d(o.trail_max.x, o.trail_max.y, o.trail_max.z));
+    cleared_total_ += map_->clearBox(lo - m, hi + m);
+  }
 }
 
 void MapServer::saveMap(
@@ -431,7 +497,15 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   stat.addf("scans dropped", "%zu", dropped);
   stat.addf("last scan age [s]", "%.2f", scan_age);
   stat.addf("scans inserted (total)", "%zu", scans_total_);
-  if (last_snapshot_) {stat.addf("occupied voxels", "%zu", last_snapshot_->size());}
+  if (last_snapshot_) {
+    stat.addf("occupied voxels", "%zu", last_snapshot_->size());
+    stat.addf("seen chunks (8^3 voxels)", "%zu", last_snapshot_->seenChunkCount());
+  }
+  stat.addf("voxels forgotten (total)", "%zu", forgotten_total_);
+  if (!obstacles_topic_.empty()) {
+    stat.addf("moving-object messages", "%zu", obstacle_msgs_);
+    stat.addf("voxels cleared under moving objects (total)", "%zu", cleared_total_);
+  }
   if (map_) {
     stat.addf("memory [MB]", "%.2f", static_cast<double>(map_->memoryUsage()) / (1024.0 * 1024.0));
   }
