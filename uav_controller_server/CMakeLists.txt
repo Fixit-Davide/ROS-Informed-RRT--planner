@@ -24,7 +24,10 @@ find_package(Eigen3 REQUIRED)
 find_package(uav_nav_core REQUIRED)
 find_package(uav_nav_msgs REQUIRED)
 
-add_library(${PROJECT_NAME} SHARED src/controller_server.cpp)
+add_library(${PROJECT_NAME} SHARED
+  src/controller_server.cpp
+  src/px4_link.cpp
+)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>
@@ -55,5 +58,11 @@ install(TARGETS ${PROJECT_NAME}
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_px4_link test/test_px4_link.cpp)
+  target_link_libraries(test_px4_link ${PROJECT_NAME})
+endif()
 
 ament_package()
