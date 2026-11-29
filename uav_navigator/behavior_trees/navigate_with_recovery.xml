@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<!--
+  Default navigation tree of the uav_navigator (bt.xml_file): navigate_segments.xml with the
+  recovery behaviours of the uav_behavior_server, the way Nav2's default tree uses its
+  behavior_server.
+
+  Plan and follow segment after segment as in navigate_segments.xml. When planning still fails
+  after 3 attempts (or the controller gives up on a path), the pipeline is halted (the
+  controller brakes along the path and hovers) and one recovery runs, the next one each time:
+
+   1. Wait: hover until no moving object is within 4 m (5 s at most). A person or vehicle in
+      the way may pass; with nothing moving around it ends after half a second.
+   2. Climb: rise up to 2 m through space that is free and that the lidar has seen, hover
+      1.5 s so it maps what is now in view (over a wall, on top of a crate), and let the plans
+      after it use the volume up to 6.5 m (planning_max_altitude -> PlanSegment max_altitude,
+      capped by the planner's bounds.ceiling) for the rest of this goal.
+   3. BackUp: fly 3 m back along the way the vehicle came, out of a dead end.
+
+  Then planning starts again from the hover point. A recovery that fails hands over to the
+  next one at once (RoundRobin; wrap_around must be true: without it, Nav2's RoundRobin
+  reports FAILURE when its last child succeeds); after 6 recoveries the navigation is aborted.
+-->
+<root BTCPP_format="4" main_tree_to_execute="NavigateWithRecovery">
+  <BehaviorTree ID="NavigateWithRecovery">
+    <Sequence name="Navigate">
+      <WaitForAirborne controller_state="{controller_state}"/>
+      <RecoveryNode number_of_retries="6" name="NavigateRecovery">
+        <PipelineSequence name="PlanAndFollow">
+          <RetryUntilSuccessful num_attempts="3" name="RetryPlan">
+            <PlanSegment solve_time="0.5" max_solve_time="2.0" replan_distance="5.0"
+                         replan_on_block="true" max_altitude="{max_altitude}"
+                         goal="{goal}" goal_id="{goal_id}"
+                         segment_id="{segment_id}" segment_final="{segment_final}"
+                         distance_remaining="{distance_remaining}" blocked="{blocked}"
+                         path="{path}" final="{final}" path_id="{path_id}"
+                         path_goal_id="{path_goal_id}" replans="{replans}"/>
+          </RetryUntilSuccessful>
+          <FollowPath path="{path}" final="{final}" path_id="{path_id}"
+                      path_goal_id="{path_goal_id}" goal_id="{goal_id}"
+                      segment_id="{segment_id}" segment_final="{segment_final}"
+                      distance_remaining="{distance_remaining}" blocked="{blocked}"/>
+        </PipelineSequence>
+        <RoundRobin name="Recoveries" wrap_around="true">
+          <Wait name="WaitForMovingObjects" duration="5.0" clear_radius="4.0"/>
+          <Climb name="ClimbToLook" height="2.0" dwell_time="1.5"
+                 raise_planning_to="6.5" planning_max_altitude="{max_altitude}"/>
+          <BackUp name="BackUp" distance="3.0"/>
+        </RoundRobin>
+      </RecoveryNode>
+    </Sequence>
+  </BehaviorTree>
+</root>
