@@ -365,11 +365,15 @@ which is what the map server maps.
   over 2 s and is placed against the face nearest the sensor; its centre then does not slide
   as the view changes (in the unit test, a box walking past the sensor keeps its velocity
   within 0.3 m/s while the faces in view change).
-- **Moving or not:** a track is called moving after 4 sightings, once on 3 scans in a row
-  it is faster than 0.3 m/s, has moved 0.5 m, has at least 30 % of its points deep in space
+- **Moving or not:** a track is called moving after 4 sightings, once it has 3 votes: each
+  scan on which it passes the tests adds one, each on which it fails takes one away. A scan
+  passes when the track is faster than 0.3 m/s, has moved 0.5 m, has at least 30 % of its points deep in space
   the map had seen free 2 s earlier (`map_lag`), and touches nothing that map had occupied.
   A solid object never stands where the lidar has seen through, so this tells a person
   walking from the centroid of a crate, a pillar or a wall sliding as the drone flies past.
+  A person far off is hit by one or two rings and passes the free-space test on some scans
+  only. With votes counted in a row they could walk up to the drone unconfirmed; a static
+  surface fails far more often than it passes and stays near 0.
   "Deep" means the voxel and its horizontal neighbours were seen free and the ones above and
   below were not occupied: pose jitter pushes a wall's points a voxel off its face, or just
   above its top, and those must not count.
@@ -426,6 +430,10 @@ the x500 airframe plus a safety margin.
 - **States:** a position is free when that box overlaps no occupied voxel. The check looks up
   the voxels under the box, about 2 µs at 0.2 m. On the recorded tour it agrees with FCL's
   box-versus-octree test on 99.97 % of states.
+- **Unseen space under an obstacle** is not free: when a column of the box has an occupied
+  voxel above it, within 2 m, and every voxel from the box's top up to it is unseen, the box
+  is not free. The lidar often maps only the top of a person far off; a path under that band
+  would fly through their legs. Once the lidar has seen under it, the space is flyable.
 - **Segments:** a segment is free when every sample along it, every
   `collision_check_resolution` (0.1 m), is free.
 - **Clearance:** the distance from the box to the nearest occupied voxel, used by the
@@ -444,7 +452,8 @@ path counts as blocked. Without this hysteresis, every scan near a wall would tr
 replan, because RRT* paths hug the boundary they are planned with.
 
 Both worlds also hold the moving objects as extra boxes (each object swept along its
-velocity, see above): a state is free when the robot box overlaps neither an occupied voxel
+velocity, see above, and reaching down to the ground: what the lidar saw of a person far off
+is a floating slice, and a planner routed under it): a state is free when the robot box overlaps neither an occupied voxel
 nor one of those boxes. `isKnownFree` additionally needs every voxel under the box to have
 been seen.
 
@@ -656,7 +665,9 @@ without the recoveries (the pipeline alone: a failure aborts the navigation).
   (the hold point when hovering, the end of the current segment for the next segment, or
   the point the reference will have reached when the plan is ready, since it keeps moving
   meanwhile), then the planner for the path. A failure doubles the solve time for the next
-  attempt.
+  attempt. When 5 blocked-path replans fall within 8 s (`max_blocked_replans`,
+  `blocked_window`), every new path is blocked at once, so it fails instead and the
+  recoveries take over.
 - **FollowPath** sends each new path to the controller as a new `follow_path` goal, which
   the controller splices onto the reference, and passes the controller's feedback
   (`distance_remaining`, `blocked`) back to PlanSegment through the blackboard. Halting it
@@ -688,6 +699,24 @@ through free space and not above `bounds.ceiling`; once nothing has come at it f
 `dodge.hold_time` (1 s) it goes back down at 0.4 m/s. It applies on top of whatever is
 commanded, so the path, its checks and the replans carry on underneath ("Moving object
 coming at the vehicle: rising N m out of its way").
+
+**Stepping out of the way.** An object too large to be tracked as moving (a turning bar, a
+sliding door) is only in the map, and the path check looks ahead. While hovering, the
+controller checks its hold point with the robot box grown by `escape.trigger_margin` (0.15 m);
+when something is in it, the hold point moves the shortest way out, up or aside, to free space
+plus `escape.margin` (0.3 m), within `escape.max_distance` (2 m) ("Something came into the
+vehicle's space: moving N m aside out of it").
+
+**Measured** in `mixed_field` (100 m × 100 m, see [Run](#in-simulation-px4-sitl--gazebo)), a
+tour of the four corners and back, about 390 m: every goal was reached before and after these
+four changes (votes, unseen space, ground-reaching boxes, escape and blocked-replan recovery).
+Closest approach, drone centre to the object's surface:
+
+| | before | after |
+|-|-|-|
+| walker crossing leg 1 | 0.0 m (through the drone) | 0.65–1.9 m over 3 tours |
+| turning bars | 0.0 m (through the hovering drone) | 1.1 m and 2.8 m |
+| lowest altitude near walkers | 0.5 m (routed under a walker) | not under walkers; one 0.5 m drop left among trees (Known issues) |
 
 A new goal sent mid-flight is handled the same way: the drone keeps flying the old path
 until the plan to the new goal is spliced on. When every retry fails, the pipeline fails,
@@ -939,6 +968,8 @@ uav_nav_bringup/
     ├── models/x500_lidar_3d/      Gazebo model: PX4 x500 + 16-channel 3D lidar
     ├── worlds/obstacle_course.sdf maze, pillar field, window wall and low wall
     ├── worlds/recovery_course.sdf a walking box and a barrier to fly over
+    ├── worlds/mixed_field.sdf     100 m x 100 m: dense and sparse halves, walkers, turnstiles, sliding doors
+    ├── make_mixed_field.py        generates mixed_field.sdf (and the movers' motion, --movers)
     └── run_px4_sitl.sh            starts PX4 SITL with that model and those parameters (walls world by default)
 docs/bonxai_eval/             Bonxai vs octomap benchmark, scripts and results
 docs/images/                  screenshots used in this README
@@ -947,11 +978,12 @@ docs/images/                  screenshots used in this README
 Unit tests (gtest): map and collision checks, the incremental snapshots (same voxels as
 Bonxai's `ProbabilisticMap`, shared chunks, exact deltas, box queries, save / load), the
 seen layer (against Bonxai's cells, through the change stream), forgetting, clearing a box,
-rays to the ground clearing what stood there, moving-object boxes, the change stream and its
+rays to the ground clearing what stood there, unseen space under an obstacle, the way out of
+an obstacle, moving-object boxes reaching the ground, the change stream and its
 assembler, polylines, the arc-length path and the `VoxelMap` adapter (`uav_nav_core`); the
 tracker: a walking box found moving with its velocity, static objects seen from around, wall
 pieces pushed off their face or above their top by jitter, walls, coasting, tracks born on a
-freshly reset map (`uav_perception`); A* with and without a climb cost and both plugins
+freshly reset map, a failed scan taking one vote away (`uav_perception`); A* with and without a climb cost and both plugins
 loaded through pluginlib (`uav_planners`); the speed profile and the follower plugin with its
 runtime limits (`uav_controllers`); PX4 command retries backing off on refusals and missing
 answers, and the battery and estimator checks before a flight (`uav_controller_server`);
@@ -960,7 +992,8 @@ the navigator running its trees against fake planner, controller and behavior se
 segment chaining, blocked-path replans, retries, cancel, new goals in flight, the
 wait-and-retry recovery, the recoveries in turn, a climb raising the planning volume, a
 failed recovery handing over, cancel during a recovery, a PX4 failsafe ending the
-navigation without recoveries, and goals with a height (`uav_navigator`). `drone_pose` tests
+navigation without recoveries, paths blocked over and over starting a recovery, and goals
+with a height (`uav_navigator`). `drone_pose` tests
 its PX4 clock-offset estimate (smallest delay, window, clock jumps).
 
 ## Requirements
@@ -1011,6 +1044,16 @@ uav_nav_bringup/sim/run_px4_sitl.sh                   # PX4 + Gazebo, x500_lidar
 ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true gz_bridge:=true rviz:=true
 ```
 
+`mixed_field` is 100 m across: it needs a geofence and planning bounds to match (the defaults
+are 40 m and ±20 m):
+
+```bash
+PX4_GZ_WORLD=mixed_field PX4_PARAM_GF_MAX_HOR_DIST=80 uav_nav_bringup/sim/run_px4_sitl.sh
+sed -e 's/\[-20.0, -20.0, 0.5\]/[-52.0, -52.0, 0.5]/' -e 's/\[20.0, 20.0, 4.0\]/[52.0, 52.0, 4.0]/' \
+  uav_nav_bringup/config/nav.yaml > /tmp/nav_mixed_field.yaml
+ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true gz_bridge:=true params_file:=/tmp/nav_mixed_field.yaml
+```
+
 **What the launcher does:**
 
 - `run_px4_sitl.sh` links the lidar model into PX4 and starts SITL with PX4's Zenoh
@@ -1018,7 +1061,8 @@ ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true 
   `PX4_PARAM_<name>` variables; `PX4_PARAMS=""` for none, `PX4_PARAM_<name>=<value>` to
   change one).
 - Set `HEADLESS=1` to run without the Gazebo window, or `PX4_GZ_WORLD=<name>` to pick another
-  world. The worlds in `uav_nav_bringup/sim/worlds` (`obstacle_course`, `recovery_course`) are
+  world. The worlds in `uav_nav_bringup/sim/worlds` (`obstacle_course`, `recovery_course`,
+  `mixed_field`) are
   linked into PX4, so they can be picked by name.
 - Arguments are passed to the `px4` binary. Add `-d` when running it without a terminal (for
   example under `nohup`); otherwise PX4's shell prints its prompt in a loop and fills the log.
@@ -1132,6 +1176,11 @@ up. With `nwu`, RViz shows the scene mirrored compared with Gazebo's ENU world.
   its view; their track coasts on its last velocity while predicted there (8 s at most). A
   person who turns while hidden is where the prediction is not. Fly higher than the people
   around, or with a wider sensor.
+- **Moving objects are columns:** their boxes reach the ground, so the drone goes round or
+  over a flying object, never under it.
+- **A drop among trees:** on one `mixed_field` tour the drone sank to the planning floor
+  (0.5 m) for a few seconds among the trees of the dense half, with no moving object near;
+  the cause is not known yet.
 - **Lifecycle publishers and type adapters:** `rclcpp_lifecycle::LifecyclePublisher` has no
   type-adapted `publish(unique_ptr)`, so the map server publishes `voxel_map` with a plain
   rclcpp publisher and only while active.
