@@ -1,6 +1,7 @@
 #include "uav_nav_core/dynamic_obstacles.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace uav_nav_core
 {
@@ -21,7 +22,8 @@ std::vector<DynamicObstacle> fromMsg(const uav_nav_msgs::msg::DynamicObstacleArr
 }
 
 std::vector<Eigen::AlignedBox3d> sweptBoxes(
-  const std::vector<DynamicObstacle> & obstacles, double from, double horizon, double margin)
+  const std::vector<DynamicObstacle> & obstacles, double from, double horizon, double margin,
+  double ground_z)
 {
   std::vector<Eigen::AlignedBox3d> out;
   out.reserve(obstacles.size());
@@ -31,6 +33,7 @@ std::vector<Eigen::AlignedBox3d> sweptBoxes(
     const Eigen::Vector3d b = o.position + o.velocity * (from + std::max(horizon, 0.0));
     Eigen::AlignedBox3d box(a - half, a + half);
     box.extend(Eigen::AlignedBox3d(b - half, b + half));
+    if (std::isfinite(ground_z) && box.min().z() > ground_z) {box.min().z() = ground_z;}
     out.push_back(box);
   }
   return out;
@@ -69,7 +72,7 @@ std::vector<Eigen::AlignedBox3d> DynamicObstacleSubscription::boxes(
 {
   double age = 0.0;
   const auto obstacles = latest(now, timeout, &age);
-  return sweptBoxes(obstacles, age, horizon, margin);
+  return sweptBoxes(obstacles, age, horizon, margin, ground_z_);
 }
 
 size_t DynamicObstacleSubscription::received() const

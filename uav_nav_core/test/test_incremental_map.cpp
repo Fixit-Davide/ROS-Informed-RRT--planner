@@ -400,6 +400,27 @@ TEST(DynamicObstacles, SweptBoxesFollowTheVelocity)
   EXPECT_TRUE(boxes[0].max().isApprox(Eigen::Vector3d(3.5 + 0.4, 2.0 + 0.4, 1.0 + 1.0)));
 }
 
+TEST(DynamicObstacles, SweptBoxesReachDownToTheGround)
+{
+  // Only the top of a person was seen (z 1.0 .. 1.6): the box goes down to the ground, so no
+  // path passes under it. A box already below the ground level is left as it is.
+  uav_nav_core::DynamicObstacle o;
+  o.position = {5.0, 0.0, 1.3};
+  o.size = {0.6, 0.6, 0.6};
+  const auto boxes = uav_nav_core::sweptBoxes({o}, 0.0, 1.0, 0.1, 0.0);
+  ASSERT_EQ(boxes.size(), 1u);
+  EXPECT_DOUBLE_EQ(boxes[0].min().z(), 0.0);
+  EXPECT_NEAR(boxes[0].max().z(), 1.7, 1e-9);
+  const auto as_seen = uav_nav_core::sweptBoxes({o}, 0.0, 1.0, 0.1);  // default: no ground
+  EXPECT_NEAR(as_seen[0].min().z(), 0.9, 1e-9);
+  const auto deep = uav_nav_core::sweptBoxes({o}, 0.0, 1.0, 0.1, 2.0);
+  EXPECT_NEAR(deep[0].min().z(), 0.9, 1e-9);
+  // In the collision world: under the seen part is blocked, above it is free.
+  uav_nav_core::CollisionWorld w(nullptr, Eigen::Vector3d(0.9, 0.9, 0.6), boxes);
+  EXPECT_FALSE(w.isFree({5.0, 0.0, 0.6}));
+  EXPECT_TRUE(w.isFree({5.0, 0.0, 2.1}));
+}
+
 TEST(IncrementalMap, RaysToTheGroundClearWhatWasThere)
 {
   // A person-sized object mapped from 2 m up, then gone: the lidar now sees the ground behind
