@@ -1,0 +1,56 @@
+# PX4 parameters the navigation stack relies on, as PX4 shell commands.
+#
+# Real vehicle: copy this file to the SD card as /etc/extras.txt (PX4 runs it at every boot).
+# `param set-default` only changes the default: a value set from QGroundControl still wins.
+# SITL: uav_nav_bringup/sim/run_px4_sitl.sh applies these lines itself (and the SITL-only
+# overrides it lists).
+#
+# Values are for a multirotor flying among obstacles at a few metres: review them for your
+# site, above all the return altitude.
+
+# --- The companion computer stops sending (process crash, cable, Wi-Fi) -------------------
+# OFFBOARD (controller_server px4.interface: offboard): setpoints older than this are a loss
+param set-default COM_OF_LOSS_T 1.0
+# ... and then hold where it is (5). Return (3) would fly straight home through whatever is
+# in the way; Position mode (0, the default) needs a pilot on the sticks.
+param set-default COM_OBL_RC_ACT 5
+# The external mode (px4.interface: external_mode) is watched by the PX4 ROS 2 library's
+# arming-check heartbeat instead: when it stops, PX4 leaves the mode for its fallback.
+
+# --- Ground station link lost ---------------------------------------------------------
+# 2: Return. Headless SITL has no GCS: run_px4_sitl.sh sets 0 there.
+param set-default NAV_DLL_ACT 2
+param set-default COM_DL_LOSS_T 10
+
+# --- Battery --------------------------------------------------------------------------
+# 3: return when the remaining flight time is short or at the critical level, land at the
+# emergency level. The controller refuses to arm below safety.min_battery_to_fly (30 %) or at
+# a low warning (safety.refuse_battery_warning) and ends the path with FAILSAFE when PX4
+# takes over.
+param set-default COM_LOW_BAT_ACT 3
+param set-default BAT_LOW_THR 0.15
+param set-default BAT_CRIT_THR 0.07
+param set-default BAT_EMERGEN_THR 0.05
+# Return altitude above home: above every obstacle on the way home, below any ceiling.
+# param set-default RTL_RETURN_ALT 30
+
+# --- Geofence around the planning volume ------------------------------------------------
+# nav.yaml bounds are +-20 m (28 m to a corner) and the ceiling 6.5 m: a breach means the
+# navigation is not doing what it should. 2: Hold.
+param set-default GF_ACTION 2
+param set-default GF_MAX_HOR_DIST 40
+param set-default GF_MAX_VER_DIST 10
+
+# --- Speed limits ---------------------------------------------------------------------
+# PX4 clips velocity setpoints to these. They must stay above the path follower's
+# (path_follower.max_speed 1.5 m/s) and the dodge's climb (dodge.climb_rate 1 m/s), or the
+# vehicle lags its reference. The horizontal cap is far above the follower and only bounds
+# a runaway setpoint.
+param set-default MPC_XY_VEL_MAX 5.0
+param set-default MPC_Z_VEL_MAX_UP 2.0
+param set-default MPC_Z_VEL_MAX_DN 1.5
+
+# --- RC ---------------------------------------------------------------------------------
+# With a safety pilot (recommended) RC loss is a failsafe in every mode (default). Flying
+# without RC at all needs the offboard (bit 2) or external mode (bit 3) exception:
+# param set-default COM_RCL_EXCEPT 12
