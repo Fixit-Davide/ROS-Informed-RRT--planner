@@ -17,6 +17,7 @@
 #define UAV_NAVIGATOR__BT_NODES_HPP_
 
 #include <chrono>
+#include <deque>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -112,6 +113,8 @@ private:
   uint64_t last_path_id_{0};  // id of the newest path this node produced
   int failures_{0};           // failed plans in a row (solve time doubles with each)
   uint64_t failures_goal_id_{0};
+  // When the blocked-path replans of this goal happened, over the last blocked_window.
+  std::deque<std::chrono::steady_clock::time_point> blocked_times_;
 };
 
 // Hands the newest path (path_id) to the controller server's follow_path action, sending a new

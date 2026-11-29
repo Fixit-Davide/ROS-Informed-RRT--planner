@@ -255,8 +255,8 @@ std::vector<uint8_t> ObstacleTracker::update(
       (tr.position - tr.first_position).head<2>().norm() >= options_.min_displacement &&
       tr.free_fraction >= options_.min_free_fraction && !tr.near_structure;
     // While the sensor pose is unsteady (fast turn or climb) the scan may be misplaced by a
-    // voxel or two: such a scan neither adds nor breaks a run of votes.
-    if (steady) {tr.votes = vote ? tr.votes + 1 : 0;}
+    // voxel or two: such a scan neither adds nor takes away a vote.
+    tr.votes = nextVotes(tr.votes, vote, steady);
     if (!tr.moving && tr.hits >= options_.confirm_hits && tr.votes >= options_.confirm_votes) {
       tr.moving = true;
     }

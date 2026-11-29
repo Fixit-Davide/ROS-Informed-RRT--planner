@@ -112,6 +112,10 @@ private:
   // commanded position over it (through free space, below bounds.ceiling); back down once
   // nothing has come at it for dodge.hold_time.
   void updateDodge(const rclcpp::Time & t, double dt);
+  // Hovering with something in the vehicle's own box (the map: a large object that moved into
+  // it, too big to be tracked as moving, like a turning bar): move the hold point out the
+  // shortest way, up or to the side, through free space.
+  void escapeIfOccupied();
   void publishSetpoint(
     const Eigen::Vector3d & pos_world, double yaw_world,
     const std::optional<Eigen::Vector3d> & vel_world = std::nullopt,
@@ -163,6 +167,8 @@ private:
   bool dodge_enabled_{true};
   double dodge_ceiling_{0.0}, dodge_horizon_{1.5}, dodge_margin_{0.3};
   double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};
+  bool escape_enabled_{true};
+  double escape_max_distance_{2.0}, escape_margin_{0.3}, escape_trigger_margin_{0.15};
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
@@ -198,6 +204,7 @@ private:
   double dodge_offset_{0.0};               // [m] added to the commanded altitude
   std::optional<rclcpp::Time> last_threat_;
   size_t dodges_{0};
+  size_t escapes_{0};
 
   // ---- vehicle state ----
   uint8_t state_{State::WAIT_FOR_ODOM};

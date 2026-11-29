@@ -1,9 +1,18 @@
 // Collision checks of an axis-aligned robot box against a snapshot of the occupancy map and
 // the boxes of moving objects (uav_nav_core/dynamic_obstacles.hpp).
+//
+// Unseen space under an obstacle counts as occupied: when a column of the box has an
+// occupied voxel above it, within overhang_reach, and every voxel from the box's top layer up
+// to it is unseen, the box is not free. The lidar often maps only the top of an object (a
+// person far off, one or two rings on their head and shoulders), which leaves a floating
+// band of voxels with nothing known below it; a path under it would fly through the person.
+// Once the lidar has seen through that space (a seen voxel in between), it is flyable. Only
+// with a map that carries the seen layer.
 #ifndef UAV_NAV_CORE__COLLISION_WORLD_HPP_
 #define UAV_NAV_CORE__COLLISION_WORLD_HPP_
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <Eigen/Core>
@@ -19,15 +28,19 @@ class CollisionWorld
 public:
   // `map` may be null or empty (no scan yet): every state is then considered free.
   // `obstacles` are extra occupied boxes in the map frame (moving objects, predicted ahead).
+  // overhang_reach [m]: how far above the box an obstacle with only unseen space under it
+  // blocks the box (0: off).
   CollisionWorld(
     std::shared_ptr<const OccupancySnapshot> map, const Eigen::Vector3d & box_size,
-    std::vector<Eigen::AlignedBox3d> obstacles = {});
+    std::vector<Eigen::AlignedBox3d> obstacles = {}, double overhang_reach = kOverhangReach);
+
+  static constexpr double kOverhangReach = 2.0;  // [m]
 
   bool hasMap() const {return (map_ && map_->size() > 0) || !obstacles_.empty();}
   const std::shared_ptr<const OccupancySnapshot> & map() const {return map_;}
   const std::vector<Eigen::AlignedBox3d> & obstacles() const {return obstacles_;}
-  // True if the box centred at `p` overlaps no occupied voxel and no obstacle box (touching
-  // faces do not count).
+  // True if the box centred at `p` overlaps no occupied voxel, no obstacle box (touching
+  // faces do not count) and no unseen space under an obstacle (see above).
   bool isFree(const Eigen::Vector3d & p) const;
   // isFree, and every voxel the box covers has been seen by the lidar (false when the map
   // has no seen layer).
@@ -42,11 +55,29 @@ public:
 private:
   // Voxel range [lo, hi] the box centred at p covers; false if p is unusable.
   bool voxelRange(const Eigen::Vector3d & p, Bonxai::CoordT & lo, Bonxai::CoordT & hi) const;
+  // A column of the voxel box [lo, hi] has an occupied voxel above it, within
+  // overhang_reach, with only unseen voxels from the box's top layer up to it.
+  bool underUnseenOverhang(const Bonxai::CoordT & lo, const Bonxai::CoordT & hi) const;
 
   std::shared_ptr<const OccupancySnapshot> map_;
   Eigen::Vector3d half_;
   std::vector<Eigen::AlignedBox3d> obstacles_;
+  double overhang_reach_;
 };
+
+// The shortest way out of a box that is not free at `p`: up or along one of the 8 horizontal
+// directions (never down: the ground), to the first free position plus `margin` of free space
+// beyond it, within max_distance and with z in [min_z, max_z]. The way may cross what the box
+// is in, not anything behind it. Nothing if no such way (or `p` is free: nothing to do).
+struct WayOut
+{
+  Eigen::Vector3d position;
+  double distance;
+  bool up;
+};
+std::optional<WayOut> findWayOut(
+  const CollisionWorld & world, const Eigen::Vector3d & p, double max_distance, double margin,
+  double min_z, double max_z, double step = 0.1);
 
 }  // namespace uav_nav_core
 

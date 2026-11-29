@@ -338,3 +338,20 @@ TEST(ObstacleTracker, UnsteadyScansDoNotVote)
   }
   EXPECT_EQ(tracker.moving().size(), 1u);
 }
+
+TEST(ObstacleTracker, AFailedScanTakesOneVoteAway)
+{
+  using uav_perception::nextVotes;
+  // Pass, pass, fail, pass, pass: 3 votes (a reset on the failure would leave 2).
+  int v = 0;
+  for (bool pass : {true, true, false, true, true}) {v = nextVotes(v, pass, true);}
+  EXPECT_EQ(v, 3);
+  // A static surface that passes once in a while stays near 0.
+  v = 0;
+  for (int k = 0; k < 30; ++k) {v = nextVotes(v, k % 3 == 0, true);}
+  EXPECT_LE(v, 1);
+  EXPECT_EQ(nextVotes(0, false, true), 0);
+  // Unsteady scans change nothing.
+  EXPECT_EQ(nextVotes(2, false, false), 2);
+  EXPECT_EQ(nextVotes(2, true, false), 2);
+}

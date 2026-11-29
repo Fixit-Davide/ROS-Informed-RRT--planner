@@ -10,8 +10,9 @@ namespace uav_nav_core
 
 CollisionWorld::CollisionWorld(
   std::shared_ptr<const OccupancySnapshot> map, const Eigen::Vector3d & box_size,
-  std::vector<Eigen::AlignedBox3d> obstacles)
-: map_(std::move(map)), half_(0.5 * box_size), obstacles_(std::move(obstacles))
+  std::vector<Eigen::AlignedBox3d> obstacles, double overhang_reach)
+: map_(std::move(map)), half_(0.5 * box_size), obstacles_(std::move(obstacles)),
+  overhang_reach_(overhang_reach)
 {
 }
 
@@ -28,7 +29,25 @@ bool CollisionWorld::isFree(const Eigen::Vector3d & p) const
   if (!map_ || map_->size() == 0) {return true;}
   Bonxai::CoordT c_lo, c_hi;
   if (!voxelRange(p, c_lo, c_hi)) {return false;}
-  return !map_->anyOccupied(c_lo, c_hi);
+  return !map_->anyOccupied(c_lo, c_hi) && !underUnseenOverhang(c_lo, c_hi);
+}
+
+bool CollisionWorld::underUnseenOverhang(const Bonxai::CoordT & lo, const Bonxai::CoordT & hi) const
+{
+  if (overhang_reach_ <= 0.0 || !map_->tracksSeen()) {return false;}
+  const int32_t reach = static_cast<int32_t>(std::ceil(overhang_reach_ / map_->resolution()));
+  // Nothing occupied above the box within reach: the usual case, one chunk-level query.
+  if (!map_->anyOccupied({lo.x, lo.y, hi.z + 1}, {hi.x, hi.y, hi.z + reach})) {return false;}
+  for (int32_t x = lo.x; x <= hi.x; ++x) {
+    for (int32_t y = lo.y; y <= hi.y; ++y) {
+      // Up from the box's top layer: an obstacle before any seen voxel blocks the box.
+      for (int32_t z = hi.z; z <= hi.z + reach; ++z) {
+        if (z > hi.z && map_->isOccupied({x, y, z})) {return true;}
+        if (map_->isSeen({x, y, z})) {break;}
+      }
+    }
+  }
+  return false;
 }
 
 bool CollisionWorld::isKnownFree(const Eigen::Vector3d & p) const
@@ -102,6 +121,34 @@ bool CollisionWorld::isSegmentFree(
     if (!isFree(a + (b - a) * (static_cast<double>(i) / n))) {return false;}
   }
   return true;
+}
+
+std::optional<WayOut> findWayOut(
+  const CollisionWorld & world, const Eigen::Vector3d & p, double max_distance, double margin,
+  double min_z, double max_z, double step)
+{
+  if (world.isFree(p) || !(step > 0.0)) {return std::nullopt;}
+  std::optional<WayOut> best;
+  for (int k = 0; k < 9; ++k) {
+    const double a = 0.25 * M_PI * (k - 1);
+    const Eigen::Vector3d dir = k == 0 ? Eigen::Vector3d::UnitZ() :
+      Eigen::Vector3d(std::cos(a), std::sin(a), 0.0);
+    std::optional<double> first_free;
+    for (double d = step; d <= max_distance + 1e-9 && (!best || d < best->distance); d += step) {
+      const Eigen::Vector3d q = p + d * dir;
+      if (q.z() > max_z + 1e-9 || q.z() < min_z - 1e-9) {break;}
+      if (!world.isFree(q)) {
+        first_free.reset();  // something behind the first free stretch: not past it
+        continue;
+      }
+      if (!first_free) {first_free = d;}
+      if (d - *first_free >= margin - 1e-9) {
+        best = WayOut{q, d, k == 0};
+        break;
+      }
+    }
+  }
+  return best;
 }
 
 }  // namespace uav_nav_core

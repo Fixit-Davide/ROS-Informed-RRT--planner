@@ -211,6 +211,14 @@ controller_server:
       climb_rate: 1.0                 # [m/s]
       descent_rate: 0.4               # [m/s]
       hold_time: 1.0                  # [s]
+    # Hovering with something in the vehicle's own box in the map (an object too large to be
+    # tracked as moving, like a turning bar, that came into it): the hold point moves out the
+    # shortest way, up or aside, to free space plus margin.
+    escape:
+      enabled: true
+      max_distance: 2.0               # [m]
+      margin: 0.3                     # [m] free space beyond the first free point
+      trigger_margin: 0.15            # [m] per side around robot.size: react this early
     auto_arm: false                   # true: select the mode below and arm by itself (SITL)
     reset_map_on_takeoff: true        # forget what the lidar saw on the ground
     map_reset_service: /map_server/reset_map
