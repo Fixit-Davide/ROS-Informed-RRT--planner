@@ -1,5 +1,6 @@
 #include "uav_nav_core/voxel_map_update.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -18,7 +19,43 @@ std::vector<Bonxai::CoordT> fromCells(const std::vector<int32_t> & cells)
   return out;
 }
 
+std::vector<ChunkBits> fromSeenChunks(
+  const std::vector<int32_t> & keys, const std::vector<uint64_t> & words)
+{
+  std::vector<ChunkBits> out;
+  const size_t n = std::min(keys.size() / 3, words.size() / ChunkBits::kSize);
+  out.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    ChunkBits b;
+    b.key = {keys[3 * i], keys[3 * i + 1], keys[3 * i + 2]};
+    for (int w = 0; w < ChunkBits::kSize; ++w) {b.words[w] = words[ChunkBits::kSize * i + w];}
+    out.push_back(b);
+  }
+  return out;
+}
+
 }  // namespace
+
+void toSeenChunks(
+  const std::vector<ChunkBits> & chunks, std::vector<int32_t> & keys, std::vector<uint64_t> & words)
+{
+  keys.clear();
+  words.clear();
+  keys.reserve(3 * chunks.size());
+  words.reserve(ChunkBits::kSize * chunks.size());
+  for (const auto & c : chunks) {
+    keys.insert(keys.end(), {c.key.x, c.key.y, c.key.z});
+    words.insert(words.end(), c.words.begin(), c.words.end());
+  }
+}
+
+std::vector<ChunkBits> seenChunks(const OccupancySnapshot & snapshot)
+{
+  std::vector<ChunkBits> out;
+  out.reserve(snapshot.seenChunkCount());
+  snapshot.forEachSeenChunk([&out](const ChunkBits & b) {out.push_back(b); return true;});
+  return out;
+}
 
 void toCells(const std::vector<Bonxai::CoordT> & coords, std::vector<int32_t> & cells)
 {
@@ -36,6 +73,8 @@ std::shared_ptr<const VoxelMap> VoxelMapAssembler::apply(const uav_nav_msgs::msg
   if (!(msg.resolution > 0.0)) {return nullptr;}
   if (msg.keyframe) {
     snapshot_ = std::make_shared<const OccupancySnapshot>(msg.resolution, fromCells(msg.added));
+    const auto seen = fromSeenChunks(msg.seen_keys, msg.seen_words);
+    if (!seen.empty()) {snapshot_ = snapshot_->withChunks({}, seen);}
     resolution_ = msg.resolution;
     sequence_ = msg.sequence;
   } else {
@@ -62,7 +101,8 @@ std::shared_ptr<const VoxelMap> VoxelMapAssembler::apply(const uav_nav_msgs::msg
     std::vector<ChunkBits> changed;
     changed.reserve(chunks.size());
     for (auto & [key, bits] : chunks) {changed.push_back(bits);}
-    if (!changed.empty()) {snapshot_ = snapshot_->withChunks(changed);}
+    const auto seen = fromSeenChunks(msg.seen_keys, msg.seen_words);
+    if (!changed.empty() || !seen.empty()) {snapshot_ = snapshot_->withChunks(changed, seen);}
     sequence_ = msg.sequence;
   }
   auto map = std::make_shared<VoxelMap>();

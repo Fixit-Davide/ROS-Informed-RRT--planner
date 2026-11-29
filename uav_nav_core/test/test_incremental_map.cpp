@@ -1,5 +1,6 @@
 // The incremental snapshots: same voxels as Bonxai's own ProbabilisticMap, unchanged chunks
-// shared between snapshots, exact deltas, box queries, save / load.
+// shared between snapshots, exact deltas, box queries, save / load, the seen layer,
+// forgetting far blocks and clearing a box.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 
 #include "bonxai_map/probabilistic_map.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
 
 using uav_nav_core::ChunkBits;
 using uav_nav_core::MapDelta;
@@ -187,4 +189,202 @@ TEST(IncrementalMap, SaveAndLoad)
   EXPECT_THROW(wrong.load(file), std::runtime_error);
   EXPECT_THROW(wrong.load(file + ".missing"), std::runtime_error);
   std::remove(file.c_str());
+}
+
+namespace
+{
+
+// Every cell Bonxai's own ProbabilisticMap has (it creates a cell for each voxel a ray reaches).
+CellSet seenByReference(Bonxai::ProbabilisticMap & ref)
+{
+  CellSet s;
+  ref.grid().forEachCell([&s](const auto &, const CoordT & c) {s.emplace(c.x, c.y, c.z);});
+  return s;
+}
+
+CellSet seenSet(const OccupancySnapshot & snap)
+{
+  CellSet s;
+  snap.forEachSeenChunk([&s](const ChunkBits & b) {
+      for (int z = 0; z < ChunkBits::kSize; ++z) {
+        for (int i = 0; i < 64; ++i) {
+          if (b.words[z] >> i & 1) {
+            s.emplace(b.key.x * 8 + (i & 7), b.key.y * 8 + (i >> 3), b.key.z * 8 + z);
+          }
+        }
+      }
+      return true;
+    });
+  return s;
+}
+
+}  // namespace
+
+TEST(IncrementalMap, SeenLayerIsEveryVoxelARayReached)
+{
+  MapOptions opt;
+  opt.min_z = -100.0;
+  opt.max_z = 100.0;
+  OccupancyMap map(opt);
+  Bonxai::ProbabilisticMap ref(opt.resolution);
+  std::mt19937 rng(5);
+  MapDelta delta;
+  std::shared_ptr<const OccupancySnapshot> snap;
+  uav_nav_core::VoxelMapAssembler assembler;
+  uint64_t seq = 0;
+  for (int scan = 0; scan < 12; ++scan) {
+    const Eigen::Vector3d origin(0.4 * scan, 0.0, 2.0);
+    const auto pts = randomScan(rng, origin);
+    map.insert(pts, origin);
+    ref.insertPointCloud(pts, origin, opt.max_range);
+    snap = map.snapshot(&delta);
+    ASSERT_TRUE(snap->tracksSeen());
+    ASSERT_EQ(seenSet(*snap), seenByReference(ref)) << "scan " << scan;
+    // The change stream carries the same seen layer.
+    uav_nav_msgs::msg::VoxelMapUpdate msg;
+    msg.resolution = opt.resolution;
+    msg.sequence = ++seq;
+    msg.keyframe = scan == 0;
+    if (msg.keyframe) {
+      uav_nav_core::toCells(snap->voxels(), msg.added);
+      uav_nav_core::toSeenChunks(uav_nav_core::seenChunks(*snap), msg.seen_keys, msg.seen_words);
+    } else {
+      uav_nav_core::toCells(delta.added, msg.added);
+      uav_nav_core::toCells(delta.removed, msg.removed);
+      uav_nav_core::toSeenChunks(delta.seen, msg.seen_keys, msg.seen_words);
+    }
+    const auto rebuilt = assembler.apply(msg);
+    ASSERT_TRUE(rebuilt);
+    ASSERT_EQ(seenSet(*rebuilt->snapshot), seenSet(*snap)) << "scan " << scan;
+    ASSERT_EQ(toSet(rebuilt->snapshot->voxels()), toSet(snap->voxels()));
+  }
+  // allSeen against the set, on boxes around the origin of the scans.
+  const CellSet seen = seenSet(*snap);
+  std::uniform_int_distribution<int> u(-15, 40), uz(0, 20);
+  int all_seen = 0;
+  for (int q = 0; q < 1500; ++q) {
+    const CoordT lo{u(rng), u(rng) - 25, uz(rng)};
+    const CoordT hi{lo.x + q % 5, lo.y + (q / 5) % 5, lo.z + (q / 25) % 4};
+    bool expected = true;
+    for (int x = lo.x; x <= hi.x && expected; ++x) {
+      for (int y = lo.y; y <= hi.y && expected; ++y) {
+        for (int z = lo.z; z <= hi.z && expected; ++z) {expected = seen.count({x, y, z}) > 0;}
+      }
+    }
+    all_seen += expected;
+    ASSERT_EQ(snap->allSeen(lo, hi), expected) << q;
+  }
+  EXPECT_GT(all_seen, 50);  // the test covers both answers
+  // A snapshot built from a voxel list knows nothing about seen space.
+  const OccupancySnapshot plain(opt.resolution, snap->voxels());
+  EXPECT_FALSE(plain.tracksSeen());
+  EXPECT_FALSE(plain.allSeen({0, 0, 10}, {0, 0, 10}));
+}
+
+TEST(IncrementalMap, ForgetsFarBlocksOnly)
+{
+  MapOptions opt;
+  OccupancyMap map(opt);
+  // Two walls 40 m apart, scanned from next to each.
+  std::vector<Eigen::Vector3d> near_wall, far_wall;
+  for (double y = -1.0; y <= 1.0; y += 0.05) {
+    for (double z = 1.5; z <= 2.5; z += 0.05) {
+      near_wall.emplace_back(3.05, y, z);
+      far_wall.emplace_back(43.05, y, z);
+    }
+  }
+  for (int i = 0; i < 3; ++i) {
+    map.insert(near_wall, {0.0, 0.0, 2.0});
+    map.insert(far_wall, {40.0, 0.0, 2.0});
+  }
+  const auto before = map.snapshot();
+  const size_t mem_before = map.memoryUsage();
+  const CoordT near_c{static_cast<int>(std::floor(3.05 / 0.2)), 0, 10};
+  const CoordT far_c{static_cast<int>(std::floor(43.05 / 0.2)), 0, 10};
+  ASSERT_TRUE(before->isOccupied(near_c));
+  ASSERT_TRUE(before->isOccupied(far_c));
+
+  EXPECT_EQ(map.forget({0.0, 0.0, 2.0}, 60.0), 0u);  // everything within 60 m
+  EXPECT_EQ(map.snapshot(), before);
+  MapDelta delta;
+  EXPECT_GT(map.forget({0.0, 0.0, 2.0}, 20.0), 0u);
+  const auto after = map.snapshot(&delta);
+  EXPECT_TRUE(after->isOccupied(near_c));
+  EXPECT_FALSE(after->isOccupied(far_c));
+  EXPECT_FALSE(after->isSeen({far_c.x - 5, 0, 10}));
+  EXPECT_TRUE(after->isSeen({near_c.x - 5, 0, 10}));
+  EXPECT_LT(map.memoryUsage(), mem_before);
+  EXPECT_FALSE(delta.removed.empty());
+  EXPECT_TRUE(delta.added.empty());
+  for (const auto & c : delta.removed) {EXPECT_GT(c.x * 0.2, 20.0);}
+  // The snapshot taken before is unchanged.
+  EXPECT_TRUE(before->isOccupied(far_c));
+  // Mapping there again works as on a fresh map.
+  for (int i = 0; i < 3; ++i) {map.insert(far_wall, {40.0, 0.0, 2.0});}
+  EXPECT_TRUE(map.snapshot()->isOccupied(far_c));
+}
+
+TEST(IncrementalMap, ClearBoxForgetsOccupiedVoxelsUntilTheNextHit)
+{
+  MapOptions opt;
+  OccupancyMap map(opt);
+  std::vector<Eigen::Vector3d> object, wall;
+  for (double x = -0.3; x <= 0.3; x += 0.05) {
+    for (double z = 1.0; z <= 2.0; z += 0.05) {object.emplace_back(5.0 + x, 0.0, z);}
+  }
+  for (double y = -2.0; y <= 2.0; y += 0.05) {
+    for (double z = 1.0; z <= 2.0; z += 0.05) {wall.emplace_back(8.05, y, z);}
+  }
+  for (int i = 0; i < 3; ++i) {
+    map.insert(object, {0.0, 0.0, 1.5});
+    map.insert(wall, {0.0, 0.0, 1.5});
+  }
+  const auto s1 = map.snapshot();
+  const CoordT obj_c{25, 0, 7}, wall_c{40, 0, 7};
+  ASSERT_TRUE(s1->isOccupied(obj_c));
+  ASSERT_TRUE(s1->isOccupied(wall_c));
+  EXPECT_GT(map.clearBox({4.5, -0.5, 0.8}, {5.5, 0.5, 2.2}), 0u);
+  const auto s2 = map.snapshot();
+  EXPECT_FALSE(s2->isOccupied(obj_c));
+  EXPECT_TRUE(s2->isOccupied(wall_c));
+  EXPECT_FALSE(s2->isSeen(obj_c));  // unexplored again: not known to be free
+  // One hit is enough to map it again.
+  map.insert(object, {0.0, 0.0, 1.5});
+  EXPECT_TRUE(map.snapshot()->isOccupied(obj_c));
+}
+
+TEST(IncrementalMap, RaysToTheGroundClearWhatWasThere)
+{
+  // A person-sized object mapped from 2 m up, then gone: the lidar now sees the ground behind
+  // where it stood. The ground (below min_z) is not mapped, but the rays to it clear the space.
+  MapOptions opt;  // min_z 0.3
+  OccupancyMap map(opt);
+  const Eigen::Vector3d eye(0.0, 0.0, 2.0);
+  std::vector<Eigen::Vector3d> person, ground;
+  for (double y = -0.3; y <= 0.3; y += 0.05) {
+    for (double z = 0.4; z <= 1.7; z += 0.05) {person.emplace_back(4.0, y, z);}
+  }
+  for (double x = 4.0; x <= 12.0; x += 0.05) {
+    for (double y = -0.5; y <= 0.5; y += 0.05) {ground.emplace_back(x, y, 0.0);}
+  }
+  for (int i = 0; i < 3; ++i) {map.insert(person, eye);}
+  const CoordT c{20, 0, 4};  // (4.0, 0, 0.8 m)
+  ASSERT_TRUE(map.snapshot()->isOccupied(c));
+  const size_t before = map.snapshot()->size();
+  // Three hits, then one miss per scan: 7 scans to clear (log-odds +0.85 each, -0.41 each).
+  for (int i = 0; i < 10; ++i) {EXPECT_EQ(map.insert(ground, eye), 0u);}
+  const auto snap = map.snapshot();
+  EXPECT_FALSE(snap->isOccupied(c));
+  // Only its top is left: the rays to the ground through it end beyond the 12 m of ground.
+  // The ground itself is not mapped.
+  for (const auto & v : snap->voxels()) {EXPECT_GE(v.z, 7) << v.x << " " << v.y << " " << v.z;}
+  EXPECT_LT(snap->size(), before / 3);
+  EXPECT_TRUE(snap->isSeen({30, 0, 2}));  // seen free down to the band (6 m, 0.5 m)
+  EXPECT_FALSE(snap->isSeen({30, 0, 0}));  // nothing below it
+  // Off: the old behaviour, the object stays.
+  opt.clear_to_band = false;
+  OccupancyMap old_map(opt);
+  for (int i = 0; i < 3; ++i) {old_map.insert(person, eye);}
+  for (int i = 0; i < 10; ++i) {old_map.insert(ground, eye);}
+  EXPECT_TRUE(old_map.snapshot()->isOccupied(c));
 }

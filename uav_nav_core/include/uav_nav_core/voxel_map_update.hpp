@@ -27,6 +27,11 @@ namespace uav_nav_core
 inline rclcpp::QoS voxelMapUpdateQoS() {return rclcpp::QoS(rclcpp::KeepLast(20)).reliable();}
 
 void toCells(const std::vector<Bonxai::CoordT> & coords, std::vector<int32_t> & cells);
+// Seen chunks as VoxelMapUpdate.seen_keys / seen_words.
+void toSeenChunks(
+  const std::vector<ChunkBits> & chunks, std::vector<int32_t> & keys, std::vector<uint64_t> & words);
+// Every seen chunk of a snapshot (for a keyframe).
+std::vector<ChunkBits> seenChunks(const OccupancySnapshot & snapshot);
 
 class VoxelMapAssembler
 {
