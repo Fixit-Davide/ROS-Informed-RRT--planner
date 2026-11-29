@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <vector>
 
@@ -99,4 +100,68 @@ TEST(AStar, StartInsideTheInflatedWallIsSnapped)
   ASSERT_TRUE(plan.success);
   EXPECT_TRUE(plan.path.front().isApprox(Eigen::Vector3d(4.6, -3.0, 2.0)));
   EXPECT_TRUE(world.isFree(plan.path[1]));
+}
+
+namespace
+{
+
+// A low wall x = 5.05, y in [-3, 3], z up to 2.0 m: over it or around it.
+std::shared_ptr<const OccupancySnapshot> lowWallMap()
+{
+  OccupancyMap map(MapOptions{});
+  std::vector<Eigen::Vector3d> pts;
+  for (double y = -3.0; y <= 3.0; y += 0.05) {
+    for (double z = 0.3; z <= 2.0; z += 0.05) {pts.emplace_back(5.05, y, z);}
+  }
+  for (int i = 0; i < 3; ++i) {map.insert(pts, {0.0, 0.0, 1.5});}
+  return map.snapshot();
+}
+
+double climbOf(const std::vector<Eigen::Vector3d> & path)
+{
+  double up = 0.0;
+  for (size_t i = 1; i < path.size(); ++i) {up += std::max(0.0, path[i].z() - path[i - 1].z());}
+  return up;
+}
+
+}  // namespace
+
+TEST(AStar, ClimbWeightTradesGoingOverForGoingAround)
+{
+  CollisionWorld world(lowWallMap(), kBox);
+  const Eigen::Vector3d s(2.0, 0.0, 1.2), g(8.0, 0.0, 1.2);
+  // Length only: over the wall is shorter than around it.
+  const auto over = AStar(AStarOptions{}).plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(over.success);
+  EXPECT_GT(climbOf(over.path), 1.0);
+  // Climbing costs 3 m per metre: around it (~3.5 m sideways and back) is cheaper.
+  AStarOptions o;
+  o.climb_weight = 3.0;
+  o.descent_weight = 1.0;
+  const auto around = AStar(o).plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(around.success);
+  EXPECT_LT(climbOf(around.path), 0.5);
+  EXPECT_GT(around.length, over.length);
+  for (size_t i = 1; i < around.path.size(); ++i) {
+    EXPECT_TRUE(world.isSegmentFree(around.path[i - 1], around.path[i], 0.05));
+  }
+}
+
+TEST(AStar, GoalInAnObstacleBoxIsMovedUpRatherThanDown)
+{
+  // A 2 m wide box from 1.2 to 2.0 m over the goal: no room beside it within the 1.2 m snap
+  // radius. The 0.9 m tall planning box fits under it at 0.5 m (0.9 m down) or above it at
+  // 2.5 m (1.1 m up).
+  const Eigen::AlignedBox3d box(Eigen::Vector3d(4.0, -1.0, 1.2), Eigen::Vector3d(6.0, 1.0, 2.0));
+  CollisionWorld world(nullptr, kBox, {box});
+  const Eigen::Vector3d s(0.0, 0.0, 1.4), g(5.0, 0.2, 1.4);
+  const auto up = AStar(AStarOptions{}).plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(up.success);
+  EXPECT_NEAR(up.path.back().z(), 2.5, 1e-9);
+  // Counting down as far as up: under it, the nearer one.
+  AStarOptions o;
+  o.snap_down_weight = 1.0;
+  const auto down = AStar(o).plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(down.success);
+  EXPECT_NEAR(down.path.back().z(), 0.5, 1e-9);
 }

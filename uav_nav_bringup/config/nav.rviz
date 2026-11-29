@@ -43,6 +43,15 @@ Visualization Manager:
         Durability Policy: Volatile
         History Policy: Keep Last
         Depth: 1
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Moving objects
+      Enabled: true
+      Topic:
+        Value: /perception/markers
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 1
     - Class: rviz_default_plugins/Path
       Name: Global route
       Enabled: true
@@ -113,6 +122,10 @@ Visualization Manager:
       Topic:
         Value: /goal_pose
     - Class: rviz_default_plugins/Measure
+    - Class: rviz_default_plugins/PublishPoint
+      Single click: true
+      Topic:
+        Value: /clicked_point
   Value: true
   Views:
     Current:

@@ -38,6 +38,17 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("robot.planning_margin", 0.15);
   declare_parameter<std::vector<double>>("bounds.min", {-20.0, -20.0, 0.5});
   declare_parameter<std::vector<double>>("bounds.max", {20.0, 20.0, 4.0});
+  // Highest a request may raise the top of the planning volume (ComputePath max_altitude).
+  // 0 or below bounds.max z: requests cannot raise it.
+  declare_parameter<double>("bounds.ceiling", 0.0);
+  // A route below bounds.max z longer than this many times the straight line (plus 2 m) is
+  // also planned up to bounds.ceiling, and the cheaper one (length + climb cost) is flown: a
+  // wall too long to go around is flown over. 0: never.
+  declare_parameter<double>("route.raise_on_detour", 1.5);
+  declare_parameter<std::string>("dynamic_obstacles.topic", "");  // e.g. dynamic_obstacles
+  declare_parameter<double>("dynamic_obstacles.timeout", 0.5);
+  declare_parameter<double>("dynamic_obstacles.prediction_time", 2.0);
+  declare_parameter<double>("dynamic_obstacles.margin", 0.1);
   declare_parameter<bool>("use_global", true);
   declare_parameter<std::string>("global_planner.plugin", "uav_planners::AStarPlanner");
   declare_parameter<std::string>("local_planner.plugin", "uav_planners::InformedRRTStar");
@@ -76,6 +87,12 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
       Eigen::Vector3d::Constant(2.0 * get_parameter("robot.planning_margin").as_double());
     bounds_.min = toVec(get_parameter("bounds.min").as_double_array(), "bounds.min");
     bounds_.max = toVec(get_parameter("bounds.max").as_double_array(), "bounds.max");
+    ceiling_ = std::max(get_parameter("bounds.ceiling").as_double(), bounds_.max.z());
+    obstacles_topic_ = get_parameter("dynamic_obstacles.topic").as_string();
+    obstacles_timeout_ = get_parameter("dynamic_obstacles.timeout").as_double();
+    prediction_time_ = get_parameter("dynamic_obstacles.prediction_time").as_double();
+    obstacle_margin_ = get_parameter("dynamic_obstacles.margin").as_double();
+    raise_on_detour_ = get_parameter("route.raise_on_detour").as_double();
     use_global_ = get_parameter("use_global").as_bool();
     horizon_ = get_parameter("local.horizon").as_double();
     reuse_route_ = get_parameter("route_reuse.enabled").as_bool();
@@ -100,6 +117,12 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     }
     local_ = local_loader_->createSharedInstance(local_type_);
     local_->configure(shared_from_this(), "local_planner");
+    // The route cost weights, if the global plugin has them (A* does).
+    const auto weight = [this](const std::string & n) {
+        return has_parameter(n) ? get_parameter(n).as_double() : 0.0;
+      };
+    climb_weight_ = weight("global_planner.climb_weight");
+    descent_weight_ = weight("global_planner.descent_weight");
   } catch (const std::exception & e) {
     RCLCPP_ERROR(get_logger(), "Configuration failed: %s", e.what());
     global_.reset();
@@ -107,15 +130,16 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     return CallbackReturn::FAILURE;
   }
 
-  world_ = std::make_shared<const uav_nav_core::CollisionWorld>(nullptr, plan_box_);
   route_pub_ = create_publisher<nav_msgs::msg::Path>("~/global_path", rclcpp::QoS(1).transient_local());
   path_pub_ = create_publisher<nav_msgs::msg::Path>("~/local_path", rclcpp::QoS(1).transient_local());
   marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "~/path_markers", rclcpp::QoS(1).transient_local());
   RCLCPP_INFO(
-    get_logger(), "Configured: %s, horizon %.1f m, planning box %.2f x %.2f x %.2f m",
+    get_logger(), "Configured: %s, horizon %.1f m, planning box %.2f x %.2f x %.2f m, top %.1f m "
+    "(ceiling %.1f m), moving objects from %s",
     use_global_ ? "global route + local path" : "local planner to the goal", horizon_,
-    plan_box_.x(), plan_box_.y(), plan_box_.z());
+    plan_box_.x(), plan_box_.y(), plan_box_.z(), bounds_.max.z(), ceiling_,
+    obstacles_topic_.empty() ? "(off)" : obstacles_topic_.c_str());
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("none");
   diagnostics_->add("planner", this, &PlannerServer::diagnose);
@@ -130,6 +154,7 @@ PlannerServer::CallbackReturn PlannerServer::on_activate(const rclcpp_lifecycle:
   map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
     *this, map_source_, map_topic_, map_updates_topic_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
+  obstacles_sub_ = std::make_unique<uav_nav_core::DynamicObstacleSubscription>(*this, obstacles_topic_);
 
   stop_ = false;
   worker_ = std::thread(&PlannerServer::worker, this);
@@ -164,6 +189,7 @@ PlannerServer::CallbackReturn PlannerServer::on_deactivate(const rclcpp_lifecycl
   action_server_.reset();
   stopWorker();
   map_sub_.reset();
+  obstacles_sub_.reset();
   route_pub_->on_deactivate();
   path_pub_->on_deactivate();
   marker_pub_->on_deactivate();
@@ -183,7 +209,6 @@ PlannerServer::CallbackReturn PlannerServer::on_cleanup(const rclcpp_lifecycle::
   path_pub_.reset();
   marker_pub_.reset();
   std::lock_guard<std::mutex> lk(world_mutex_);
-  world_.reset();
   last_snapshot_.reset();
   return CallbackReturn::SUCCESS;
 }
@@ -193,6 +218,7 @@ PlannerServer::CallbackReturn PlannerServer::on_shutdown(const rclcpp_lifecycle:
   action_server_.reset();
   stopWorker();
   map_sub_.reset();
+  obstacles_sub_.reset();
   return CallbackReturn::SUCCESS;
 }
 
@@ -226,9 +252,7 @@ void PlannerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> ma
       map->header.frame_id.c_str(), map_frame_.c_str());
     warned_frame_ = true;
   }
-  auto w = std::make_shared<const uav_nav_core::CollisionWorld>(map->snapshot, plan_box_);
   std::lock_guard<std::mutex> lk(world_mutex_);
-  world_ = std::move(w);
   last_snapshot_ = map->snapshot;
   last_map_time_ = now();
 }
@@ -269,8 +293,15 @@ std::vector<Eigen::Vector3d> PlannerServer::reuseRoute(
 
 std::shared_ptr<const uav_nav_core::CollisionWorld> PlannerServer::world() const
 {
-  std::lock_guard<std::mutex> lk(world_mutex_);
-  return world_;
+  std::shared_ptr<const uav_nav_core::OccupancySnapshot> snap;
+  {
+    std::lock_guard<std::mutex> lk(world_mutex_);
+    snap = last_snapshot_;
+  }
+  auto boxes = obstacles_sub_ ?
+    obstacles_sub_->boxes(now(), obstacles_timeout_, prediction_time_, obstacle_margin_) :
+    std::vector<Eigen::AlignedBox3d>{};
+  return std::make_shared<const uav_nav_core::CollisionWorld>(snap, plan_box_, std::move(boxes));
 }
 
 bool PlannerServer::superseded() const
@@ -306,9 +337,13 @@ void PlannerServer::worker()
       continue;
     }
     const auto cancelled = [this, gh]() {return gh->is_canceling() || superseded();};
+    // A request may raise the top of the planning volume, up to bounds.ceiling.
+    const double top = goal->max_altitude > bounds_.max.z() ?
+      std::min(goal->max_altitude, ceiling_) : bounds_.max.z();
     Plan p;
     try {
-      p = plan(start, target, goal->solve_time > 0.0 ? goal->solve_time : solve_time_, cancelled);
+      p = plan(
+        start, target, goal->solve_time > 0.0 ? goal->solve_time : solve_time_, cancelled, top);
     } catch (const std::exception & e) {
       p.error = ComputePath::Result::NO_LOCAL_PATH;
       p.error_msg = std::string("planner exception: ") + e.what();
@@ -358,6 +393,8 @@ void PlannerServer::recordOutcome(uint16_t error, const std::string & msg, const
     ++stats_.failed;
   }
   if (!p.route.empty()) {++(p.route_reused ? stats_.routes_reused : stats_.routes_planned);}
+  stats_.raised_for_detour += p.raised;
+  stats_.last_obstacles = p.obstacles;
   if (error != ComputePath::Result::CANCELED) {
     stats_.last_error = error;
     stats_.last_error_msg = msg;
@@ -396,27 +433,56 @@ void PlannerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   stat.addf("plans failed", "%zu", st.failed);
   stat.addf("plans canceled or superseded", "%zu", st.canceled);
   stat.addf("routes planned / reused", "%zu / %zu", st.routes_planned, st.routes_reused);
+  stat.addf("plans above bounds.max z", "%zu", st.raised_top);
+  stat.addf("routes raised over a detour", "%zu", st.raised_for_detour);
+  if (obstacles_sub_ && obstacles_sub_->enabled()) {
+    stat.addf("moving objects in the last plan", "%zu", st.last_obstacles);
+    stat.addf("moving-object messages", "%zu", obstacles_sub_->received());
+  }
   stat.addf("last route time [s]", "%.3f", st.last_route_time);
   stat.addf("last local time [s]", "%.3f", st.last_local_time);
 }
 
+double PlannerServer::routeCost(const std::vector<Eigen::Vector3d> & r) const
+{
+  double c = 0.0;
+  for (size_t i = 1; i < r.size(); ++i) {
+    const double dz = r[i].z() - r[i - 1].z();
+    c += (r[i] - r[i - 1]).norm() + (dz > 0.0 ? climb_weight_ * dz : -descent_weight_ * dz);
+  }
+  return c;
+}
+
 PlannerServer::Plan PlannerServer::plan(
   const Eigen::Vector3d & start_in, const Eigen::Vector3d & goal_in, double solve_time,
-  const std::function<bool()> & cancelled)
+  const std::function<bool()> & cancelled, double top)
 {
   Plan out;
   const auto w = world();
+  out.obstacles = w->obstacles().size();
   if (!w->hasMap()) {
     RCLCPP_WARN(get_logger(), "Map is empty (no lidar scan yet): planning in free space");
   }
-  const Eigen::Vector3d start = start_in.cwiseMax(bounds_.min).cwiseMin(bounds_.max);
-  const Eigen::Vector3d goal = goal_in.cwiseMax(bounds_.min).cwiseMin(bounds_.max);
+  // Already above the volume (flying a route raised over a detour, after a climb): plan up to
+  // the ceiling from where it is, rather than from a start clamped down into the volume.
+  if (start_in.z() > top + 1e-6 && ceiling_ > top) {top = ceiling_;}
+  uav_nav_core::Bounds bounds = bounds_;
+  bounds.max.z() = top;
+  if (top > bounds_.max.z() + 1e-9) {
+    std::lock_guard<std::mutex> lk(stats_mutex_);
+    ++stats_.raised_top;
+  }
+  if (out.obstacles > 0) {
+    RCLCPP_INFO(get_logger(), "Planning around %zu moving object%s", out.obstacles, out.obstacles > 1 ? "s" : "");
+  }
+  const Eigen::Vector3d start = start_in.cwiseMax(bounds.min).cwiseMin(bounds.max);
+  const Eigen::Vector3d goal = goal_in.cwiseMax(bounds.min).cwiseMin(bounds.max);
   const auto t_local = [&](std::chrono::steady_clock::time_point t0) {out.local_time = secondsSince(t0);};
 
   if (!use_global_) {
     const auto t0 = std::chrono::steady_clock::now();
     out.path = uav_nav_core::densify(
-      local_->plan(w, bounds_, start, goal, solve_time, cancelled), waypoint_spacing_);
+      local_->plan(w, bounds, start, goal, solve_time, cancelled), waypoint_spacing_);
     t_local(t0);
     if (out.path.empty()) {
       out.error = cancelled() ? ComputePath::Result::CANCELED : ComputePath::Result::NO_LOCAL_PATH;
@@ -427,16 +493,47 @@ PlannerServer::Plan PlannerServer::plan(
 
   // ---- global: route over the whole planning volume, or the last one while it is free ----
   const auto t0 = std::chrono::steady_clock::now();
-  if (reuse_route_) {out.route = reuseRoute(*w, start, goal);}
+  // A route planned in another volume is not the best one for this one, unless it was raised
+  // on purpose for a detour (the next requests of the goal ask for the usual volume again).
+  const bool cached_fits = std::abs(cached_top_ - top) < 1e-9 || (cached_raised_ && cached_top_ > top);
+  if (reuse_route_ && cached_fits) {
+    out.route = reuseRoute(*w, start, goal);
+    if (!out.route.empty() && cached_top_ > top) {
+      top = cached_top_;
+      bounds.max.z() = top;
+    }
+  }
   out.route_reused = !out.route.empty();
   if (out.route_reused) {
     RCLCPP_INFO(
       get_logger(), "Route reused: %zu points, %.1f m left (%.1f ms check)", out.route.size(),
       uav_nav_core::polylineLength(out.route), 1e3 * secondsSince(t0));
   } else {
-    out.route = global_->plan(*w, bounds_, start, goal);
+    out.route = global_->plan(*w, bounds, start, goal);
+    cached_raised_ = false;
+    // A long detour (along a wall that is not mapped to its end yet, round a closed area):
+    // see whether going over it, up to the ceiling, costs less.
+    const double straight = (goal - start).norm();
+    if (!out.route.empty() && raise_on_detour_ > 0.0 && ceiling_ > top + 1e-6 &&
+      uav_nav_core::polylineLength(out.route) > raise_on_detour_ * straight + 2.0)
+    {
+      uav_nav_core::Bounds high = bounds;
+      high.max.z() = ceiling_;
+      auto over = global_->plan(*w, high, start, goal);
+      if (!over.empty() && routeCost(over) < routeCost(out.route)) {
+        RCLCPP_INFO(
+          get_logger(), "Route over: %.1f m up to %.1f m instead of %.1f m around",
+          uav_nav_core::polylineLength(over), ceiling_, uav_nav_core::polylineLength(out.route));
+        out.route = std::move(over);
+        top = ceiling_;
+        bounds = high;
+        cached_raised_ = true;
+        out.raised = true;
+      }
+    }
     cached_route_ = out.route;
     cached_goal_ = goal;
+    cached_top_ = top;
   }
   out.route_time = secondsSince(t0);
   if (out.route.empty()) {
@@ -457,10 +554,10 @@ PlannerServer::Plan PlannerServer::plan(
     hi = hi.cwiseMax(p);
   }
   uav_nav_core::Bounds window;
-  window.min = (lo - Eigen::Vector3d::Constant(window_margin_)).cwiseMax(bounds_.min);
-  window.max = (hi + Eigen::Vector3d::Constant(window_margin_)).cwiseMin(bounds_.max);
-  window.min.z() = bounds_.min.z();  // the full altitude band: the local plan may climb over things
-  window.max.z() = bounds_.max.z();
+  window.min = (lo - Eigen::Vector3d::Constant(window_margin_)).cwiseMax(bounds.min);
+  window.max = (hi + Eigen::Vector3d::Constant(window_margin_)).cwiseMin(bounds.max);
+  window.min.z() = bounds.min.z();  // the full altitude band: the local plan may climb over things
+  window.max.z() = bounds.max.z();
   RCLCPP_INFO(
     get_logger(), "Route %.1f m; local goal %.1f m ahead%s", route_len,
     out.final ? route_len : horizon_, out.final ? " (the goal)" : "");

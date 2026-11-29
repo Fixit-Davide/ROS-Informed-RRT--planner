@@ -1,5 +1,5 @@
-// The navigator running its default behavior tree (behavior_trees/navigate_segments.xml)
-// against fake planner and controller servers in the same process. Everything is spun from
+// The navigator running its behavior trees (behavior_trees/*.xml) against fake planner,
+// controller and behavior servers in the same process. Everything is spun from
 // the test thread, so the fakes need no locking; the test answers the requests itself.
 #include <gtest/gtest.h>
 
@@ -14,8 +14,11 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 
+#include "uav_nav_msgs/action/back_up.hpp"
+#include "uav_nav_msgs/action/climb.hpp"
 #include "uav_nav_msgs/action/compute_path.hpp"
 #include "uav_nav_msgs/action/follow_path.hpp"
+#include "uav_nav_msgs/action/wait.hpp"
 #include "uav_nav_msgs/msg/controller_state.hpp"
 #include "uav_nav_msgs/srv/get_replan_start.hpp"
 #include "uav_navigator/navigator.hpp"
@@ -26,9 +29,29 @@ using FollowPath = uav_nav_msgs::action::FollowPath;
 using GetReplanStart = uav_nav_msgs::srv::GetReplanStart;
 using ControllerState = uav_nav_msgs::msg::ControllerState;
 using NavigateToPose = nav2_msgs::action::NavigateToPose;
+using Climb = uav_nav_msgs::action::Climb;
+using BackUp = uav_nav_msgs::action::BackUp;
+using Wait = uav_nav_msgs::action::Wait;
 
 namespace
 {
+
+// An action server that records its goals: the test answers them.
+template<typename ActionT>
+typename rclcpp_action::Server<ActionT>::SharedPtr recordingServer(
+  const rclcpp::Node::SharedPtr & node, const std::string & name,
+  std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>>> & goals)
+{
+  return rclcpp_action::create_server<ActionT>(
+    node, name,
+    [](const rclcpp_action::GoalUUID &, std::shared_ptr<const typename ActionT::Goal>) {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+    },
+    [](const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>>) {
+      return rclcpp_action::CancelResponse::ACCEPT;
+    },
+    [&goals](const std::shared_ptr<rclcpp_action::ServerGoalHandle<ActionT>> gh) {goals.push_back(gh);});
+}
 
 nav_msgs::msg::Path straightPath(double x0, double x1)
 {
@@ -88,6 +111,9 @@ public:
         }
         follows.push_back(gh);
       });
+    climb_srv_ = recordingServer<Climb>(node, "climb", climbs);
+    back_up_srv_ = recordingServer<BackUp>(node, "back_up", back_ups);
+    wait_srv_ = recordingServer<Wait>(node, "wait", waits);
   }
 
   void setState(uint8_t state)
@@ -132,6 +158,9 @@ public:
   std::vector<GetReplanStart::Request> starts;
   std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<ComputePath>>> plans;
   std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<FollowPath>>> follows;
+  std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<Climb>>> climbs;
+  std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<BackUp>>> back_ups;
+  std::vector<std::shared_ptr<rclcpp_action::ServerGoalHandle<Wait>>> waits;
 
 private:
   rclcpp::Node::SharedPtr node_;
@@ -139,6 +168,9 @@ private:
   rclcpp::Service<GetReplanStart>::SharedPtr replan_srv_;
   rclcpp_action::Server<ComputePath>::SharedPtr plan_srv_;
   rclcpp_action::Server<FollowPath>::SharedPtr follow_srv_;
+  rclcpp_action::Server<Climb>::SharedPtr climb_srv_;
+  rclcpp_action::Server<BackUp>::SharedPtr back_up_srv_;
+  rclcpp_action::Server<Wait>::SharedPtr wait_srv_;
 };
 
 }  // namespace
@@ -153,6 +185,7 @@ protected:
     rclcpp::NodeOptions opts;
     opts.parameter_overrides({
       {"bt.xml_file", std::string(TREE_DIR) + "/" + treeFile()},
+      {"bounds.ceiling", 6.5},
     });
     navigator_ = std::make_shared<uav_navigator::Navigator>(opts);
     node_ = std::make_shared<rclcpp::Node>("fake_servers");
@@ -431,6 +464,128 @@ TEST_F(NavigatorWaitAndRetryTree, HoversWaitsAndPlansAgain)
   fake_->finishFollow(0);
   ASSERT_TRUE(waitResults(1));
   EXPECT_EQ(nav_results_[0], rclcpp_action::ResultCode::SUCCEEDED);
+}
+
+// The default tree: after 3 failed plans, a recovery (wait, climb, back up in turn), then
+// planning again from the hover point.
+class NavigatorRecoveryTree : public NavigatorTree
+{
+protected:
+  std::string treeFile() const override {return "navigate_with_recovery.xml";}
+
+  void failPlans(size_t from, size_t n)
+  {
+    for (size_t i = from; i < from + n; ++i) {
+      ASSERT_TRUE(waitPlans(i + 1));
+      fake_->failPlan(i);
+    }
+  }
+  template<typename V>
+  bool waitFor(const V & v, size_t n) {return spinUntil([&]() {return v.size() >= n;});}
+};
+
+TEST_F(NavigatorRecoveryTree, RecoveriesInTurnAndClimbRaisesThePlanningVolume)
+{
+  navigate(8.0, 0.0);
+  ASSERT_TRUE(waitPlans(1));
+  EXPECT_DOUBLE_EQ(fake_->plans[0]->get_goal()->max_altitude, 0.0);
+  failPlans(0, 3);
+  // 1st recovery: wait for moving objects to pass.
+  ASSERT_TRUE(waitFor(fake_->waits, 1));
+  EXPECT_DOUBLE_EQ(fake_->waits[0]->get_goal()->clear_radius, 4.0);
+  auto wr = std::make_shared<Wait::Result>();
+  wr->cleared = true;
+  fake_->waits[0]->succeed(wr);
+  failPlans(3, 3);
+  // 2nd: climb to look; the plans after it may use the volume up to 6.5 m.
+  ASSERT_TRUE(waitFor(fake_->climbs, 1));
+  EXPECT_DOUBLE_EQ(fake_->climbs[0]->get_goal()->height, 2.0);
+  EXPECT_TRUE(fake_->back_ups.empty());
+  auto cr = std::make_shared<Climb::Result>();
+  cr->climbed = 2.0;
+  cr->altitude = 4.0;
+  fake_->climbs[0]->succeed(cr);
+  ASSERT_TRUE(waitPlans(7));
+  EXPECT_DOUBLE_EQ(fake_->plans[6]->get_goal()->max_altitude, 6.5);
+  EXPECT_TRUE(nav_results_.empty());
+  fake_->answerPlan(6, true);
+  ASSERT_TRUE(waitFollows(1));
+  fake_->finishFollow(0);
+  ASSERT_TRUE(waitResults(1));
+  EXPECT_EQ(nav_results_[0], rclcpp_action::ResultCode::SUCCEEDED);
+  // A new goal starts from the usual volume again.
+  navigate(0.0, 5.0);
+  ASSERT_TRUE(waitPlans(8));
+  EXPECT_DOUBLE_EQ(fake_->plans[7]->get_goal()->max_altitude, 0.0);
+}
+
+TEST_F(NavigatorRecoveryTree, AFailedRecoveryHandsOverToTheNext)
+{
+  navigate(8.0, 0.0);
+  failPlans(0, 3);
+  ASSERT_TRUE(waitFor(fake_->waits, 1));
+  fake_->waits[0]->succeed(std::make_shared<Wait::Result>());
+  failPlans(3, 3);
+  ASSERT_TRUE(waitFor(fake_->climbs, 1));
+  auto cr = std::make_shared<Climb::Result>();
+  cr->error_code = Climb::Result::NO_SPACE;
+  cr->error_msg = "no free, seen space above";
+  fake_->climbs[0]->abort(cr);
+  // Back up right away, in the same recovery.
+  ASSERT_TRUE(waitFor(fake_->back_ups, 1));
+  EXPECT_DOUBLE_EQ(fake_->back_ups[0]->get_goal()->distance, 3.0);
+  EXPECT_EQ(fake_->plans.size(), 6u);
+  fake_->back_ups[0]->succeed(std::make_shared<BackUp::Result>());
+  ASSERT_TRUE(waitPlans(7));
+  // The climb failed: the volume was not raised.
+  EXPECT_DOUBLE_EQ(fake_->plans[6]->get_goal()->max_altitude, 0.0);
+  // The round goes on from the first recovery again.
+  failPlans(6, 3);
+  ASSERT_TRUE(waitFor(fake_->waits, 2));
+  EXPECT_TRUE(nav_results_.empty());
+}
+
+TEST_F(NavigatorRecoveryTree, CancelDuringARecoveryCancelsIt)
+{
+  navigate(8.0, 0.0);
+  failPlans(0, 3);
+  ASSERT_TRUE(waitFor(fake_->waits, 1));
+  nav_client_->async_cancel_goal(nav_goals_.back());
+  ASSERT_TRUE(spinUntil([&]() {return fake_->waits[0]->is_canceling();}));
+  fake_->waits[0]->canceled(std::make_shared<Wait::Result>());
+  ASSERT_TRUE(waitResults(1));
+  EXPECT_EQ(nav_results_[0], rclcpp_action::ResultCode::CANCELED);
+}
+
+TEST_F(NavigatorRecoveryTree, GoalsHaveAHeight)
+{
+  // Above bounds.max z (4 m): the goal raises the planning volume to its height.
+  navigate(8.0, 0.0, 5.5);
+  ASSERT_TRUE(waitPlans(1));
+  EXPECT_DOUBLE_EQ(fake_->plans[0]->get_goal()->goal.point.z, 5.5);
+  EXPECT_DOUBLE_EQ(fake_->plans[0]->get_goal()->max_altitude, 5.5);
+  // Above bounds.ceiling: clamped to it.
+  navigate(8.0, 0.0, 9.0);
+  ASSERT_TRUE(waitPlans(2));
+  EXPECT_DOUBLE_EQ(fake_->plans[1]->get_goal()->goal.point.z, 6.5);
+  // Without a height: default_goal_altitude, which can be changed at runtime.
+  ASSERT_TRUE(navigator_->set_parameter(rclcpp::Parameter("default_goal_altitude", 3.0)).successful);
+  navigate(8.0, 0.0, 0.0);
+  ASSERT_TRUE(waitPlans(3));
+  EXPECT_DOUBLE_EQ(fake_->plans[2]->get_goal()->goal.point.z, 3.0);
+  EXPECT_DOUBLE_EQ(fake_->plans[2]->get_goal()->max_altitude, 0.0);
+  // A point clicked in RViz: clicked_point_offset (1 m) above it.
+  auto pub = node_->create_publisher<geometry_msgs::msg::PointStamped>("/clicked_point", 1);
+  ASSERT_TRUE(spinUntil([&]() {return pub->get_subscription_count() > 0;}));
+  geometry_msgs::msg::PointStamped pt;
+  pt.header.frame_id = "map";
+  pt.point.x = 4.0;
+  pt.point.y = -2.0;
+  pt.point.z = 2.4;
+  pub->publish(pt);
+  ASSERT_TRUE(waitPlans(4));
+  EXPECT_DOUBLE_EQ(fake_->plans[3]->get_goal()->goal.point.x, 4.0);
+  EXPECT_DOUBLE_EQ(fake_->plans[3]->get_goal()->goal.point.z, 3.4);
 }
 
 int main(int argc, char ** argv)

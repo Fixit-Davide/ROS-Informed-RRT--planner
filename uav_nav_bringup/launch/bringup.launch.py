@@ -1,17 +1,22 @@
-"""UAV navigation servers: map, planner, controller, navigator + their lifecycle manager.
+"""UAV navigation servers: map, perception, planner, controller, behavior, navigator + their
+lifecycle manager.
 
-use_composition:=true (default) loads the four servers into one component container with
-intra-process comms, so the map server's voxel_map snapshots reach the planner and controller
-servers without being copied or serialized. use_composition:=false runs each server in its
-own process (the planner and controller then rebuild the map from the uav_nav_msgs/VoxelMapUpdate
-change stream), useful to debug or restart one server alone.
+use_composition:=true (default) loads the servers into one component container with
+intra-process comms, so the map server's voxel_map snapshots reach the other servers without
+being copied or serialized. use_composition:=false runs each server in its own process (they
+then rebuild the map from the uav_nav_msgs/VoxelMapUpdate change stream), useful to debug or
+restart one server alone.
+
+perception:=true (default) runs the perception node: the map server maps its static_points
+(the lidar scan without the moving objects) instead of the raw scan, and the moving objects go
+to the planner, controller and behavior server. perception:=false maps the raw scan.
 """
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
-from launch.conditions import IfCondition, UnlessCondition
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import ComposableNodeContainer, Node
@@ -22,11 +27,75 @@ from nav2_common.launch import RewrittenYaml
 # (package, component plugin, executable, node name), in lifecycle start-up order.
 SERVERS = [
     ('uav_map_server', 'uav_map_server::MapServer', 'map_server', 'map_server'),
+    ('uav_perception', 'uav_perception::PerceptionNode', 'perception', 'perception'),
     ('uav_planner_server', 'uav_planner_server::PlannerServer', 'planner_server', 'planner_server'),
     ('uav_controller_server', 'uav_controller_server::ControllerServer', 'controller_server',
      'controller_server'),
+    ('uav_behavior_server', 'uav_behavior_server::BehaviorServer', 'behavior_server',
+     'behavior_server'),
     ('uav_navigator', 'uav_navigator::Navigator', 'navigator', 'navigator'),
 ]
+# Servers that read the map: in separate processes they rebuild it from the change stream.
+MAP_READERS = {'perception', 'planner_server', 'controller_server', 'behavior_server'}
+
+
+def is_true(context, name):
+    return LaunchConfiguration(name).perform(context).lower() in ('true', '1', 'yes')
+
+
+def launch_servers(context, params, use_sim_time):
+    """The servers (composed or not) and their lifecycle manager, for perception:=true|false."""
+    perception = is_true(context, 'perception')
+    servers = [s for s in SERVERS if perception or s[3] != 'perception']
+    server_params = [params, {'use_sim_time': use_sim_time}]
+    log_args = ['--ros-args', '--log-level', LaunchConfiguration('log_level')]
+
+    def remappings(name):
+        # The map server maps the perception's static scan instead of the raw one.
+        if perception and name == 'map_server':
+            return [('/lidar/points', '/static_points')]
+        return []
+
+    actions = []
+    if is_true(context, 'use_composition'):
+        actions.append(ComposableNodeContainer(
+            name='nav_container',
+            namespace='',
+            package='rclcpp_components',
+            executable='component_container',
+            # One executor thread per server: a planner solve or a map insert never delays
+            # the controller's setpoint stream.
+            arguments=['--executor-type', 'single-threaded', '--isolated'] + log_args,
+            output='screen',
+            composable_node_descriptions=[
+                ComposableNode(package=pkg, plugin=plugin, name=name, parameters=server_params,
+                               remappings=remappings(name),
+                               extra_arguments=[{'use_intra_process_comms': True}])
+                for pkg, plugin, _, name in servers
+            ],
+        ))
+    else:
+        # Separate processes: the map readers rebuild the map from the change stream
+        # (voxel_map_updates) instead of receiving the whole map with every scan.
+        actions += [
+            Node(package=pkg, executable=exe, name=name, output='screen',
+                 parameters=server_params + (
+                     [{'map_source': 'updates'}] if name in MAP_READERS else []),
+                 remappings=remappings(name), arguments=log_args)
+            for pkg, _, exe, name in servers
+        ]
+    actions.append(Node(
+        package='nav2_lifecycle_manager',
+        executable='lifecycle_manager',
+        name='lifecycle_manager_navigation',
+        output='screen',
+        parameters=[params, {
+            'use_sim_time': use_sim_time,
+            'autostart': ParameterValue(LaunchConfiguration('autostart'), value_type=bool),
+            'node_names': [name for _, _, _, name in servers],
+        }],
+    ))
+    return actions
 
 
 def generate_launch_description():
@@ -39,35 +108,6 @@ def generate_launch_description():
         source_file=LaunchConfiguration('params_file'),
         param_rewrites={'auto_arm': LaunchConfiguration('auto_arm')},
         convert_types=True)
-    server_params = [params, {'use_sim_time': use_sim_time}]
-    log_args = ['--ros-args', '--log-level', LaunchConfiguration('log_level')]
-
-    composed = ComposableNodeContainer(
-        name='nav_container',
-        namespace='',
-        package='rclcpp_components',
-        executable='component_container',
-        # One executor thread per server: a planner solve or a map insert never delays the
-        # controller's setpoint stream.
-        arguments=['--executor-type', 'single-threaded', '--isolated'] + log_args,
-        output='screen',
-        composable_node_descriptions=[
-            ComposableNode(package=pkg, plugin=plugin, name=name, parameters=server_params,
-                           extra_arguments=[{'use_intra_process_comms': True}])
-            for pkg, plugin, _, name in SERVERS
-        ],
-        condition=IfCondition(LaunchConfiguration('use_composition')),
-    )
-    # Separate processes: the planner and controller rebuild the map from the change stream
-    # (voxel_map_updates) instead of receiving the whole map with every scan.
-    from_updates = {'planner_server', 'controller_server'}
-    separate = GroupAction(
-        [Node(package=pkg, executable=exe, name=name, output='screen',
-              parameters=server_params + ([{'map_source': 'updates'}] if name in from_updates else []),
-              arguments=log_args)
-         for pkg, _, exe, name in SERVERS],
-        condition=UnlessCondition(LaunchConfiguration('use_composition')),
-    )
 
     return LaunchDescription([
         DeclareLaunchArgument('params_file',
@@ -77,6 +117,8 @@ def generate_launch_description():
                               description='Let the controller switch PX4 to OFFBOARD and arm'),
         DeclareLaunchArgument('use_composition', default_value='true',
                               description='One container, zero-copy intra-process map'),
+        DeclareLaunchArgument('perception', default_value='true',
+                              description='Track moving objects; map only the static scan'),
         DeclareLaunchArgument('autostart', default_value='true',
                               description='Configure and activate the servers at start-up'),
         DeclareLaunchArgument('mapping', default_value='true',
@@ -94,20 +136,7 @@ def generate_launch_description():
                               'gz_bridge': LaunchConfiguration('gz_bridge')}.items(),
         ),
 
-        composed,
-        separate,
-
-        Node(
-            package='nav2_lifecycle_manager',
-            executable='lifecycle_manager',
-            name='lifecycle_manager_navigation',
-            output='screen',
-            parameters=[params, {
-                'use_sim_time': use_sim_time,
-                'autostart': ParameterValue(LaunchConfiguration('autostart'), value_type=bool),
-                'node_names': [name for _, _, _, name in SERVERS],
-            }],
-        ),
+        OpaqueFunction(function=launch_servers, args=[params, use_sim_time]),
 
         Node(
             package='rviz2',

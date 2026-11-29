@@ -9,6 +9,8 @@
 //                                                                goal_id changes with every goal
 //   controller_state  uav_nav_msgs::msg::ControllerState        latest controller state
 //   replans           int                                        blocked-path replans so far
+//   max_altitude      double                                     top of the planning volume
+//                                                                for this goal (0: bounds.max z)
 //   error_msg         std::string                                why the tree failed
 // and the entries the nodes share through their ports (path, segment, feedback).
 #ifndef UAV_NAVIGATOR__BT_NODES_HPP_
@@ -27,8 +29,11 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
+#include "uav_nav_msgs/action/back_up.hpp"
+#include "uav_nav_msgs/action/climb.hpp"
 #include "uav_nav_msgs/action/compute_path.hpp"
 #include "uav_nav_msgs/action/follow_path.hpp"
+#include "uav_nav_msgs/action/wait.hpp"
 #include "uav_nav_msgs/msg/controller_state.hpp"
 #include "uav_nav_msgs/srv/get_replan_start.hpp"
 
@@ -149,6 +154,76 @@ private:
   double distance_remaining_{0.0};
   bool blocked_{false};
   std::optional<GoalHandle::WrappedResult> result_;
+};
+
+// Runs one action of the behavior server (uav_behavior_server) and returns its outcome:
+// SUCCESS when the behaviour succeeded, FAILURE when it failed, could not start or took longer
+// than `timeout`. Halting cancels it (the controller brakes and hovers).
+template<typename ActionT>
+class BehaviorAction : public BT::StatefulActionNode
+{
+public:
+  using GoalHandle = rclcpp_action::ClientGoalHandle<ActionT>;
+
+  BehaviorAction(
+    const std::string & name, const BT::NodeConfig & config, const std::string & default_action);
+  static BT::PortsList basePorts(const std::string & default_action, double default_timeout);
+
+  BT::NodeStatus onStart() override;
+  BT::NodeStatus onRunning() override;
+  void onHalted() override;
+
+protected:
+  virtual typename ActionT::Goal makeGoal() = 0;
+  virtual void onSuccess(const typename ActionT::Result &) {}
+  rclcpp::Logger logger_;
+
+private:
+  BT::NodeStatus fail(const std::string & why);
+
+  std::string action_name_;
+  typename rclcpp_action::Client<ActionT>::SharedPtr client_;
+  uint64_t seq_{0};
+  std::chrono::steady_clock::time_point started_;
+  typename GoalHandle::SharedPtr goal_handle_;
+  std::optional<typename GoalHandle::WrappedResult> result_;
+  std::optional<std::string> rejected_;
+};
+
+// Climb straight up through free (and seen) space, then hover dwell_time. On success, writes
+// raise_planning_to (when > 0) to planning_max_altitude: remap it to the max_altitude entry
+// PlanSegment reads, so the plans after the climb may use the higher volume.
+class Climb : public BehaviorAction<uav_nav_msgs::action::Climb>
+{
+public:
+  Climb(const std::string & name, const BT::NodeConfig & config);
+  static BT::PortsList providedPorts();
+
+protected:
+  uav_nav_msgs::action::Climb::Goal makeGoal() override;
+  void onSuccess(const uav_nav_msgs::action::Climb::Result & r) override;
+};
+
+// Fly back up to `distance` along the way the vehicle came.
+class BackUp : public BehaviorAction<uav_nav_msgs::action::BackUp>
+{
+public:
+  BackUp(const std::string & name, const BT::NodeConfig & config);
+  static BT::PortsList providedPorts();
+
+protected:
+  uav_nav_msgs::action::BackUp::Goal makeGoal() override;
+};
+
+// Hover until no moving object is within clear_radius, or for `duration` at most.
+class Wait : public BehaviorAction<uav_nav_msgs::action::Wait>
+{
+public:
+  Wait(const std::string & name, const BT::NodeConfig & config);
+  static BT::PortsList providedPorts();
+
+protected:
+  uav_nav_msgs::action::Wait::Goal makeGoal() override;
 };
 
 }  // namespace uav_navigator

@@ -28,15 +28,22 @@ void AStarPlanner::configure(
   logger_ = node->get_logger().get_child(name);
   options_.resolution = declareOrGet<double>(*node, name + ".resolution", 0.4);
   options_.snap_radius = declareOrGet<double>(*node, name + ".snap_radius", 1.2);
+  options_.snap_down_weight = declareOrGet<double>(*node, name + ".snap_down_weight", 2.0);
   options_.shortcut_step = declareOrGet<double>(*node, name + ".shortcut_step", 0.1);
   options_.max_expansions =
     static_cast<size_t>(declareOrGet<int64_t>(*node, name + ".max_expansions", 500000));
+  options_.climb_weight = declareOrGet<double>(*node, name + ".climb_weight", 0.0);
+  options_.descent_weight = declareOrGet<double>(*node, name + ".descent_weight", 0.0);
   if (!(options_.resolution > 0.0) || !(options_.shortcut_step > 0.0)) {
     throw std::invalid_argument(name + ".resolution and .shortcut_step must be > 0");
   }
+  if (!(options_.climb_weight >= 0.0) || !(options_.descent_weight >= 0.0)) {
+    throw std::invalid_argument(name + ".climb_weight and .descent_weight must be >= 0");
+  }
   RCLCPP_INFO(
-    logger_, "A*: %.2f m lattice, snap %.2f m, %zu expansions max", options_.resolution,
-    options_.snap_radius, options_.max_expansions);
+    logger_, "A*: %.2f m lattice, snap %.2f m, %zu expansions max, climb / descent weight %.2f / %.2f",
+    options_.resolution, options_.snap_radius, options_.max_expansions, options_.climb_weight,
+    options_.descent_weight);
 }
 
 std::vector<Eigen::Vector3d> AStarPlanner::plan(

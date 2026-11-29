@@ -5,7 +5,7 @@
 // The tree comes from bt.xml_file and is built once, at configure, from the node types in
 // bt.plugin_libs (uav_navigator_bt_nodes: WaitForAirborne, PlanSegment, FollowPath; Nav2's
 // control nodes such as PipelineSequence and RecoveryNode; BehaviorTree.CPP's own nodes).
-// The default tree (behavior_trees/navigate_segments.xml):
+// The plain tree (behavior_trees/navigate_segments.xml), the core of the others:
 //
 //  - waits for the controller to hover (takeoff) before the first plan;
 //  - plans the next local segment while the current one still has replan_distance left, from
@@ -15,8 +15,19 @@
 //  - retries failed plans with twice the solve time, up to 3 attempts, then has the controller
 //    stop along the path (cancel) and aborts the navigation.
 //
-// The navigator only feeds the blackboard (goal, controller state), ticks the tree at
-// bt.loop_rate_hz while a navigation runs, and reports its outcome.
+// The navigator only feeds the blackboard (goal, controller state, max_altitude), ticks the
+// tree at bt.loop_rate_hz while a navigation runs, and reports its outcome.
+//
+// navigate_with_recovery.xml (the default) adds the recoveries of the behavior server: when
+// planning still fails after the retries, wait for moving objects to pass, climb to see over
+// what blocks the way (and let the next plans use the volume up to bounds.ceiling), or back up
+// along the way flown, in turn, then try again.
+//
+// Goals have a height: NavigateToPose and /goal_pose use their z (clamped to bounds.min z ..
+// bounds.ceiling; a z below bounds.min, like RViz's 2D goal, takes default_goal_altitude,
+// which can be changed at runtime), and a point clicked in RViz (topics.clicked_point,
+// "Publish Point" on the map voxels) gives a goal clicked_point_offset above it. A goal above
+// bounds.max z raises the top of the planning volume to it.
 #ifndef UAV_NAVIGATOR__NAVIGATOR_HPP_
 #define UAV_NAVIGATOR__NAVIGATOR_HPP_
 
@@ -30,6 +41,7 @@
 #include <behaviortree_cpp/bt_factory.h>
 #include <behaviortree_cpp/loggers/groot2_publisher.h>
 #include <diagnostic_updater/diagnostic_updater.hpp>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -64,6 +76,7 @@ protected:
 private:
   // ---- goals ----
   void goalTopicCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
+  void clickedPointCallback(const geometry_msgs::msg::PointStamped::SharedPtr msg);
   void acceptNavigation(const std::shared_ptr<NavGoalHandle> & gh);
   // Goal in map_frame, z defaulted and clamped to the bounds; nullopt if it cannot be used.
   std::optional<Eigen::Vector3d> toMapGoal(const geometry_msgs::msg::PoseStamped & pose);
@@ -79,14 +92,18 @@ private:
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
   // ---- parameters ----
-  std::string map_frame_, goal_topic_, controller_state_topic_, bt_xml_file_;
+  std::string map_frame_, goal_topic_, controller_state_topic_, bt_xml_file_, clicked_topic_;
   std::vector<std::string> bt_plugin_libs_;
   Eigen::Vector3d bounds_min_, bounds_max_;
   double default_goal_altitude_{2.0}, loop_rate_{20.0}, state_timeout_{2.0};
+  double ceiling_{4.0}, clicked_offset_{1.0};
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr param_cb_;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_check_;
   int groot_port_{0};
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr clicked_sub_;
   rclcpp::Subscription<ControllerState>::SharedPtr state_sub_;
   rclcpp_action::Server<NavigateToPose>::SharedPtr nav_server_;
   rclcpp::TimerBase::SharedPtr timer_;

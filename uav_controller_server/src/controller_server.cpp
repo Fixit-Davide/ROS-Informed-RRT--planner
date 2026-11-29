@@ -35,7 +35,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::vector<double>>("robot.size", {0.90, 0.90, 0.60});
   declare_parameter<std::vector<double>>("bounds.min", {-20.0, -20.0, 0.5});
   declare_parameter<double>("rate_hz", 20.0);
-  declare_parameter<double>("block_check_rate_hz", 2.0);
+  declare_parameter<double>("block_check_rate_hz", 5.0);
   declare_parameter<double>("collision_check_resolution", 0.1);
   declare_parameter<double>("acceptance_radius", 0.3);
   declare_parameter<double>("takeoff_altitude", 2.0);
@@ -57,6 +57,17 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("diagnostics.odometry_timeout", 0.5);
   declare_parameter<double>("diagnostics.status_timeout", 3.0);
   declare_parameter<double>("diagnostics.map_timeout", 3.0);
+  declare_parameter<std::string>("dynamic_obstacles.topic", "");  // e.g. dynamic_obstacles
+  declare_parameter<double>("dynamic_obstacles.timeout", 0.5);
+  declare_parameter<double>("dynamic_obstacles.prediction_time", 2.0);
+  declare_parameter<double>("dynamic_obstacles.margin", 0.1);
+  declare_parameter<double>("bounds.ceiling", 0.0);  // highest a dodge may go (0: no dodge)
+  declare_parameter<bool>("dodge.enabled", true);
+  declare_parameter<double>("dodge.horizon", 1.5);
+  declare_parameter<double>("dodge.margin", 0.3);
+  declare_parameter<double>("dodge.climb_rate", 1.0);
+  declare_parameter<double>("dodge.descent_rate", 0.4);
+  declare_parameter<double>("dodge.hold_time", 1.0);
 }
 
 // ============================================================================
@@ -101,6 +112,17 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   odom_timeout_ = get_parameter("diagnostics.odometry_timeout").as_double();
   status_timeout_ = get_parameter("diagnostics.status_timeout").as_double();
   map_timeout_ = get_parameter("diagnostics.map_timeout").as_double();
+  obstacles_topic_ = get_parameter("dynamic_obstacles.topic").as_string();
+  obstacles_timeout_ = get_parameter("dynamic_obstacles.timeout").as_double();
+  prediction_time_ = get_parameter("dynamic_obstacles.prediction_time").as_double();
+  obstacle_margin_ = get_parameter("dynamic_obstacles.margin").as_double();
+  dodge_ceiling_ = get_parameter("bounds.ceiling").as_double();
+  dodge_enabled_ = get_parameter("dodge.enabled").as_bool() && dodge_ceiling_ > 0.0;
+  dodge_horizon_ = get_parameter("dodge.horizon").as_double();
+  dodge_margin_ = get_parameter("dodge.margin").as_double();
+  dodge_climb_rate_ = get_parameter("dodge.climb_rate").as_double();
+  dodge_descent_rate_ = get_parameter("dodge.descent_rate").as_double();
+  dodge_hold_time_ = get_parameter("dodge.hold_time").as_double();
   if (!(control_rate_ > 2.0) || !(block_check_rate_ > 0.0)) {
     RCLCPP_ERROR(get_logger(), "rate_hz must be > 2 (PX4 offboard) and block_check_rate_hz > 0");
     return CallbackReturn::FAILURE;
@@ -112,7 +134,6 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   state_pub_ = create_publisher<State>("~/state", rclcpp::QoS(1).transient_local());
   traj_pub_ = create_publisher<nav_msgs::msg::Path>("~/trajectory", rclcpp::QoS(1).transient_local());
   reset_client_ = create_client<std_srvs::srv::Empty>(reset_service_);
-  world_ = std::make_shared<const uav_nav_core::CollisionWorld>(nullptr, robot_size_);
   try {
     follower_ = follower_loader_.createSharedInstance(follower_type_);
     follower_->configure(shared_from_this(), "path_follower");
@@ -149,6 +170,7 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
   map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
     *this, map_source_, t_map_, t_map_updates_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
+  obstacles_sub_ = std::make_unique<uav_nav_core::DynamicObstacleSubscription>(*this, obstacles_topic_);
 
   action_server_ = rclcpp_action::create_server<FollowPath>(
     this, "follow_path",
@@ -178,6 +200,7 @@ ControllerServer::CallbackReturn ControllerServer::on_deactivate(const rclcpp_li
   replan_srv_.reset();
   action_server_.reset();
   map_sub_.reset();
+  obstacles_sub_.reset();
   status_sub_.reset();
   odom_sub_.reset();
   offboard_pub_->on_deactivate();
@@ -202,7 +225,7 @@ ControllerServer::CallbackReturn ControllerServer::on_cleanup(const rclcpp_lifec
   traj_pub_.reset();
   diagnostics_.reset();
   reset_client_.reset();
-  world_.reset();
+  map_.reset();
   if (follower_) {follower_->cleanup();}
   follower_.reset();
   return CallbackReturn::SUCCESS;
@@ -246,7 +269,7 @@ void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
 void ControllerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map)
 {
   if (map && map->snapshot) {
-    world_ = std::make_shared<const uav_nav_core::CollisionWorld>(map->snapshot, robot_size_);
+    map_ = map->snapshot;
     last_map_time_ = now();
   }
 }
@@ -364,6 +387,7 @@ void ControllerServer::controlLoop()
   }
 
   publishOffboardControlMode();  // must be streamed continuously (> 2 Hz)
+  updateDodge(t_now, dt);
 
   switch (state_) {
     case State::WAIT_FOR_ODOM:
@@ -445,11 +469,16 @@ void ControllerServer::clearPath()
 // Checks the remaining part of the path against the latest map; brakes before a block.
 void ControllerServer::blockCheck()
 {
-  if (state_ != State::FOLLOW_PATH || !following() || !goal_ || blocked_ || stop_and_hover_ ||
-    !world_)
-  {
+  if (state_ != State::FOLLOW_PATH || !following() || !goal_ || blocked_ || stop_and_hover_) {
     return;
   }
+  // The map plus the moving objects where they will be over the prediction horizon.
+  auto boxes = obstacles_sub_ ?
+    obstacles_sub_->boxes(now(), obstacles_timeout_, prediction_time_, obstacle_margin_) :
+    std::vector<Eigen::AlignedBox3d>{};
+  if (!map_ && boxes.empty()) {return;}
+  const uav_nav_core::CollisionWorld static_world(map_, robot_size_);
+  const uav_nav_core::CollisionWorld world(map_, robot_size_, std::move(boxes));
   // Sample the rest of the path from the reference. Right after a replan next to a wall the
   // reference can lie inside the inflated robot box while the path leads out of it: up to
   // stop_margin of such leading in-collision path is tolerated. A block is a collision after
@@ -458,7 +487,7 @@ void ControllerServer::blockCheck()
   std::optional<double> s_block;
   bool seen_free = false;
   for (double s = ref_.s; s <= path_->length() + 1e-9; s += step) {
-    if (world_->isFree(path_->position(s))) {
+    if (world.isFree(path_->position(s))) {
       seen_free = true;
     } else if (seen_free || s - ref_.s > stop_margin_) {
       s_block = seen_free ? s : ref_.s;
@@ -470,9 +499,11 @@ void ControllerServer::blockCheck()
     brake_s_ = brake_s_ ? std::min(*brake_s_, brake) : brake;
     blocked_ = true;
     blocked_s_ = *s_block;
+    const bool by_moving = static_world.isFree(path_->position(*s_block));
+    blocks_by_moving_objects_ += by_moving;
     RCLCPP_WARN(
-      get_logger(), "Path blocked %.1f m ahead: braking, replan needed",
-      std::max(0.0, *s_block - ref_.s));
+      get_logger(), "Path blocked %.1f m ahead%s: braking, replan needed",
+      std::max(0.0, *s_block - ref_.s), by_moving ? " by a moving object" : "");
     publishFeedback();
   }
 }
@@ -676,6 +707,12 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
   stat.addf("odometry age [s]", "%.3f", odom_age);
   stat.addf("vehicle status age [s]", "%.2f", status_age);
   stat.addf("map age [s]", "%.2f", map_age);
+  if (obstacles_sub_ && obstacles_sub_->enabled()) {
+    stat.addf("moving objects now", "%zu", obstacles_sub_->latest(t, obstacles_timeout_).size());
+    stat.addf("blocks by moving objects (total)", "%zu", blocks_by_moving_objects_);
+    stat.addf("dodges (total)", "%zu", dodges_);
+    stat.addf("dodge height now [m]", "%.2f", dodge_offset_);
+  }
   stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
   stat.addf("hold position", "%.2f %.2f %.2f", hold_position_.x(), hold_position_.y(), hold_position_.z());
   stat.add("goal active", goal_ ? "true" : "false");
@@ -717,11 +754,60 @@ void ControllerServer::publishOffboardControlMode()
   offboard_pub_->publish(msg);
 }
 
+void ControllerServer::updateDodge(const rclcpp::Time & t, double dt)
+{
+  const bool flying = state_ == State::HOVER || state_ == State::FOLLOW_PATH;
+  if (!dodge_enabled_ || !flying || !obstacles_sub_ || !obstacles_sub_->enabled()) {
+    // Back down gently if a dodge was cut short (landing, pilot takeover: then it is reset).
+    if (!flying) {dodge_offset_ = 0.0;}
+    dodge_offset_ = std::max(0.0, dodge_offset_ - dodge_descent_rate_ * dt);
+    return;
+  }
+  // Where the vehicle is told to be without the dodge.
+  const Eigen::Vector3d base = state_ == State::FOLLOW_PATH && following() ?
+    path_->position(ref_.s) : hold_position_;
+  const Eigen::Vector3d half = 0.5 * robot_size_ + Eigen::Vector3d::Constant(dodge_margin_);
+  // How high it must be to clear every moving object that reaches it within the horizon.
+  double need = 0.0;
+  for (const auto & box : obstacles_sub_->boxes(t, obstacles_timeout_, dodge_horizon_, obstacle_margin_)) {
+    const Eigen::Vector3d at(base.x(), base.y(), base.z() + dodge_offset_);
+    const bool hits = ((at + half).array() > box.min().array()).all() &&
+      ((at - half).array() < box.max().array()).all();
+    // Also when it is only under the current dodge height: keep clearing it.
+    const bool below = ((base + half).head<2>().array() > box.min().head<2>().array()).all() &&
+      ((base - half).head<2>().array() < box.max().head<2>().array()).all() &&
+      base.z() - half.z() < box.max().z();
+    if (hits || below) {need = std::max(need, box.max().z() + half.z() - base.z());}
+  }
+  if (need > 0.0) {
+    // Only up through free space (the map), and not above the ceiling.
+    const double top = std::min(base.z() + need, dodge_ceiling_);
+    const uav_nav_core::CollisionWorld world(map_, robot_size_);
+    double reach = base.z() + dodge_offset_;
+    for (double z = reach; z <= top + 1e-9; z += 0.1) {
+      if (!world.isFree({base.x(), base.y(), std::min(z, top)})) {break;}
+      reach = std::min(z, top);
+    }
+    const double want = std::max(0.0, reach - base.z());
+    if (want > dodge_offset_ + 0.05 && dodge_offset_ < 0.05) {
+      ++dodges_;
+      RCLCPP_WARN(get_logger(), "Moving object coming at the vehicle: rising %.1f m out of its way", want);
+    }
+    dodge_offset_ = std::min(want, dodge_offset_ + dodge_climb_rate_ * dt);
+    last_threat_ = t;
+  } else if (!last_threat_ || (t - *last_threat_).seconds() > dodge_hold_time_) {
+    dodge_offset_ = std::max(0.0, dodge_offset_ - dodge_descent_rate_ * dt);
+  }
+}
+
 void ControllerServer::publishSetpoint(
-  const Eigen::Vector3d & pos_world, double yaw_world,
+  const Eigen::Vector3d & pos_in, double yaw_world,
   const std::optional<Eigen::Vector3d> & vel_world,
   const std::optional<Eigen::Vector3d> & acc_world)
 {
+  // A dodge lifts whatever is commanded while airborne (hold point or path reference).
+  Eigen::Vector3d pos_world = pos_in;
+  if (state_ == State::HOVER || state_ == State::FOLLOW_PATH) {pos_world.z() += dodge_offset_;}
   const Eigen::Vector3d ned = worldToNed(pos_world, world_frame_);
   const float nan = std::numeric_limits<float>::quiet_NaN();
   TrajectorySetpoint msg{};

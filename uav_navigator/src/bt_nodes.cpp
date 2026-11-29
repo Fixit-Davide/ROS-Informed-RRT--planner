@@ -102,6 +102,8 @@ BT::PortsList PlanSegment::providedPorts()
       "lookahead_margin", 0.2, "[s] added to solve_time for where the plan must start"),
     BT::InputPort<double>(
       "server_timeout", 5.0, "[s] beyond solve_time: give up when no answer comes"),
+    BT::InputPort<double>(
+      "max_altitude", "[m] top of the planning volume (0 or unset: the planner's bounds.max z)"),
     BT::InputPort<std::string>("compute_path_action", "compute_path", "planner server action"),
     BT::InputPort<std::string>(
       "replan_start_service", "/controller_server/get_replan_start", "controller service"),
@@ -196,8 +198,9 @@ BT::NodeStatus PlanSegment::start(Kind kind)
   req->lookahead_time = solve_time + input<double>(*this, "lookahead_margin", 0.2);
   req->from_end = from_end;
   const geometry_msgs::msg::Point target = *goal;
+  const double max_altitude = input<double>(*this, "max_altitude", 0.0);
   start_client_->async_send_request(
-    req, [this, seq, target, solve_time](rclcpp::Client<GetReplanStart>::SharedFuture f) {
+    req, [this, seq, target, solve_time, max_altitude](rclcpp::Client<GetReplanStart>::SharedFuture f) {
       if (seq != seq_) {return;}
       ComputePath::Goal g;
       g.start.header.frame_id = map_frame_;
@@ -205,6 +208,7 @@ BT::NodeStatus PlanSegment::start(Kind kind)
       g.goal.header.frame_id = map_frame_;
       g.goal.point = target;
       g.solve_time = solve_time;
+      g.max_altitude = max_altitude;
       rclcpp_action::Client<ComputePath>::SendGoalOptions opts;
       opts.goal_response_callback = [this, seq](
         rclcpp_action::ClientGoalHandle<ComputePath>::SharedPtr gh) {
@@ -454,6 +458,176 @@ BT::NodeStatus FollowPath::fail(const std::string & why)
   return BT::NodeStatus::FAILURE;
 }
 
+// ============================================================================
+// Behaviors (uav_behavior_server actions)
+// ============================================================================
+
+template<typename ActionT>
+BehaviorAction<ActionT>::BehaviorAction(
+  const std::string & name, const BT::NodeConfig & config, const std::string & default_action)
+: BT::StatefulActionNode(name, config), logger_(rclcpp::get_logger("navigator"))
+{
+  auto node = lockNode(config);
+  logger_ = node->get_logger();
+  action_name_ = input<std::string>(*this, "action_name", default_action);
+  client_ = rclcpp_action::create_client<ActionT>(node, action_name_);
+}
+
+template<typename ActionT>
+BT::PortsList BehaviorAction<ActionT>::basePorts(const std::string & default_action, double default_timeout)
+{
+  return {
+    BT::InputPort<std::string>("action_name", default_action, "behavior server action"),
+    BT::InputPort<double>("timeout", default_timeout, "[s] give up after this long"),
+  };
+}
+
+template<typename ActionT>
+BT::NodeStatus BehaviorAction<ActionT>::onStart()
+{
+  if (!client_->action_server_is_ready()) {
+    return fail(action_name_ + " is not available");
+  }
+  const uint64_t seq = ++seq_;
+  result_.reset();
+  rejected_.reset();
+  goal_handle_.reset();
+  started_ = std::chrono::steady_clock::now();
+  typename rclcpp_action::Client<ActionT>::SendGoalOptions opts;
+  opts.goal_response_callback = [this, seq](typename GoalHandle::SharedPtr gh) {
+      if (seq != seq_) {
+        if (gh) {try {client_->async_cancel_goal(gh);} catch (const std::exception &) {}}
+        return;
+      }
+      if (!gh) {rejected_ = action_name_ + " goal rejected";} else {goal_handle_ = gh;}
+    };
+  opts.result_callback = [this, seq](const typename GoalHandle::WrappedResult & r) {
+      if (seq == seq_) {result_ = r;}
+    };
+  RCLCPP_INFO(logger_, "RECOVERY: %s", name().c_str());
+  client_->async_send_goal(makeGoal(), opts);
+  return BT::NodeStatus::RUNNING;
+}
+
+template<typename ActionT>
+BT::NodeStatus BehaviorAction<ActionT>::onRunning()
+{
+  if (rejected_) {return fail(*rejected_);}
+  if (result_) {
+    const auto r = std::move(*result_);
+    result_.reset();
+    goal_handle_.reset();
+    if (r.code == rclcpp_action::ResultCode::SUCCEEDED && r.result) {
+      onSuccess(*r.result);
+      return BT::NodeStatus::SUCCESS;
+    }
+    return fail(name() + ": " + (r.result && !r.result->error_msg.empty() ? r.result->error_msg : "failed"));
+  }
+  const double waited =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
+  if (waited > input<double>(*this, "timeout", 30.0)) {
+    onHalted();
+    return fail(name() + ": no result in time");
+  }
+  return BT::NodeStatus::RUNNING;
+}
+
+template<typename ActionT>
+void BehaviorAction<ActionT>::onHalted()
+{
+  ++seq_;
+  if (goal_handle_) {
+    try {client_->async_cancel_goal(goal_handle_);} catch (const std::exception &) {}
+  }
+  goal_handle_.reset();
+  result_.reset();
+}
+
+template<typename ActionT>
+BT::NodeStatus BehaviorAction<ActionT>::fail(const std::string & why)
+{
+  RCLCPP_WARN(logger_, "%s", why.c_str());
+  setError(config(), why);
+  return BT::NodeStatus::FAILURE;
+}
+
+Climb::Climb(const std::string & name, const BT::NodeConfig & config)
+: BehaviorAction(name, config, "climb")
+{}
+
+BT::PortsList Climb::providedPorts()
+{
+  auto ports = basePorts("climb", 30.0);
+  ports.merge(BT::PortsList{
+    BT::InputPort<double>("height", 2.0, "[m] to climb"),
+    BT::InputPort<double>("max_altitude", 0.0, "[m] absolute cap (0: the server's bounds.ceiling)"),
+    BT::InputPort<double>("dwell_time", 1.5, "[s] hover at the top, the lidar maps what is in view"),
+    BT::InputPort<double>("raise_planning_to", 0.0, "[m] written to planning_max_altitude on success"),
+    BT::OutputPort<double>("planning_max_altitude", "remap to PlanSegment's max_altitude entry"),
+  });
+  return ports;
+}
+
+uav_nav_msgs::action::Climb::Goal Climb::makeGoal()
+{
+  uav_nav_msgs::action::Climb::Goal g;
+  g.height = input<double>(*this, "height", 2.0);
+  g.max_altitude = input<double>(*this, "max_altitude", 0.0);
+  g.dwell_time = input<double>(*this, "dwell_time", 1.5);
+  return g;
+}
+
+void Climb::onSuccess(const uav_nav_msgs::action::Climb::Result & r)
+{
+  RCLCPP_INFO(logger_, "Climbed %.1f m, now at %.1f m", r.climbed, r.altitude);
+  const double raise = input<double>(*this, "raise_planning_to", 0.0);
+  if (raise > 0.0) {setOutput("planning_max_altitude", std::max(raise, r.altitude));}
+}
+
+BackUp::BackUp(const std::string & name, const BT::NodeConfig & config)
+: BehaviorAction(name, config, "back_up")
+{}
+
+BT::PortsList BackUp::providedPorts()
+{
+  auto ports = basePorts("back_up", 30.0);
+  ports.merge(BT::PortsList{BT::InputPort<double>("distance", 3.0, "[m] back along the way flown")});
+  return ports;
+}
+
+uav_nav_msgs::action::BackUp::Goal BackUp::makeGoal()
+{
+  uav_nav_msgs::action::BackUp::Goal g;
+  g.distance = input<double>(*this, "distance", 3.0);
+  return g;
+}
+
+Wait::Wait(const std::string & name, const BT::NodeConfig & config)
+: BehaviorAction(name, config, "wait")
+{}
+
+BT::PortsList Wait::providedPorts()
+{
+  auto ports = basePorts("wait", 60.0);
+  ports.merge(BT::PortsList{
+    BT::InputPort<double>("duration", 5.0, "[s] at most"),
+    BT::InputPort<double>("clear_radius", 0.0, "[m] done once nothing moving is this close (0: full duration)"),
+  });
+  return ports;
+}
+
+uav_nav_msgs::action::Wait::Goal Wait::makeGoal()
+{
+  uav_nav_msgs::action::Wait::Goal g;
+  g.duration = input<double>(*this, "duration", 5.0);
+  g.clear_radius = input<double>(*this, "clear_radius", 0.0);
+  return g;
+}
+
+template class BehaviorAction<uav_nav_msgs::action::Climb>;
+template class BehaviorAction<uav_nav_msgs::action::BackUp>;
+template class BehaviorAction<uav_nav_msgs::action::Wait>;
+
 }  // namespace uav_navigator
 
 #include <behaviortree_cpp/bt_factory.h>
@@ -462,4 +636,7 @@ BT_REGISTER_NODES(factory)
   factory.registerNodeType<uav_navigator::WaitForAirborne>("WaitForAirborne");
   factory.registerNodeType<uav_navigator::PlanSegment>("PlanSegment");
   factory.registerNodeType<uav_navigator::FollowPath>("FollowPath");
+  factory.registerNodeType<uav_navigator::Climb>("Climb");
+  factory.registerNodeType<uav_navigator::BackUp>("BackUp");
+  factory.registerNodeType<uav_navigator::Wait>("Wait");
 }

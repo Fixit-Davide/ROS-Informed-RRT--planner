@@ -1,10 +1,14 @@
 # Parameters of the UAV navigation servers (uav_nav_bringup/launch/bringup.launch.py).
 #
-# lidar -> map_server --voxel_map--> planner_server  <--compute_path--  navigator  <-- goal
-#                               \--> controller_server <--follow_path--/      |
-#                                     |  (PX4 offboard setpoints)    \--get_replan_start
+# lidar --> perception --static_points--> map_server --voxel_map--> planner_server, controller_server,
+#               |                              ^                     behavior_server, perception
+#               +--dynamic_obstacles-----------+--> planner_server, controller_server, behavior_server
 #
-# In the default composition mode all four run in one component container with
+# goal --> navigator --compute_path---------> planner_server
+#              +------follow_path, get_replan_start--> controller_server --> PX4 offboard setpoints
+#              +------climb, back_up, wait--> behavior_server --follow_path--> controller_server
+#
+# In the default composition mode all six servers run in one component container with
 # intra-process comms, so voxel_map snapshots are shared, not copied.
 #
 # Every server reports its health on /diagnostics once a second (diagnostic_updater):
@@ -20,6 +24,10 @@
     bounds:                           # planning volume in map_frame [m]
       min: [-20.0, -20.0, 0.5]
       max: [20.0, 20.0, 4.0]
+      # Highest the top may be raised to: by a recovery that climbed (navigator tree,
+      # Climb raise_planning_to), or by a goal set above bounds.max z. Keep it below the
+      # map server's max_z minus the robot box, or the vehicle flies where nothing is mapped.
+      ceiling: 6.5
     topics:
       map: voxel_map                  # map_server -> planner_server, controller_server
       map_updates: voxel_map_updates  # the same map as a stream of changes (other processes)
@@ -28,6 +36,14 @@
     # sets this with use_composition:=false).
     map_source: full
     collision_check_resolution: 0.1   # [m]
+    # Moving objects from the perception node: the map server clears them from the map, the
+    # planner and controller treat each as its box swept along its velocity over
+    # prediction_time, the behavior server waits for them to pass. Empty topic: off.
+    dynamic_obstacles:
+      topic: dynamic_obstacles
+      timeout: 0.5                    # [s] older messages: no moving objects
+      prediction_time: 2.0            # [s]
+      margin: 0.1                     # [m] added around each box
 
 map_server:
   ros__parameters:
@@ -38,7 +54,7 @@ map_server:
     # Points outside [min_z, max_z] in map_frame are dropped before ray casting. 0.3 m keeps
     # the ground out of the map: the planner flies at bounds.min z = 0.5 m and above.
     min_z: 0.3
-    max_z: 6.0
+    max_z: 8.0                        # above bounds.ceiling + the robot box
     sensor_model:                     # same defaults as octomap_server
       hit: 0.7
       miss: 0.4
@@ -48,20 +64,79 @@ map_server:
     republish_period: 1.0             # [s] republish the map when it did not change
     updates:
       keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
+      seen_layer: true                # carry the seen space too (the behavior server needs it)
+    # Blocks of 32^3 voxels (6.4 m) farther than radius from the vehicle are dropped every
+    # period: memory and whole-map queries stay bounded on long flights. 0: keep everything
+    # (a map_file larger than this would be forgotten too).
+    forget:
+      radius: 40.0                    # [m] horizontal
+      period: 2.0                     # [s]
     # Bonxai map to start from (saved with ~/save_map): a known area need not be mapped
     # again. ~/reset_map (called on takeoff) goes back to it instead of to an empty map.
     map_file: ""
     markers:
       publish_rate_hz: 2.0            # ~/occupied_voxels for RViz (0 = off)
       max_z: 5.0                      # [m] top of the colour scale
+    # (dynamic_obstacles.topic, above) plus:
+    #   dynamic_obstacles.clear_margin: 0.1   [m] around each moving object's box and trail
     diagnostics:
       scan_timeout: 1.0               # [s] WARN when no scan was inserted for this long
+
+# Moving objects in the lidar scans (uav_perception). The map server maps its static_points
+# (the scan without them; the launch file remaps the map server's cloud topic when
+# perception:=true).
+perception:
+  ros__parameters:
+    topics:
+      cloud: /lidar/points
+      static_cloud: static_points
+      obstacles: dynamic_obstacles
+    min_z: 0.3                        # same band as the map server
+    max_z: 8.0
+    max_range: 20.0                   # [m] farther points are left alone
+    markers: true                     # ~/markers: tracked (grey) and moving (orange) boxes
+    # An object out of view (or seen only in part) is published where its velocity predicts
+    # it, its box grown per side by this * its speed * the time since it was last fully seen:
+    # it may have turned meanwhile.
+    coast_growth: 0.5
+    tracker:
+      cluster_resolution: 0.25        # [m] points in touching cells of this size are one object
+      min_points: 6
+      max_size_xy: 2.5                # [m] bigger clusters (walls) are never tracked
+      min_size_xy: 0.15               # [m] nor narrower ones (single lidar columns of a wall)
+      max_size_z: 3.0
+      gate: 1.0                       # [m] match radius around the predicted position
+      confirm_hits: 4                 # scans before a track can be called moving
+      min_speed: 0.3                  # [m/s]
+      min_displacement: 0.5           # [m] from where it was first seen
+      min_free_fraction: 0.3          # of its points deep in space the map had seen free,
+      map_lag: 2.0                    # [s] the map of this long ago (or when the track started)
+      structure_margin: 0.3           # [m] and its box this much larger touches nothing in it
+      max_missed_time: 1.0            # [s] a track not seen for this long is dropped,
+      coast_time: 2.0                 # [s] a moving one after this long (kept where it should be),
+      hidden_coast_time: 8.0          # [s] or this long while that is below the lidar's view:
+      fov_down: 0.2618                # [rad] (15 deg, the x500_lidar_3d lidar) a person close
+                                      # under the drone
+      partial_view_fraction: 0.5      # a view of less of its height (its top) does not move it
+      max_accel: 4.0                  # [m/s^2] the velocity estimate changes this fast at most
+      trail_time: 2.0                 # [s] where it was, cleared from the map
+    # Scans taken while the sensor turns or climbs faster than this do not count towards
+    # calling a track moving: the pose, and so where the scan lands in the map, is least sure.
+    steady:
+      max_turn_rate: 0.6              # [rad/s]
+      max_vertical_speed: 0.8         # [m/s]
 
 # Two levels: a global route over the whole planning volume, then the local planner plans the
 # flyable path along its first local.horizon metres, inside a window around that part of it.
 planner_server:
   ros__parameters:
     use_global: true                  # false: the local planner plans all the way to the goal
+    # A route below bounds.max z longer than this times the straight line (+ 2 m) is also
+    # planned up to bounds.ceiling; the cheaper one (length + the global planner's climb and
+    # descent weights) is flown: a wall too long to go round (or not mapped to its end yet) is
+    # flown over. 0: stay below bounds.max z unless a recovery or the goal raises it.
+    route:
+      raise_on_detour: 1.5
     route_reuse:                      # keep the last A* route while it is still free
       enabled: true                   # and the goal is the same: no A* on every segment
       max_deviation: 2.0              # [m] ... and the start is at most this far from it
@@ -69,9 +144,14 @@ planner_server:
     global_planner:
       plugin: uav_planners::AStarPlanner
       resolution: 0.4                 # [m] A* lattice step; keep it <= the robot box size
-      snap_radius: 1.2                # [m] an invalid start / goal is moved this far at most
+      snap_radius: 1.2                # [m] an invalid start / goal is moved this far at most,
+      snap_down_weight: 2.0           # down counting twice as far (up or aside before under)
       shortcut_step: 0.1              # [m] line-of-sight check step
       max_expansions: 500000
+      # Extra cost per metre up / down on top of the length: 1.0 makes a metre of climb cost
+      # as much as two metres level, so going around wins unless it is that much longer.
+      climb_weight: 1.0
+      descent_weight: 0.2
     local_planner:
       plugin: uav_planners::InformedRRTStar
       range: 4.0                      # max edge length [m]
@@ -84,6 +164,8 @@ planner_server:
       collision_check_resolution: 0.1 # [m]
       goal_tolerance: 0.3             # [m]
       smooth: true                    # B-spline smoothing (kept only if collision free)
+      climb_weight: 1.0               # as for the global planner
+      descent_weight: 0.2
     local:
       horizon: 10.0                   # [m] along the route: where each local segment ends;
                                       # keep it > navigator replan_distance + 1 m
@@ -101,7 +183,7 @@ controller_server:
     #   enu: x=East,  y=North (REP-103 / px4_ros_com frame_transforms)
     frame_convention: nwu
     rate_hz: 20.0                     # offboard heartbeat + setpoint rate (PX4 needs > 2 Hz)
-    block_check_rate_hz: 2.0          # path-ahead collision check against the latest map
+    block_check_rate_hz: 5.0          # path-ahead check against the map and the moving objects
     acceptance_radius: 0.3            # [m]
     takeoff_altitude: 2.0             # [m] above the arming position
     stop_margin: 0.5                  # [m] stop this far before a newly blocked path section
@@ -119,6 +201,16 @@ controller_server:
       max_yaw_rate: 1.0               # [rad/s] yaw follows the path tangent
       tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
       tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
+    # A moving object predicted to reach the vehicle within horizon (braking does not help
+    # then: it comes at the vehicle) lifts the commanded position over it, through free
+    # space and below bounds.ceiling; back down once nothing has come for hold_time.
+    dodge:
+      enabled: true
+      horizon: 1.5                    # [s]
+      margin: 0.3                     # [m] clearance above the object's box
+      climb_rate: 1.0                 # [m/s]
+      descent_rate: 0.4               # [m/s]
+      hold_time: 1.0                  # [s]
     auto_arm: false                   # true: switch to OFFBOARD and arm by itself (SITL)
     reset_map_on_takeoff: true        # forget what the lidar saw on the ground
     map_reset_service: /map_server/reset_map
@@ -136,16 +228,39 @@ controller_server:
       status_timeout: 3.0             # [s] WARN without vehicle_status for this long
       map_timeout: 3.0                # [s] WARN when following a path on an older map
 
+# Recovery behaviours as actions (climb, back_up, wait), for the navigator's tree.
+behavior_server:
+  ros__parameters:
+    topics:
+      controller_state: /controller_server/state
+    follow_path_action: follow_path   # climb and back_up fly through the controller
+    hover_timeout: 5.0                # [s] for the controller to stop and hover first
+    climb:
+      step: 0.1                       # [m]
+      min_height: 0.3                 # [m] less room above than this: the climb fails
+      # Climb only through space the lidar has seen. The 16-channel lidar sees +-15 deg: the
+      # column right above the vehicle was seen only from a few metres away, so the climb
+      # stops where that view ended. false: through any free space (unseen counts as free).
+      require_seen: true
+    back_up:
+      min_distance: 0.5               # [m]
+      step: 0.1                       # [m] check step along the way back
+      trail_spacing: 0.3              # [m] positions flown are kept this far apart
+      trail_length: 60.0              # [m] of them
+
 navigator:
   ros__parameters:
-    default_goal_altitude: 2.0        # [m] used when the goal z is below bounds.min (RViz 2D goal)
+    default_goal_altitude: 2.0        # [m] goals without a height (RViz 2D goal); settable at runtime
+    clicked_point_offset: 1.0         # [m] a /clicked_point goal flies this far above the point
     topics:
       goal: /goal_pose                # RViz2 "2D Goal Pose"
+      clicked_point: /clicked_point   # RViz2 "Publish Point" ("" : off)
       controller_state: /controller_server/state
     # The navigation logic is a BehaviorTree.CPP tree. Solve time, retries, replan distance,
     # recoveries and the action / service names are set in its XML, not here. Empty xml_file:
-    # uav_navigator/behavior_trees/navigate_segments.xml. navigate_segments_wait_and_retry.xml
-    # next to it adds a hover-wait-and-retry recovery.
+    # uav_navigator/behavior_trees/navigate_with_recovery.xml (wait, climb, back up when
+    # planning fails). Next to it: navigate_segments.xml (no recoveries: abort) and
+    # navigate_segments_wait_and_retry.xml (hover 3 s and retry, no behavior server needed).
     bt:
       xml_file: ""
       plugin_libs:                    # node types the trees may use
@@ -153,7 +268,7 @@ navigator:
         - nav2_pipeline_sequence_bt_node
         - nav2_recovery_node_bt_node
         - nav2_rate_controller_bt_node
-        - nav2_round_robin_node_bt_node
+        - nav2_round_robin_node_bt_node   # (with wrap_around="true", see the recovery tree)
       loop_rate_hz: 20.0
       groot_port: 0                   # > 0: watch the tree live in Groot2 on this port
     diagnostics:
@@ -162,5 +277,6 @@ navigator:
 lifecycle_manager_navigation:
   ros__parameters:
     autostart: true
-    node_names: [map_server, planner_server, controller_server, navigator]
+    # node_names is set by the launch file (perception only with perception:=true): a list
+    # here would win over it.
     bond_timeout: 0.0                 # the servers are plain rclcpp_lifecycle nodes: no bond

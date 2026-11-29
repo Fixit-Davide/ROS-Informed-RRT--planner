@@ -3,6 +3,9 @@
 geometry_msgs/PointStamped start
 geometry_msgs/PointStamped goal
 float64 solve_time        # [s] local planner time budget (0: the server's default)
+# [m] top of the planning volume for this request, above bounds.max z (a recovery that
+# climbed, a goal set higher); capped at the server's bounds.ceiling. 0: bounds.max z.
+float64 max_altitude
 ---
 uint16 NONE=0
 uint16 CANCELED=1         # canceled or superseded by a newer goal

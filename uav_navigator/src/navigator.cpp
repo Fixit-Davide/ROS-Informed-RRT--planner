@@ -34,15 +34,44 @@ Navigator::Navigator(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::vector<double>>("bounds.min", {-20.0, -20.0, 0.5});
   declare_parameter<std::vector<double>>("bounds.max", {20.0, 20.0, 4.0});
+  declare_parameter<double>("bounds.ceiling", 0.0);  // 0: bounds.max z
   declare_parameter<double>("default_goal_altitude", 2.0);
+  declare_parameter<double>("clicked_point_offset", 1.0);
   declare_parameter<std::string>("topics.goal", "/goal_pose");
+  declare_parameter<std::string>("topics.clicked_point", "/clicked_point");  // "" : off
   declare_parameter<std::string>("topics.controller_state", "/controller_server/state");
-  // Empty: behavior_trees/navigate_segments.xml of this package.
+  // Empty: behavior_trees/navigate_with_recovery.xml of this package.
   declare_parameter<std::string>("bt.xml_file", "");
   declare_parameter<std::vector<std::string>>(
     "bt.plugin_libs", {"uav_navigator_bt_nodes", "nav2_pipeline_sequence_bt_node",
       "nav2_recovery_node_bt_node", "nav2_rate_controller_bt_node",
       "nav2_round_robin_node_bt_node"});
+  // Runtime: the height of goals without one (RViz 2D goal).
+  param_check_ = add_on_set_parameters_callback(
+    [](const std::vector<rclcpp::Parameter> & params) {
+      rcl_interfaces::msg::SetParametersResult r;
+      r.successful = true;
+      for (const auto & p : params) {
+        if ((p.get_name() == "default_goal_altitude" || p.get_name() == "clicked_point_offset") &&
+          !std::isfinite(p.as_double()))
+        {
+          r.successful = false;
+          r.reason = p.get_name() + " must be finite";
+        }
+      }
+      return r;
+    });
+  param_cb_ = add_post_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & params) {
+      for (const auto & p : params) {
+        if (p.get_name() == "default_goal_altitude") {
+          default_goal_altitude_ = p.as_double();
+          RCLCPP_INFO(get_logger(), "Goals without a height now fly at %.1f m", default_goal_altitude_);
+        } else if (p.get_name() == "clicked_point_offset") {
+          clicked_offset_ = p.as_double();
+        }
+      }
+    });
   declare_parameter<double>("bt.loop_rate_hz", 20.0);
   declare_parameter<int>("bt.groot_port", 0);  // > 0: live view in Groot2 on this port
   declare_parameter<double>("diagnostics.controller_state_timeout", 2.0);
@@ -65,7 +94,10 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
   }
   map_frame_ = get_parameter("map_frame").as_string();
   default_goal_altitude_ = get_parameter("default_goal_altitude").as_double();
+  clicked_offset_ = get_parameter("clicked_point_offset").as_double();
+  ceiling_ = std::max(bounds_max_.z(), get_parameter("bounds.ceiling").as_double());
   goal_topic_ = get_parameter("topics.goal").as_string();
+  clicked_topic_ = get_parameter("topics.clicked_point").as_string();
   controller_state_topic_ = get_parameter("topics.controller_state").as_string();
   bt_xml_file_ = get_parameter("bt.xml_file").as_string();
   bt_plugin_libs_ = get_parameter("bt.plugin_libs").as_string_array();
@@ -87,7 +119,7 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
   try {
     if (bt_xml_file_.empty()) {
       bt_xml_file_ = (ament_index_cpp::get_package_share_path("uav_navigator") /
-        "behavior_trees" / "navigate_segments.xml").string();
+        "behavior_trees" / "navigate_with_recovery.xml").string();
     }
     factory_ = std::make_unique<BT::BehaviorTreeFactory>();
     for (const auto & lib : bt_plugin_libs_) {
@@ -97,6 +129,7 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
     blackboard_->set<rclcpp_lifecycle::LifecycleNode::WeakPtr>("node", shared_from_this());
     blackboard_->set<uint64_t>("goal_id", 0);
     blackboard_->set<int>("replans", 0);
+    blackboard_->set<double>("max_altitude", 0.0);
     blackboard_->set<std::string>("error_msg", "");
     tree_ = std::make_unique<BT::Tree>(factory_->createTreeFromFile(bt_xml_file_, blackboard_));
     if (groot_port_ > 0) {
@@ -134,6 +167,11 @@ Navigator::CallbackReturn Navigator::on_activate(const rclcpp_lifecycle::State &
   goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     goal_topic_, rclcpp::QoS(1),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr m) {goalTopicCallback(m);});
+  if (!clicked_topic_.empty()) {
+    clicked_sub_ = create_subscription<geometry_msgs::msg::PointStamped>(
+      clicked_topic_, rclcpp::QoS(1),
+      [this](geometry_msgs::msg::PointStamped::SharedPtr m) {clickedPointCallback(m);});
+  }
   nav_server_ = rclcpp_action::create_server<NavigateToPose>(
     this, "navigate_to_pose",
     [](const rclcpp_action::GoalUUID &, std::shared_ptr<const NavigateToPose::Goal>) {
@@ -154,6 +192,7 @@ Navigator::CallbackReturn Navigator::on_deactivate(const rclcpp_lifecycle::State
   timer_.reset();
   nav_server_.reset();
   goal_sub_.reset();
+  clicked_sub_.reset();
   state_sub_.reset();
   controller_state_.reset();
   last_state_time_.reset();
@@ -202,7 +241,23 @@ std::optional<Eigen::Vector3d> Navigator::toMapGoal(const geometry_msgs::msg::Po
   if (!g.allFinite()) {return std::nullopt;}
   // RViz "2D Goal Pose" has z = 0: replace it with the configured altitude.
   if (g.z() < bounds_min_.z()) {g.z() = default_goal_altitude_;}
-  return g.cwiseMax(bounds_min_).cwiseMin(bounds_max_);
+  Eigen::Vector3d top = bounds_max_;
+  top.z() = ceiling_;  // above bounds.max z, the plans of this goal use the higher volume
+  return g.cwiseMax(bounds_min_).cwiseMin(top);
+}
+
+void Navigator::clickedPointCallback(const geometry_msgs::msg::PointStamped::SharedPtr msg)
+{
+  // RViz "Publish Point": a point on what was clicked (a map voxel, the ground).
+  geometry_msgs::msg::PoseStamped pose;
+  pose.header = msg->header;
+  pose.pose.position = msg->point;
+  pose.pose.position.z += clicked_offset_;
+  pose.pose.orientation.w = 1.0;
+  const auto g = toMapGoal(pose);
+  if (!g) {return;}
+  if (nav_goal_) {finishNavigation(false, kNavUnknown, "replaced by a goal on " + clicked_topic_);}
+  startNavigation(*g);
 }
 
 void Navigator::goalTopicCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
@@ -240,6 +295,8 @@ void Navigator::startNavigation(const Eigen::Vector3d & g)
   blackboard_->set<geometry_msgs::msg::Point>("goal", p);
   blackboard_->set<uint64_t>("goal_id", goal_id_);
   blackboard_->set<int>("replans", 0);
+  // A goal above the usual volume raises its top to the goal; recoveries may raise it more.
+  blackboard_->set<double>("max_altitude", g.z() > bounds_max_.z() ? g.z() : 0.0);
   RCLCPP_INFO(get_logger(), "New goal: [%.2f, %.2f, %.2f]", g.x(), g.y(), g.z());
   if (!navigating_) {
     // Otherwise the running tree sees the new goal_id and switches to it, keeping the

@@ -1,6 +1,11 @@
 // Planner server: serves the compute_path action with a global route plugin (A* by default)
 // and a local path plugin (Informed-RRT* by default) along the first local.horizon metres of
 // the route. The map arrives as zero-copy uav_nav_core::VoxelMap snapshots from the map server.
+// Moving objects from the perception node (dynamic_obstacles.topic) are planned around as
+// boxes swept along their velocity over dynamic_obstacles.prediction_time. A request can raise
+// the top of the planning volume (ComputePath max_altitude, up to bounds.ceiling): after a
+// recovery climbed, or for a goal set above bounds.max. The server raises it itself when the
+// route below bounds.max is a long detour (route.raise_on_detour) and going over is cheaper.
 #ifndef UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 #define UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 
@@ -25,6 +30,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/dynamic_obstacles.hpp"
 #include "uav_nav_core/global_planner.hpp"
 #include "uav_nav_core/local_planner.hpp"
 #include "uav_nav_core/voxel_map.hpp"
@@ -60,22 +66,27 @@ private:
     bool final{true};
     bool route_reused{false};
     double route_time{0.0}, local_time{0.0};
+    size_t obstacles{0};
+    bool raised{false};  // flown over a detour (route.raise_on_detour)
   };
 
   void mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map);
+  // The latest map with the moving objects as they are predicted now, for the planning box.
   std::shared_ptr<const uav_nav_core::CollisionWorld> world() const;
   void worker();
   // Newest goal waiting, or the server is stopping: the running plan should give up.
   bool superseded() const;
   Plan plan(
     const Eigen::Vector3d & start, const Eigen::Vector3d & goal, double solve_time,
-    const std::function<bool()> & cancelled);
+    const std::function<bool()> & cancelled, double top);
   // The last route, continued from `start`, if it is still usable: same goal, start within
   // route_reuse.max_deviation of it, and every segment still free in `world`. Else empty.
   std::vector<Eigen::Vector3d> reuseRoute(
     const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
     const Eigen::Vector3d & goal) const;
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
+  // Length plus the global planner's climb / descent weights.
+  double routeCost(const std::vector<Eigen::Vector3d> & route) const;
   void publishMarkers(const std::vector<Eigen::Vector3d> & pts);
   void stopWorker();
   // Counts the outcome of a request for /diagnostics (worker thread).
@@ -93,6 +104,11 @@ private:
   double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
   bool reuse_route_{true};
   double route_max_deviation_{2.0};  // [m] route_reuse.max_deviation
+  double ceiling_{0.0};              // [m] bounds.ceiling: highest a request may raise the top
+  std::string obstacles_topic_;      // dynamic_obstacles.topic (empty: off)
+  double obstacles_timeout_{0.5}, prediction_time_{2.0}, obstacle_margin_{0.1};
+  double raise_on_detour_{1.5};      // route.raise_on_detour
+  double climb_weight_{0.0}, descent_weight_{0.0};  // of the global planner, for routeCost
   std::string global_type_, local_type_;
 
   // The loaders must outlive the plugins they created: declared first, destroyed last.
@@ -102,12 +118,12 @@ private:
   uav_nav_core::LocalPlanner::Ptr local_;
 
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
+  std::unique_ptr<uav_nav_core::DynamicObstacleSubscription> obstacles_sub_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr route_pub_, path_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   rclcpp_action::Server<ComputePath>::SharedPtr action_server_;
 
   mutable std::mutex world_mutex_;
-  std::shared_ptr<const uav_nav_core::CollisionWorld> world_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
   bool warned_frame_{false};
   std::optional<rclcpp::Time> last_map_time_;  // executor thread only
@@ -117,6 +133,9 @@ private:
   {
     size_t succeeded{0}, failed{0}, canceled{0};
     size_t routes_planned{0}, routes_reused{0};
+    size_t raised_top{0};          // requests planned above bounds.max z
+    size_t raised_for_detour{0};   // routes flown over a detour
+    size_t last_obstacles{0};      // moving objects in the last plan
     uint16_t last_error{ComputePath::Result::NONE};
     std::string last_error_msg;
     double last_route_time{0.0}, last_local_time{0.0};
@@ -128,6 +147,8 @@ private:
   // The last route planned by the global planner and its goal (worker thread only).
   std::vector<Eigen::Vector3d> cached_route_;
   Eigen::Vector3d cached_goal_{Eigen::Vector3d::Constant(std::nan(""))};
+  double cached_top_{0.0};  // top of the planning volume it was planned in
+  bool cached_raised_{false};  // raised to the ceiling over a detour
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   mutable std::mutex goal_mutex_;

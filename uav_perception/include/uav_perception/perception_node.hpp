@@ -1,0 +1,96 @@
+// Perception node: finds the moving objects in each lidar scan (ObstacleTracker) and splits
+// the scan in two:
+//  - topics.static_cloud: the scan without the points of moving objects, same frame and
+//    stamp. The map server maps this instead of the raw scan, so people and vehicles passing
+//    by do not end up in the map as walls;
+//  - topics.obstacles: the moving objects (uav_nav_msgs/DynamicObstacleArray, map frame), for
+//    the planner and controller (collision boxes swept along their velocity), the behavior
+//    server (wait until they pass) and the map server (clears where they were). An object out
+//    of view or seen only in part is published where its velocity predicts it, its box grown
+//    by coast_growth * speed * the time since it was last fully seen (it may have turned).
+// Its "seen free" test uses the map server's map (map_source, as for the other servers).
+#ifndef UAV_PERCEPTION__PERCEPTION_NODE_HPP_
+#define UAV_PERCEPTION__PERCEPTION_NODE_HPP_
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <Eigen/Core>
+#include <diagnostic_updater/diagnostic_updater.hpp>
+#include <message_filters/subscriber.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
+#include <tf2_ros/buffer.hpp>
+#include <tf2_ros/message_filter.hpp>
+#include <tf2_ros/transform_listener.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+#include "uav_nav_core/voxel_map.hpp"
+#include "uav_nav_core/voxel_map_update.hpp"
+#include "uav_nav_msgs/msg/dynamic_obstacle_array.hpp"
+#include "uav_perception/obstacle_tracker.hpp"
+
+namespace uav_perception
+{
+
+class PerceptionNode : public rclcpp_lifecycle::LifecycleNode
+{
+public:
+  using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
+
+  explicit PerceptionNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
+  ~PerceptionNode() override;
+
+protected:
+  CallbackReturn on_configure(const rclcpp_lifecycle::State & state) override;
+  CallbackReturn on_activate(const rclcpp_lifecycle::State & state) override;
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State & state) override;
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & state) override;
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
+
+private:
+  void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg);
+  void publishMarkers(const std_msgs::msg::Header & header);
+  void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
+
+  // parameters
+  std::string map_frame_, cloud_topic_, static_topic_, obstacles_topic_;
+  std::string map_topic_, map_updates_topic_, map_source_;
+  double min_z_{0.3}, max_z_{6.0}, max_range_{30.0};
+  bool markers_{true};
+  TrackerOptions tracker_options_;
+  double max_turn_rate_{0.6}, max_vertical_speed_{0.8};  // steady.*: above, scans do not vote
+  double coast_growth_{0.5};  // a predicted (not seen) object's box grows by this * speed * time
+
+  std::unique_ptr<ObstacleTracker> tracker_;
+  std::shared_ptr<const uav_nav_core::OccupancySnapshot> map_;
+  std::vector<Eigen::Vector3d> points_;  // usable points of the scan, map frame
+  std::vector<size_t> index_;            // their index in the scan
+  std::optional<double> last_pose_time_;  // sensor pose of the last scan
+  Eigen::Matrix3d last_rotation_{Eigen::Matrix3d::Identity()};
+  Eigen::Vector3d last_origin_{Eigen::Vector3d::Zero()};
+
+  rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr static_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
+  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+  std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
+  std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
+
+  bool active_{false};
+  size_t last_marker_count_{0};
+  // diagnostics
+  size_t scans_{0}, diag_scans_{0}, removed_points_{0}, diag_points_{0}, unsteady_scans_{0};
+  double diag_ms_{0.0};
+  std::optional<rclcpp::Time> last_scan_time_;
+};
+
+}  // namespace uav_perception
+
+#endif  // UAV_PERCEPTION__PERCEPTION_NODE_HPP_

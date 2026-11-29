@@ -23,7 +23,8 @@ Unit tests:
 
 ```bash
 colcon build --packages-up-to uav_nav_bringup --cmake-args -DBUILD_TESTING=ON
-colcon test --packages-select uav_nav_core uav_planners uav_controllers uav_navigator
+colcon test --packages-select uav_nav_core uav_perception uav_planners uav_controllers \
+  uav_behavior_server uav_navigator
 colcon test-result --verbose
 ```
 
@@ -40,9 +41,14 @@ Simulation (PX4 SITL + Gazebo, `x500_lidar_3d` = PX4's x500 with a 16-channel 3D
 
 ```bash
 ros2 run rmw_zenoh_cpp rmw_zenohd
-uav_nav_bringup/sim/run_px4_sitl.sh                       # walls world; PX4_GZ_WORLD=obstacle_course, HEADLESS=1, -d under nohup
+uav_nav_bringup/sim/run_px4_sitl.sh                       # walls world; PX4_GZ_WORLD=obstacle_course|recovery_course, HEADLESS=1, -d under nohup
 ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true gz_bridge:=true rviz:=true
 ```
+
+`recovery_course` has a person-sized box walking a circle across the way and a barrier wider
+than the planning volume that can only be flown over (see the world file). It shows the
+perception, the routes raised over a detour and, with `route.raise_on_detour: 0`, the
+recoveries.
 
 PX4 refuses to arm without a GCS link while `NAV_DLL_ACT > 0`: run QGroundControl, or set
 `NAV_DLL_ACT 0` on the ground for headless tests (and back before flying a real vehicle).
@@ -53,6 +59,7 @@ PX4 refuses to arm without a GCS link while `NAV_DLL_ACT > 0`: run QGroundContro
 |-|-|-|
 | `params_file` | `config/nav.yaml` | parameters of every server |
 | `use_composition` | `true` | one component container with intra-process comms (zero-copy map); `false`: one process per server |
+| `perception` | `true` | run the perception node: the map server maps the scan without moving objects (`/static_points`), the others get the moving objects; `false`: the raw scan is mapped |
 | `autostart` | `true` | the lifecycle manager configures and activates the servers |
 | `use_sim_time` | `false` | `true` in SITL (the lidar cloud is stamped with sim time) |
 | `auto_arm` | `false` | the controller switches PX4 to OFFBOARD and arms (SITL) |
@@ -63,26 +70,32 @@ PX4 refuses to arm without a GCS link while `NAV_DLL_ACT > 0`: run QGroundContro
 
 ### Goals
 
-RViz2 **2D Goal Pose** (`/goal_pose`), or the Nav2 action:
+RViz2 **2D Goal Pose** (`/goal_pose`), **Publish Point** on a map voxel (`/clicked_point`:
+the goal is `navigator.clicked_point_offset`, 1 m, above the clicked point), or the Nav2
+action, whose z is used:
 
 ```bash
 ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
   "{pose: {header: {frame_id: map}, pose: {position: {x: 0.0, y: -8.0, z: 2.0}}}}" --feedback
 ```
 
-A goal below `bounds.min` z (RViz sends z = 0) is flown at `navigator.default_goal_altitude`;
-goals outside `bounds` are clamped into them. Cancelling the action stops the drone along
+A goal below `bounds.min` z (RViz sends z = 0) is flown at `navigator.default_goal_altitude`
+(settable at runtime: `ros2 param set /navigator default_goal_altitude 3.0`). Goals are
+clamped into `bounds`, up to `bounds.ceiling` in z: a goal above `bounds.max` z raises the top
+of the planning volume to it for that navigation. Cancelling the action stops the drone along
 its path and hovers.
 
 ## Nodes and interfaces
 
 | Node | Package | In | Out |
 |-|-|-|-|
-| `map_server` | `uav_map_server` | `/lidar/points`, tf | `voxel_map` (`uav_nav_core::VoxelMap`), `voxel_map_updates` (changes), `~/occupied_voxels`, `~/reset_map`, `~/save_map`, `~/load_map` |
-| `planner_server` | `uav_planner_server` + `uav_planners` plugins | `voxel_map` | `compute_path` action, `~/global_path`, `~/local_path`, `~/path_markers` |
-| `controller_server` | `uav_controller_server` + `uav_controllers` follower plugin | `voxel_map`, `/fmu/out/vehicle_odometry`, `/fmu/out/vehicle_status` | `/fmu/in/*` setpoints and commands, `follow_path` action, `~/get_replan_start`, `~/state`, `~/trajectory` |
-| `navigator` | `uav_navigator` (+ its BT node plugin) | `/goal_pose`, `/controller_server/state` | `navigate_to_pose` action (`nav2_msgs`) |
-| `lifecycle_manager_navigation` | `nav2_lifecycle_manager` | | brings the four servers up in that order |
+| `map_server` | `uav_map_server` | `/static_points` (`/lidar/points` with `perception:=false`), tf, `dynamic_obstacles` | `voxel_map` (`uav_nav_core::VoxelMap`), `voxel_map_updates` (changes), `~/occupied_voxels`, `~/reset_map`, `~/save_map`, `~/load_map` |
+| `perception` | `uav_perception` | `/lidar/points`, tf, `voxel_map` | `/static_points`, `dynamic_obstacles` (`uav_nav_msgs/DynamicObstacleArray`), `~/markers` |
+| `planner_server` | `uav_planner_server` + `uav_planners` plugins | `voxel_map`, `dynamic_obstacles` | `compute_path` action, `~/global_path`, `~/local_path`, `~/path_markers` |
+| `controller_server` | `uav_controller_server` + `uav_controllers` follower plugin | `voxel_map`, `dynamic_obstacles`, `/fmu/out/vehicle_odometry`, `/fmu/out/vehicle_status` | `/fmu/in/*` setpoints and commands, `follow_path` action, `~/get_replan_start`, `~/state`, `~/trajectory` |
+| `behavior_server` | `uav_behavior_server` | `voxel_map`, `dynamic_obstacles`, `/controller_server/state` | `climb`, `back_up`, `wait` actions; flies through `follow_path` |
+| `navigator` | `uav_navigator` (+ its BT node plugin) | `/goal_pose`, `/clicked_point`, `/controller_server/state` | `navigate_to_pose` action (`nav2_msgs`) |
+| `lifecycle_manager_navigation` | `nav2_lifecycle_manager` | | brings the servers up in that order |
 
 Every server also publishes `/diagnostics` once a second (`ros2 topic echo /diagnostics`
 or `rqt_runtime_monitor`).
@@ -99,9 +112,23 @@ or `rqt_runtime_monitor`).
   from `voxel_map_updates` (set automatically with `use_composition:=false`); record that
   topic, not `voxel_map`, in bags.
 - **Navigation logic:** `navigator.bt.xml_file`. The default tree is
-  `uav_navigator/behavior_trees/navigate_segments.xml` (solve time, attempts,
-  `replan_distance` are XML attributes); `navigate_segments_wait_and_retry.xml` adds a
-  hover-and-retry recovery. `navigator.bt.groot_port` > 0 shows the tree live in Groot2.
+  `uav_navigator/behavior_trees/navigate_with_recovery.xml`: when planning fails 3 times it
+  waits for moving objects to pass, climbs to look (and plans up to `bounds.ceiling` after
+  it), or backs up, in turn (solve time, attempts, `replan_distance`, the recoveries and their
+  heights and distances are XML attributes). `navigate_segments.xml` has no recoveries,
+  `navigate_segments_wait_and_retry.xml` only hovers and retries. `navigator.bt.groot_port`
+  > 0 shows the tree live in Groot2.
+- **Moving objects:** `perception.tracker.*` (what counts as moving), `dynamic_obstacles.*`
+  under `/**` (prediction time, margin; an empty `topic` turns them off everywhere),
+  `controller_server.dodge.*` (rising out of the way of one that comes at the vehicle).
+- **Climbing and cost of height:** `behavior_server.climb.require_seen` (climb only through
+  space the lidar has seen), `bounds.ceiling`, `global_planner.climb_weight` /
+  `local_planner.climb_weight` (and `descent_weight`): what a metre up costs on top of the
+  length. `planner_server.route.raise_on_detour` (1.5): a route below `bounds.max` z longer than
+  that many times the straight line is also planned up to the ceiling, and the cheaper flown;
+  0 turns it off.
+- **Map size:** `map_server.forget.radius` (40 m): blocks farther from the vehicle are
+  dropped; 0 keeps everything.
 
 `voxel_map` is volatile, keep-last-1 on purpose: with transient-local durability rclcpp
 converts every message to keep it for late joiners, and the zero-copy path is lost. The map

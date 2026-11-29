@@ -2,6 +2,11 @@
 // its occupied voxels after every scan as uav_nav_core::VoxelMap. Loaded in the same
 // component container as the planner and controller servers (intra-process comms on), they
 // receive the published snapshot itself: the map is never copied or serialized.
+//
+// The map stays bounded on long flights: blocks farther than forget.radius from the vehicle
+// are dropped every forget.period. Moving objects reported by the perception node
+// (dynamic_obstacles.topic) are cleared from the map where they are and where they just were,
+// so they leave no trail of occupied voxels behind them.
 #ifndef UAV_MAP_SERVER__MAP_SERVER_HPP_
 #define UAV_MAP_SERVER__MAP_SERVER_HPP_
 
@@ -23,6 +28,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "uav_nav_core/occupancy_map.hpp"
+#include "uav_nav_msgs/msg/dynamic_obstacle_array.hpp"
 #include "uav_nav_core/voxel_map.hpp"
 #include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/srv/load_map.hpp"
@@ -61,6 +67,10 @@ private:
     std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res);
   void publishMarkers(const uav_nav_core::OccupancySnapshot & snap, const rclcpp::Time & stamp);
   void resetMap();
+  // Drops what lies beyond forget.radius from the last scan origin.
+  void forgetFar();
+  // Clears each moving object's box and trail from the map (next snapshot).
+  void obstaclesCallback(const uav_nav_msgs::msg::DynamicObstacleArray & msg);
   // /diagnostics: scan rate and age, dropped scans, map size, insert and publish times.
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
@@ -73,10 +83,16 @@ private:
   double republish_period_{1.0}; // [s] republish the last snapshot when no scan arrives
   double marker_max_z_{5.0};     // [m] top of the marker colour scale
   double scan_timeout_{1.0};     // [s] diagnostics: WARN when no scan was inserted for this long
+  bool updates_seen_{true};      // the updates carry the seen layer
+  double forget_radius_{0.0};    // [m] (0 = keep everything)
+  double forget_period_{2.0};    // [s]
+  std::string obstacles_topic_;  // empty: no clearing of moving objects
+  double clear_margin_{0.1};     // [m] around each object's box
 
   std::unique_ptr<uav_nav_core::OccupancyMap> map_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
   std::vector<Eigen::Vector3d> cloud_points_;
+  std::optional<Eigen::Vector3d> last_origin_;  // sensor position of the last scan
 
   rclcpp::Publisher<uav_nav_core::VoxelMap>::SharedPtr map_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
@@ -84,7 +100,8 @@ private:
   rclcpp::Service<std_srvs::srv::Empty>::SharedPtr reset_srv_;
   rclcpp::Service<uav_nav_msgs::srv::SaveMap>::SharedPtr save_srv_;
   rclcpp::Service<uav_nav_msgs::srv::LoadMap>::SharedPtr load_srv_;
-  rclcpp::TimerBase::SharedPtr republish_timer_, keyframe_timer_;
+  rclcpp::TimerBase::SharedPtr republish_timer_, keyframe_timer_, forget_timer_;
+  rclcpp::Subscription<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_sub_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
@@ -105,6 +122,7 @@ private:
   // Diagnostics, since the last /diagnostics update: scans received / inserted, time spent.
   size_t diag_received_{0}, diag_inserted_{0};
   double diag_insert_ms_{0.0}, diag_publish_ms_{0.0};
+  size_t forgotten_total_{0}, cleared_total_{0}, obstacle_msgs_{0};
   std::optional<rclcpp::Time> last_scan_time_, last_diag_time_;
 };
 

@@ -41,6 +41,26 @@ T declareOrGet(rclcpp_lifecycle::LifecycleNode & node, const std::string & name,
 }
 
 // Penalises states close to obstacles: cost = 1 / (clearance + eps), integrated along the path.
+// Path length plus a weight per metre climbed and descended. Its cost is never below the
+// length, so the length's cost-to-go heuristic and informed sampler stay admissible: the
+// ellipsoid of states that could shorten the path contains every state that could lower
+// this cost.
+class ClimbWeightedLength : public ob::PathLengthOptimizationObjective
+{
+public:
+  ClimbWeightedLength(const ob::SpaceInformationPtr & si, double up, double down)
+  : ob::PathLengthOptimizationObjective(si), up_(up), down_(down) {}
+
+  ob::Cost motionCost(const ob::State * s1, const ob::State * s2) const override
+  {
+    const double dz = toVec(s2).z() - toVec(s1).z();
+    return ob::Cost(si_->distance(s1, s2) + (dz > 0.0 ? up_ * dz : -down_ * dz));
+  }
+
+private:
+  double up_, down_;
+};
+
 class ClearanceObjective : public ob::StateCostIntegralObjective
 {
 public:
@@ -71,6 +91,11 @@ void InformedRRTStar::configure(
   cost_threshold_ = declareOrGet<double>(*node, name + ".cost_threshold", 10.0);
   length_weight_ = declareOrGet<double>(*node, name + ".length_weight", 10.0);
   clearance_weight_ = declareOrGet<double>(*node, name + ".clearance_weight", 1.0);
+  climb_weight_ = declareOrGet<double>(*node, name + ".climb_weight", 0.0);
+  descent_weight_ = declareOrGet<double>(*node, name + ".descent_weight", 0.0);
+  if (!(climb_weight_ >= 0.0) || !(descent_weight_ >= 0.0)) {
+    throw std::invalid_argument(name + ".climb_weight and .descent_weight must be >= 0");
+  }
   check_resolution_ = declareOrGet<double>(*node, name + ".collision_check_resolution", 0.1);
   goal_tolerance_ = declareOrGet<double>(*node, name + ".goal_tolerance", 0.3);
   smooth_ = declareOrGet<bool>(*node, name + ".smooth", true);
@@ -124,17 +149,23 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
 
   ob::OptimizationObjectivePtr obj;
   bool informed = true;
+  const auto length = [&]() -> ob::OptimizationObjectivePtr {
+      if (climb_weight_ > 0.0 || descent_weight_ > 0.0) {
+        return std::make_shared<ClimbWeightedLength>(si, climb_weight_, descent_weight_);
+      }
+      return std::make_shared<ob::PathLengthOptimizationObjective>(si);
+    };
   if (objective_ == "path_length") {
-    obj = std::make_shared<ob::PathLengthOptimizationObjective>(si);
+    obj = length();
   } else if (objective_ == "path_length_cost_to_go") {
-    obj = std::make_shared<ob::PathLengthOptimizationObjective>(si);
+    obj = length();
     obj->setCostToGoHeuristic(&ob::goalRegionCostToGo);
   } else if (objective_ == "threshold") {
-    obj = std::make_shared<ob::PathLengthOptimizationObjective>(si);
+    obj = length();
     obj->setCostThreshold(ob::Cost(cost_threshold_));
   } else {  // balanced
     auto multi = std::make_shared<ob::MultiOptimizationObjective>(si);
-    multi->addObjective(std::make_shared<ob::PathLengthOptimizationObjective>(si), length_weight_);
+    multi->addObjective(length(), length_weight_);
     multi->addObjective(std::make_shared<ClearanceObjective>(si, w), clearance_weight_);
     obj = multi;
     informed = false;  // informed sampling is only defined for path length objectives

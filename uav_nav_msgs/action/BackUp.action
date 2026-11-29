@@ -1,0 +1,15 @@
+# Fly back along the way the vehicle came (uav_behavior_server), up to `distance`, stopping
+# before the first part of that way that is no longer free.
+float64 distance          # [m]
+---
+uint16 NONE=0
+uint16 NOT_AIRBORNE=1
+uint16 NO_SPACE=2         # no recorded way back, or it is blocked right away
+uint16 CONTROLLER_FAILED=3
+uint16 CANCELED=4
+uint16 BUSY=5
+uint16 error_code
+string error_msg
+float64 distance          # [m] flown back
+---
+float64 distance_remaining

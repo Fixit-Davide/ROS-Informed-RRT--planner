@@ -23,6 +23,7 @@ find_package(bonxai_ros REQUIRED)   # Bonxai: bonxai_core + bonxai_map (Probabil
 add_library(${PROJECT_NAME} SHARED
   src/arc_length_path.cpp
   src/collision_world.cpp
+  src/dynamic_obstacles.cpp
   src/occupancy_map.cpp
   src/polyline.cpp
   src/voxel_map.cpp
