@@ -1,0 +1,81 @@
+#include "uav_nav_core/dynamic_obstacles.hpp"
+
+#include <algorithm>
+
+namespace uav_nav_core
+{
+
+std::vector<DynamicObstacle> fromMsg(const uav_nav_msgs::msg::DynamicObstacleArray & msg)
+{
+  std::vector<DynamicObstacle> out;
+  out.reserve(msg.obstacles.size());
+  for (const auto & o : msg.obstacles) {
+    DynamicObstacle d;
+    d.id = o.id;
+    d.position = {o.position.x, o.position.y, o.position.z};
+    d.velocity = {o.velocity.x, o.velocity.y, o.velocity.z};
+    d.size = {o.size.x, o.size.y, o.size.z};
+    if (d.position.allFinite() && d.velocity.allFinite() && d.size.allFinite()) {out.push_back(d);}
+  }
+  return out;
+}
+
+std::vector<Eigen::AlignedBox3d> sweptBoxes(
+  const std::vector<DynamicObstacle> & obstacles, double from, double horizon, double margin)
+{
+  std::vector<Eigen::AlignedBox3d> out;
+  out.reserve(obstacles.size());
+  for (const auto & o : obstacles) {
+    const Eigen::Vector3d half = 0.5 * o.size.cwiseAbs() + Eigen::Vector3d::Constant(std::max(margin, 0.0));
+    const Eigen::Vector3d a = o.position + o.velocity * from;
+    const Eigen::Vector3d b = o.position + o.velocity * (from + std::max(horizon, 0.0));
+    Eigen::AlignedBox3d box(a - half, a + half);
+    box.extend(Eigen::AlignedBox3d(b - half, b + half));
+    out.push_back(box);
+  }
+  return out;
+}
+
+DynamicObstacleSubscription::DynamicObstacleSubscription(
+  rclcpp_lifecycle::LifecycleNode & node, const std::string & topic)
+: topic_(topic)
+{
+  if (topic.empty()) {return;}
+  sub_ = node.create_subscription<uav_nav_msgs::msg::DynamicObstacleArray>(
+    topic, rclcpp::QoS(5),
+    [this](const uav_nav_msgs::msg::DynamicObstacleArray & m) {
+      auto obstacles = fromMsg(m);
+      std::lock_guard<std::mutex> lk(mutex_);
+      obstacles_ = std::move(obstacles);
+      stamp_ = rclcpp::Time(m.header.stamp, RCL_ROS_TIME);
+      have_ = true;
+      ++received_;
+    });
+}
+
+std::vector<DynamicObstacle> DynamicObstacleSubscription::latest(
+  const rclcpp::Time & now, double timeout, double * age) const
+{
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (!have_) {return {};}
+  const double a = std::max(0.0, (now - stamp_).seconds());
+  if (age) {*age = a;}
+  if (a > timeout) {return {};}
+  return obstacles_;
+}
+
+std::vector<Eigen::AlignedBox3d> DynamicObstacleSubscription::boxes(
+  const rclcpp::Time & now, double timeout, double horizon, double margin) const
+{
+  double age = 0.0;
+  const auto obstacles = latest(now, timeout, &age);
+  return sweptBoxes(obstacles, age, horizon, margin);
+}
+
+size_t DynamicObstacleSubscription::received() const
+{
+  std::lock_guard<std::mutex> lk(mutex_);
+  return received_;
+}
+
+}  // namespace uav_nav_core

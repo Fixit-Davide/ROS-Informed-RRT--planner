@@ -12,6 +12,8 @@
 #include <vector>
 
 #include "bonxai_map/probabilistic_map.hpp"
+#include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/dynamic_obstacles.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
 #include "uav_nav_core/voxel_map_update.hpp"
 
@@ -351,6 +353,51 @@ TEST(IncrementalMap, ClearBoxForgetsOccupiedVoxelsUntilTheNextHit)
   // One hit is enough to map it again.
   map.insert(object, {0.0, 0.0, 1.5});
   EXPECT_TRUE(map.snapshot()->isOccupied(obj_c));
+}
+
+TEST(CollisionWorldObstacles, BoxesBlockAndKnownFreeNeedsSeenSpace)
+{
+  MapOptions opt;
+  OccupancyMap map(opt);
+  std::vector<Eigen::Vector3d> wall;
+  for (double y = -3.0; y <= 3.0; y += 0.05) {
+    for (double z = 0.5; z <= 3.5; z += 0.05) {wall.emplace_back(6.05, y, z);}
+  }
+  for (int i = 0; i < 3; ++i) {map.insert(wall, {0.0, 0.0, 2.0});}
+  const auto snap = map.snapshot();
+  const Eigen::Vector3d box(0.6, 0.6, 0.4);
+  const uav_nav_core::CollisionWorld plain(snap, box);
+  const uav_nav_core::CollisionWorld with_obstacle(
+    snap, box, {Eigen::AlignedBox3d(Eigen::Vector3d(2.0, -0.5, 1.0), Eigen::Vector3d(3.0, 0.5, 3.0))});
+  EXPECT_TRUE(plain.isFree({2.5, 0.0, 2.0}));
+  EXPECT_FALSE(with_obstacle.isFree({2.5, 0.0, 2.0}));
+  EXPECT_TRUE(with_obstacle.isFree({2.5, 0.9, 2.0}));   // beside it (0.6 m box: 0.3 m half)
+  EXPECT_FALSE(with_obstacle.isFree({2.5, 0.75, 2.0}));
+  EXPECT_FALSE(with_obstacle.isSegmentFree({0.0, 0.0, 2.0}, {4.0, 0.0, 2.0}, 0.1));
+  EXPECT_NEAR(with_obstacle.clearance({0.0, 0.0, 2.0}), 1.7, 1e-9);
+  EXPECT_TRUE(with_obstacle.hasMap());
+  // Free and seen: between the drone and the wall. Free but never seen: behind the wall.
+  EXPECT_TRUE(plain.isKnownFree({3.0, 0.0, 2.0}));
+  EXPECT_TRUE(plain.isFree({9.0, 0.0, 2.0}));
+  EXPECT_FALSE(plain.isKnownFree({9.0, 0.0, 2.0}));
+  // No obstacle box at all with only boxes and no map: free everywhere else.
+  const uav_nav_core::CollisionWorld boxes_only(
+    nullptr, box, {Eigen::AlignedBox3d(Eigen::Vector3d(2.0, -0.5, 1.0), Eigen::Vector3d(3.0, 0.5, 3.0))});
+  EXPECT_FALSE(boxes_only.isFree({2.5, 0.0, 2.0}));
+  EXPECT_TRUE(boxes_only.isFree({-2.5, 0.0, 2.0}));
+  EXPECT_FALSE(boxes_only.isKnownFree({-2.5, 0.0, 2.0}));
+}
+
+TEST(DynamicObstacles, SweptBoxesFollowTheVelocity)
+{
+  uav_nav_core::DynamicObstacle o;
+  o.position = {1.0, 2.0, 1.0};
+  o.velocity = {1.0, 0.0, 0.0};
+  o.size = {0.6, 0.6, 1.8};
+  const auto boxes = uav_nav_core::sweptBoxes({o}, 0.5, 2.0, 0.1);
+  ASSERT_EQ(boxes.size(), 1u);
+  EXPECT_TRUE(boxes[0].min().isApprox(Eigen::Vector3d(1.5 - 0.4, 2.0 - 0.4, 1.0 - 1.0)));
+  EXPECT_TRUE(boxes[0].max().isApprox(Eigen::Vector3d(3.5 + 0.4, 2.0 + 0.4, 1.0 + 1.0)));
 }
 
 TEST(IncrementalMap, RaysToTheGroundClearWhatWasThere)

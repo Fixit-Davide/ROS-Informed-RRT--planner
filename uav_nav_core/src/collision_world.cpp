@@ -9,8 +9,9 @@ namespace uav_nav_core
 {
 
 CollisionWorld::CollisionWorld(
-  std::shared_ptr<const OccupancySnapshot> map, const Eigen::Vector3d & box_size)
-: map_(std::move(map)), half_(0.5 * box_size)
+  std::shared_ptr<const OccupancySnapshot> map, const Eigen::Vector3d & box_size,
+  std::vector<Eigen::AlignedBox3d> obstacles)
+: map_(std::move(map)), half_(0.5 * box_size), obstacles_(std::move(obstacles))
 {
 }
 
@@ -18,7 +19,28 @@ bool CollisionWorld::isFree(const Eigen::Vector3d & p) const
 {
   // A NaN position would turn into an INT_MIN..INT_MAX voxel loop; FCL just said "free".
   if (!p.allFinite()) {return false;}
-  if (!hasMap()) {return true;}
+  for (const auto & o : obstacles_) {
+    // Strict overlap: touching faces are free, as for voxels.
+    if (((p + half_).array() > o.min().array()).all() && ((p - half_).array() < o.max().array()).all()) {
+      return false;
+    }
+  }
+  if (!map_ || map_->size() == 0) {return true;}
+  Bonxai::CoordT c_lo, c_hi;
+  if (!voxelRange(p, c_lo, c_hi)) {return false;}
+  return !map_->anyOccupied(c_lo, c_hi);
+}
+
+bool CollisionWorld::isKnownFree(const Eigen::Vector3d & p) const
+{
+  Bonxai::CoordT c_lo, c_hi;
+  return map_ && voxelRange(p, c_lo, c_hi) && map_->allSeen(c_lo, c_hi) && isFree(p);
+}
+
+bool CollisionWorld::voxelRange(
+  const Eigen::Vector3d & p, Bonxai::CoordT & c_lo, Bonxai::CoordT & c_hi) const
+{
+  if (!p.allFinite() || !map_) {return false;}
   // Voxel k spans [k * res, (k + 1) * res). The small epsilon keeps a box face lying exactly
   // on a voxel boundary from counting the voxel beyond it (FCL treats touching as free too).
   constexpr double kEps = 1e-9;
@@ -28,26 +50,34 @@ bool CollisionWorld::isFree(const Eigen::Vector3d & p) const
   // Voxel indices are int32: refuse positions that would overflow them.
   constexpr double kMaxIndex = 1e9;
   if (lo.cwiseAbs().maxCoeff() > kMaxIndex || hi.cwiseAbs().maxCoeff() > kMaxIndex) {return false;}
-  const Bonxai::CoordT c_lo{
+  c_lo = Bonxai::CoordT{
     static_cast<int32_t>(std::floor(lo.x() + kEps)),
     static_cast<int32_t>(std::floor(lo.y() + kEps)),
     static_cast<int32_t>(std::floor(lo.z() + kEps))};
-  const Bonxai::CoordT c_hi{
+  c_hi = Bonxai::CoordT{
     static_cast<int32_t>(std::ceil(hi.x() - kEps)) - 1,
     static_cast<int32_t>(std::ceil(hi.y() - kEps)) - 1,
     static_cast<int32_t>(std::ceil(hi.z() - kEps)) - 1};
-  return !map_->anyOccupied(c_lo, c_hi);
+  return true;
 }
 
 double CollisionWorld::clearance(const Eigen::Vector3d & p) const
 {
   if (!p.allFinite()) {return 0.0;}
-  if (!hasMap()) {return std::numeric_limits<double>::max();}
+  double best_obstacle2 = std::numeric_limits<double>::max();
+  for (const auto & o : obstacles_) {
+    const Eigen::Vector3d gap = (o.min() - (p + half_)).cwiseMax((p - half_) - o.max())
+      .cwiseMax(Eigen::Vector3d::Zero());
+    best_obstacle2 = std::min(best_obstacle2, gap.squaredNorm());
+  }
+  if (!map_ || map_->size() == 0) {
+    return obstacles_.empty() ? std::numeric_limits<double>::max() : std::sqrt(best_obstacle2);
+  }
   // Box-to-voxel distance, with the voxel as a cube of edge `res` around its centre.
   const Eigen::Vector3d reach = half_ + Eigen::Vector3d::Constant(0.5 * map_->resolution());
   const Eigen::Vector3d box_min = p - half_;
   const Eigen::Vector3d box_max = p + half_;
-  double best2 = std::numeric_limits<double>::max();
+  double best2 = best_obstacle2;
   map_->forEachChunk([&](const OccupancyChunk & b) {
       // Lower bound: distance between the box and the chunk's bounds.
       const Eigen::Vector3d gap =
