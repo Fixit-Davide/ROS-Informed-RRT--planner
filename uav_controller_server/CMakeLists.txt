@@ -20,11 +20,16 @@ find_package(nav_msgs REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(px4_msgs REQUIRED)
+find_package(px4_ros2_cpp REQUIRED)   # PX4 ROS 2 Interface Library: px4.interface external_mode
 find_package(Eigen3 REQUIRED)
 find_package(uav_nav_core REQUIRED)
 find_package(uav_nav_msgs REQUIRED)
 
-add_library(${PROJECT_NAME} SHARED src/controller_server.cpp)
+add_library(${PROJECT_NAME} SHARED
+  src/controller_server.cpp
+  src/px4_link.cpp
+  src/px4_mode.cpp
+)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>
@@ -41,6 +46,7 @@ target_link_libraries(${PROJECT_NAME}
   pluginlib::pluginlib
   ${std_srvs_TARGETS}
   ${px4_msgs_TARGETS}
+  px4_ros2_cpp::px4_ros2_cpp
   Eigen3::Eigen
 )
 
@@ -55,5 +61,11 @@ install(TARGETS ${PROJECT_NAME}
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_px4_link test/test_px4_link.cpp)
+  target_link_libraries(test_px4_link ${PROJECT_NAME})
+endif()
 
 ament_package()

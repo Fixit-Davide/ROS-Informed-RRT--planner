@@ -13,7 +13,7 @@ Give it a goal, for example with RViz2's **2D Goal Pose**. The planner:
 2. Plans a coarse global route to the goal with A*, and the flyable path along it with
    Informed-RRT*, a few metres at a time, around the mapped obstacles and where the moving
    ones are heading.
-3. Flies the path smoothly in PX4 OFFBOARD mode.
+3. Flies the path smoothly, as a PX4 flight mode of its own ("UAV Nav") or in OFFBOARD mode.
 4. Replans in flight whenever newly mapped obstacles or moving objects block the path.
 5. When no plan can be found, recovers: waits for moving objects to pass, climbs to see over
    what blocks the way and plans higher, or backs up along the way it came.
@@ -33,7 +33,7 @@ package, brought up by `nav2_lifecycle_manager`:
 | [`uav_perception`](uav_perception/) | moving objects in the lidar scans: tracked, and removed from what gets mapped |
 | [`uav_planner_server`](uav_planner_server/) | `compute_path`: global route + local path, through plugins |
 | [`uav_planners`](uav_planners/) | the plugins: A* (global) and Informed-RRT* (local) |
-| [`uav_controller_server`](uav_controller_server/) | `follow_path`: PX4 offboard control, path following through a plugin, blocked-path detection |
+| [`uav_controller_server`](uav_controller_server/) | `follow_path`: PX4 control (its own flight mode or OFFBOARD), PX4 failsafe and health checks, path following through a plugin, blocked-path detection |
 | [`uav_controllers`](uav_controllers/) | the path follower plugin: jerk-limited speed profile with feed-forward |
 | [`uav_behavior_server`](uav_behavior_server/) | recovery behaviours as actions: climb, back up, wait |
 | [`uav_navigator`](uav_navigator/) | `navigate_to_pose` (`nav2_msgs`): a BehaviorTree.CPP tree drives the planner, the controller and the recoveries |
@@ -47,8 +47,8 @@ launch arguments and interfaces. This page explains what the system does and how
 ```mermaid
 flowchart LR
     subgraph PX4["PX4 autopilot (SITL or real)"]
-        ODO["/fmu/out/vehicle_odometry<br/>/fmu/out/vehicle_status"]
-        IN["/fmu/in/offboard_control_mode<br/>/fmu/in/trajectory_setpoint<br/>/fmu/in/vehicle_command"]
+        ODO["/fmu/out/vehicle_odometry, vehicle_status<br/>battery, failsafe flags, command acks"]
+        IN["/fmu/in/trajectory_setpoint<br/>/fmu/in/vehicle_command<br/>mode registration (px4_ros2)"]
     end
     subgraph C["nav_container (one process, intra-process comms)"]
         PE["perception"]
@@ -79,7 +79,12 @@ flowchart LR
 **[`drone_pose`](https://github.com/Fixit-Davide/PX4-ROS2-Drone-Composable)** (separate repo)
 turns PX4's `VehicleOdometry` (NED position, FRD attitude) into the `map → base_link` tf, a
 `/vehicle_pose` and a bounded `/vehicle_path` track. A static `base_link → lidar_link` tf
-places the sensor.
+places the sensor. The tf is stamped with the time PX4 measured the pose (`timestamp_sample`),
+not the time it arrived, so each lidar scan is placed with the pose of the moment it was
+taken. PX4's clock is not ROS's (the native Zenoh bridge passes PX4's boot-time stamps
+through), so `drone_pose` estimates the offset from the messages themselves: the smallest
+`received − timestamp` over the last 10 s, restarted when PX4 reboots or the simulation
+resets. `stamp: receive` goes back to the arrival time.
 
 The six navigation servers are lifecycle components. By default
 (`use_composition:=true`) they are loaded into one component container, one executor
@@ -755,29 +760,113 @@ a recovery or the goal raises it.
 stateDiagram-v2
     [*] --> WAIT_FOR_ODOM
     WAIT_FOR_ODOM --> PRE_OFFBOARD: odometry received
-    PRE_OFFBOARD --> TAKEOFF: OFFBOARD + armed (pilot, or auto_arm)
-    PRE_OFFBOARD --> HOVER: already airborne
+    PRE_OFFBOARD --> TAKEOFF: in its mode + armed (pilot, or auto_arm)
+    PRE_OFFBOARD --> HOVER: already airborne (land detector)
     TAKEOFF --> HOVER: takeoff altitude reached
     HOVER --> FOLLOW_PATH: follow_path goal
     FOLLOW_PATH --> FOLLOW_PATH: new follow_path goal (spliced)
     FOLLOW_PATH --> HOVER: goal reached / cancelled
-    FOLLOW_PATH --> PRE_OFFBOARD: pilot leaves OFFBOARD / disarms
+    FOLLOW_PATH --> PRE_OFFBOARD: pilot or PX4 failsafe leaves the mode / disarms
+    FOLLOW_PATH --> HOVER: no valid position estimate
 ```
 
 The state is published on `~/state` (`uav_nav_msgs/ControllerState`).
 
+**How it drives PX4** (`px4.interface`):
+
+- **`external_mode`** (default): the controller registers a flight mode of its own, "UAV Nav"
+  (`px4.mode_name`), with the [PX4 ROS 2 Interface
+  Library](https://github.com/Auterion/px4-ros2-interface-lib). It shows up in QGroundControl
+  and on the RC mode switch next to PX4's own modes, and PX4 treats it as one of them: its
+  failsafes, its arming checks and its mode requirements (a valid local position) apply.
+  The library needs a plain `rclcpp::Node`, so the mode lives on a helper node
+  (`controller_server_px4_mode`) spun on a thread of its own; the controller hands it the
+  latest setpoint, which it sends at `rate_hz` while PX4 has the mode selected. If PX4 is not
+  up yet, registration is retried every few seconds. PX4 infers a takeoff from position
+  setpoints only in OFFBOARD, so the mode is registered with a mode executor: armed in the
+  mode on the ground, it flies PX4's own Takeoff mode to `takeoff_altitude` above home, then
+  hands over to the mode, and the controller holds where the takeoff ended. Armed in the
+  mode in the air, it hands over at once.
+- **`offboard`**: PX4's OFFBOARD mode. The controller streams `OffboardControlMode` and a
+  setpoint at `rate_hz`; PX4 needs more than 2 Hz to accept and keep OFFBOARD, so
+  deactivating the controller makes PX4 fail over (`COM_OF_LOSS_T`, `COM_OBL_RC_ACT`).
+
+Either way the setpoint carries position, velocity and acceleration (feed-forward) and yaw.
+Messages to PX4 go out with `timestamp` 0, which PX4 replaces with its own clock on arrival.
+
 **Before a goal:**
 
-- The controller streams `OffboardControlMode` and a setpoint at `rate_hz`. PX4 needs more
-  than 2 Hz to accept and keep OFFBOARD, so deactivating the controller makes PX4 fail over.
-- With `auto_arm` the controller switches PX4 to OFFBOARD and arms it itself, which is
-  meant for simulation. Otherwise the pilot does both from the RC or ground station.
-- Once armed it asks the map server to reset the map (`/map_server/reset_map`), then climbs
-  to `takeoff_altitude` (2 m).
+- With `auto_arm` the controller selects its mode and arms the vehicle itself, which is meant
+  for simulation. Otherwise the pilot does both from the RC or ground station.
+- **PX4's answers:** every mode change and arm request is checked against PX4's
+  `VehicleCommandAck`. A refusal (denied, rejected, failed, or no answer within 1.5 s) is
+  logged once with the result ("PX4 refused ARM: DENIED"), shown on `/diagnostics`, and
+  doubles the wait before the next try, from 1 s up to 8 s, so a vehicle that cannot arm is
+  not sent a command every second.
+- **Fit to fly:** the controller does not arm a vehicle whose battery is below
+  `safety.min_battery_to_fly` (30 %) or at `safety.refuse_battery_warning` (low) or worse, or
+  that has no valid position or velocity estimate (`vehicle_local_position`). In the
+  external mode the same reason fails PX4's arming check for the mode, so the pilot cannot
+  arm in it either ("UAV Nav: navigation not ready" in QGroundControl).
+- Once armed on the ground it asks the map server to reset the map (`/map_server/reset_map`).
+  It then climbs to `takeoff_altitude` (2 m): with its own setpoints in OFFBOARD, through
+  PX4's Takeoff mode in the external mode. Whether it is already airborne comes from PX4's
+  land detector.
 
-**Pilot takeover:** if the pilot leaves OFFBOARD or disarms, the path is dropped and the
-`follow_path` goal aborted (`PILOT_OVERRIDE`). The controller will not request OFFBOARD again
-until the vehicle has been disarmed, so it never fights the pilot.
+**Pilot or PX4 takes over:** if the vehicle leaves the controller's mode or is disarmed, the
+path is dropped and the `follow_path` goal aborted: `FAILSAFE` with the reasons from PX4's
+`FailsafeFlags` ("PX4 failsafe: battery low") when PX4's failsafe did it, `PILOT_OVERRIDE`
+otherwise. The failsafe flags naming the cause can arrive a moment after the mode change, so
+the controller waits up to 1 s for them, and reports only flags that were not already set
+before the flight (headless SITL always lacks RC and a ground station), with the battery
+level. Not every trigger has a flag: PX4's distance-aware return (`COM_LOW_BAT_ACT` 3) fired
+in SITL at 28 % with no flag and no battery warning set, and is then reported as "PX4
+failsafe, no failsafe flag set (battery at 28 %)". Paths sent while the pilot or PX4 flies
+the vehicle are refused with the same code and reason. The navigator then ends
+the navigation at once with that reason: no wait, climb or back up runs, since none may
+command a vehicle the pilot or PX4 is flying. The controller will not select its mode again
+until the vehicle has been disarmed, so it never fights the pilot or the failsafe. What PX4 does then (return, land,
+hold) is PX4's configuration; [`config/px4/uav_nav_params.txt`](uav_nav_bringup/config/px4/uav_nav_params.txt)
+sets it for this stack.
+
+**Position estimate lost:** a path cannot be flown without a valid position or velocity
+estimate. The controller ends it (`VEHICLE_NOT_READY`) and holds, rejects new paths, and
+reports ERROR; PX4's own failsafe for it takes over.
+
+**PX4 parameters** ([`uav_nav_bringup/config/px4/uav_nav_params.txt`](uav_nav_bringup/config/px4/uav_nav_params.txt)):
+the settings the stack relies on, as `param set-default` lines. On a vehicle copy the file to
+the SD card as `/etc/extras.txt`; `run_px4_sitl.sh` applies it in SITL.
+
+| Parameter | Value | Why |
+|-|-|-|
+| `COM_OF_LOSS_T`, `COM_OBL_RC_ACT` | 1 s, Hold | the OFFBOARD stream stopped: hold rather than return straight home through obstacles |
+| `NAV_DLL_ACT` | Return (0 in headless SITL) | ground station lost |
+| `COM_LOW_BAT_ACT` | return at critical, land at emergency | the battery failsafe the controller hands over to |
+| `GF_MAX_HOR_DIST`, `GF_MAX_VER_DIST`, `GF_ACTION` | 40 m, 10 m, Hold | a fence just outside `bounds` and `bounds.ceiling` |
+| `MPC_XY_VEL_MAX`, `MPC_Z_VEL_MAX_UP`, `MPC_Z_VEL_MAX_DN` | 5, 2, 1.5 m/s | PX4 clips velocity setpoints to them: above the path follower (1.5 m/s) and the dodge (1 m/s up), a cap on a runaway setpoint |
+
+Review the return altitude (`RTL_RETURN_ALT`) and RC-loss behaviour (`COM_RCL_EXCEPT`) for
+the site; the file explains both.
+
+**Checked in SITL** (PX4 main, Zenoh, `recovery_course` and `obstacle_course`):
+
+- **Registration and takeoff:** "UAV Nav" registered as nav_state 23. With the compass failed
+  (`failure mag off`), PX4 refused ARM (`TEMPORARILY_REJECTED`) and the retries came after
+  2, 4 and 8 s; once the compass was back, PX4 accepted, its Takeoff mode climbed to 2 m in
+  7 s and handed over to the mode.
+- **Flights:** the recovery course (walker, barrier) and the four obstacle-course legs were
+  all reached in the mode. Obstacle course: 37.6 / 28.8 / 24.5 / 17.1 s, against
+  45.2 / 33.0 / 33.3 / 16.9 s in OFFBOARD before the pose-timestamp change, no false moving
+  objects.
+- **Battery failsafe** (simulated battery drained to 5 %): PX4 returned and landed. The path
+  ended with `FAILSAFE`, the navigation was aborted at once and no recovery started. In
+  OFFBOARD the reason was "battery critical (7 %)"; in the external mode PX4's
+  distance-aware return came first, at 24–28 %, with no flag to name it.
+- **Pilot takeover** (Hold selected mid-leg): the path ended with `PILOT_OVERRIDE` and the
+  navigation was aborted. A goal sent meanwhile waits; selecting "UAV Nav" again in the air
+  hands over at once and the goal is flown.
+- **Pose timestamps:** `drone_pose`'s stamps were on average about 80 ms earlier than the
+  arrival times it used before (in SITL mostly the coarse `/clock` steps).
 
 ### 9. Health (`/diagnostics`)
 
@@ -791,7 +880,7 @@ input turns its status to WARN or ERROR.
 |-|-|-|
 | `map_server: map` | no scan inserted for `scan_timeout` (1 s); ERROR if every scan is dropped for want of a transform | scan rate, dropped scans, voxels, seen chunks, memory, insert and publish time, voxels forgotten and cleared under moving objects, intra-process subscribers |
 | `planner_server: planner` | no map for `map_timeout` (3 s); the last plan failed | plugins, busy, plans succeeded / failed / superseded, last route and local time |
-| `controller_server: controller` | odometry older than `odometry_timeout` (0.5 s): ERROR when airborne; no vehicle status; pilot override; following a path on a map older than `map_timeout` | state, OFFBOARD, armed, follower plugin, input ages, position, speed, distance left, blocked |
+| `controller_server: controller` | odometry older than `odometry_timeout` (0.5 s): ERROR when airborne; no vehicle status; external mode not registered; PX4 failsafe or no valid position estimate in the air (ERROR); pilot or failsafe took over; not ready to fly (battery, estimator); PX4 refused a command; following a path on a map older than `map_timeout` | state, PX4 interface, mode and its nav_state, armed, battery, landed, failsafe flags, command refusals, last takeover, follower plugin, input ages, position, speed, distance left, blocked |
 | `navigator: navigator` | no controller state for `controller_state_timeout` (2 s) | tree file, goal, navigation time, replans, last outcome |
 | `perception: perception` | no scan for 1 s; no map yet (nothing can be confirmed moving) | moving objects, tracked clusters, points removed per scan, processing time |
 | `behavior_server: behaviors` | no controller state; `follow_path` not available | runs / successes of each behaviour, trail length, whether the map has a seen layer, last outcome |
@@ -825,7 +914,9 @@ uav_planners/
 └── informed_rrt_star.hpp     OMPL Informed-RRT* as a LocalPlanner plugin
 uav_planner_server/           PlannerServer: compute_path, route + local path through plugins
 uav_controller_server/
-├── controller_server.hpp     ControllerServer: PX4 offboard, follow_path, get_replan_start
+├── controller_server.hpp     ControllerServer: PX4 control, follow_path, get_replan_start
+├── px4_mode.hpp              the "UAV Nav" PX4 flight mode and its takeoff executor (px4_ros2)
+├── px4_link.hpp              PX4 command answers and retries, fit-to-fly checks (no ROS)
 └── px4_frames.hpp            NED/FRD <-> map frame (NWU or ENU) conversions
 uav_controllers/
 ├── speed_profile.hpp         speed limit along the path: corners, braking to the end
@@ -841,13 +932,14 @@ uav_navigator/
 uav_nav_bringup/
 ├── config/nav.yaml           parameters of every server (commented)
 ├── config/nav.rviz           RViz2 view: map, cloud, route, trajectory, drone
+├── config/px4/uav_nav_params.txt  PX4 parameters the stack relies on (SD card /etc/extras.txt)
 ├── launch/bringup.launch.py  servers (+ lifecycle manager, mapping, Gazebo bridge, RViz2)
 ├── launch/mapping.launch.py  drone_pose, lidar tf, ros_gz_bridge
 └── sim/
     ├── models/x500_lidar_3d/      Gazebo model: PX4 x500 + 16-channel 3D lidar
     ├── worlds/obstacle_course.sdf maze, pillar field, window wall and low wall
     ├── worlds/recovery_course.sdf a walking box and a barrier to fly over
-    └── run_px4_sitl.sh            starts PX4 SITL with that model (walls world by default)
+    └── run_px4_sitl.sh            starts PX4 SITL with that model and those parameters (walls world by default)
 docs/bonxai_eval/             Bonxai vs octomap benchmark, scripts and results
 docs/images/                  screenshots used in this README
 ```
@@ -861,12 +953,15 @@ tracker: a walking box found moving with its velocity, static objects seen from 
 pieces pushed off their face or above their top by jitter, walls, coasting, tracks born on a
 freshly reset map (`uav_perception`); A* with and without a climb cost and both plugins
 loaded through pluginlib (`uav_planners`); the speed profile and the follower plugin with its
-runtime limits (`uav_controllers`); climb and back-up geometry (`uav_behavior_server`); and
+runtime limits (`uav_controllers`); PX4 command retries backing off on refusals and missing
+answers, and the battery and estimator checks before a flight (`uav_controller_server`);
+climb and back-up geometry (`uav_behavior_server`); and
 the navigator running its trees against fake planner, controller and behavior servers:
 segment chaining, blocked-path replans, retries, cancel, new goals in flight, the
 wait-and-retry recovery, the recoveries in turn, a climb raising the planning volume, a
-failed recovery handing over, cancel during a recovery, and goals with a height
-(`uav_navigator`).
+failed recovery handing over, cancel during a recovery, a PX4 failsafe ending the
+navigation without recoveries, and goals with a height (`uav_navigator`). `drone_pose` tests
+its PX4 clock-offset estimate (smallest delay, window, clock jumps).
 
 ## Requirements
 
@@ -877,16 +972,19 @@ failed recovery handing over, cancel during a recovery, and goals with a height
 | Gazebo | Jetty (gz-sim 10), the `gz_*_vendor` packages of ROS 2 |
 | Middleware | `rmw_zenoh_cpp` + PX4's Zenoh client (or uXRCE-DDS) |
 | Libraries | OMPL 1.6, Eigen 3, PCL (for Bonxai's ROS package) |
-| ROS packages | [`px4_msgs`](https://github.com/PX4/px4_msgs), [`bonxai_ros`](https://github.com/facontidavide/Bonxai) (clone into the workspace), [`drone_pose`](https://github.com/Fixit-Davide/PX4-ROS2-Drone-Composable), `nav2_msgs`, `nav2_lifecycle_manager`, `nav2_behavior_tree`, `behaviortree_cpp` (4.x), `diagnostic_updater`, `ros_gz_bridge`, `rviz2` |
+| ROS packages | [`px4_msgs`](https://github.com/PX4/px4_msgs), [`px4_ros2_cpp`](https://github.com/Auterion/px4-ros2-interface-lib) (PX4 ROS 2 Interface Library, clone into the workspace), [`bonxai_ros`](https://github.com/facontidavide/Bonxai) (clone into the workspace), [`drone_pose`](https://github.com/Fixit-Davide/PX4-ROS2-Drone-Composable), `nav2_msgs`, `nav2_lifecycle_manager`, `nav2_behavior_tree`, `behaviortree_cpp` (4.x), `diagnostic_updater`, `ros_gz_bridge`, `rviz2` |
 
 `px4_msgs` must match the PX4 commit you fly. Zenoh topic names carry the message type hash,
-so a different message definition silently fails to connect.
+so a different message definition silently fails to connect. `px4_ros2_cpp` checks the
+messages it uses against PX4 when it registers the mode; use its `main` with PX4 `main`, or
+its `release/<version>` branch with a PX4 release.
 
 ## Build
 
 ```bash
 source ~/ros2_lyrical/install/setup.bash
 cd ~/ros2_ws/src && git clone https://github.com/facontidavide/Bonxai.git   # package bonxai_ros
+cd ~/ros2_ws/src && git clone --recursive https://github.com/Auterion/px4-ros2-interface-lib   # px4_ros2_cpp
 cd ~/ros2_ws && colcon build --packages-up-to uav_nav_bringup drone_pose
 ```
 
@@ -895,7 +993,7 @@ Unit tests:
 ```bash
 colcon build --packages-up-to uav_nav_bringup --cmake-args -DBUILD_TESTING=ON
 colcon test --packages-select uav_nav_core uav_perception uav_planners uav_controllers \
-  uav_behavior_server uav_navigator
+  uav_controller_server uav_behavior_server uav_navigator
 colcon test-result --verbose
 ```
 
@@ -916,7 +1014,9 @@ ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true 
 **What the launcher does:**
 
 - `run_px4_sitl.sh` links the lidar model into PX4 and starts SITL with PX4's Zenoh
-  middleware.
+  middleware and the stack's PX4 parameters (`config/px4/uav_nav_params.txt`, as
+  `PX4_PARAM_<name>` variables; `PX4_PARAMS=""` for none, `PX4_PARAM_<name>=<value>` to
+  change one).
 - Set `HEADLESS=1` to run without the Gazebo window, or `PX4_GZ_WORLD=<name>` to pick another
   world. The worlds in `uav_nav_bringup/sim/worlds` (`obstacle_course`, `recovery_course`) are
   linked into PX4, so they can be picked by name.
@@ -927,15 +1027,16 @@ ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true 
 
 - `gz_bridge:=true` bridges the Gazebo lidar cloud and `/clock` into ROS. The cloud is stamped
   with simulation time, which is why `use_sim_time:=true` is required.
-- `auto_arm:=true` lets the controller arm and take off by itself.
+- `auto_arm:=true` lets the controller select its mode, arm and take off by itself.
 - `rviz:=true` opens the navigation view.
 - `use_composition:=false` runs every server in its own process. The map then travels as
   `uav_nav_msgs/VoxelMapUpdate` changes; useful to debug or restart one server alone.
 - `perception:=false` maps the raw lidar scan and leaves out the moving-object tracking.
 
 **Arming without a GCS:** PX4 refuses to arm while `NAV_DLL_ACT > 0` and no ground station is
-connected. Either run QGroundControl, or set `NAV_DLL_ACT` to 0, on the ground only, for
-headless tests.
+connected. `run_px4_sitl.sh` therefore sets `NAV_DLL_ACT` 0 in SITL (the parameter file has
+2, Return, for real flights); with QGroundControl connected, `PX4_PARAM_NAV_DLL_ACT=2` keeps
+it.
 
 ### On a real drone
 
@@ -944,7 +1045,9 @@ ros2 run rmw_zenoh_cpp rmw_zenohd
 ros2 launch uav_nav_bringup bringup.launch.py
 ```
 
-The pilot switches to OFFBOARD and arms. Point `topics.cloud` (perception, and the map
+Load [`config/px4/uav_nav_params.txt`](uav_nav_bringup/config/px4/uav_nav_params.txt) as the
+SD card's `/etc/extras.txt` first. The pilot selects "UAV Nav" (or OFFBOARD with
+`px4.interface: offboard`) and arms. Point `topics.cloud` (perception, and the map
 server with `perception:=false`) at the real sensor's cloud, and `lidar_frame` and `lidar_z`
 of `mapping.launch.py` at its mounting.
 
@@ -985,15 +1088,17 @@ in z. RViz's **Publish Point** on a map voxel sends a goal 1 m above it (`/click
 | `/controller_server/state` | `uav_nav_msgs/ControllerState` | out (transient local) |
 | `/controller_server/trajectory` | `nav_msgs/Path` | out (transient local), the spliced path being flown |
 | `climb`, `back_up`, `wait` | `uav_nav_msgs/Climb`, `BackUp`, `Wait` | actions: behavior_server |
-| `/fmu/out/vehicle_odometry`, `vehicle_status` | `px4_msgs` | in: controller_server |
-| `/fmu/in/offboard_control_mode`, `trajectory_setpoint`, `vehicle_command` | `px4_msgs` | out: controller_server |
+| `/fmu/out/vehicle_odometry`, `vehicle_status`, `vehicle_command_ack`, `battery_status`, `vehicle_land_detected`, `vehicle_local_position`, `failsafe_flags` | `px4_msgs` | in: controller_server |
+| `/fmu/in/trajectory_setpoint`, `vehicle_command` (and `offboard_control_mode` with `px4.interface: offboard`) | `px4_msgs` | out: controller_server |
+| `/fmu/in/register_ext_component_request`, `arming_check_reply`, `setpoint_config`, ... | `px4_msgs` | the external mode's registration and arming checks (px4_ros2) |
 | `navigate_to_pose` | `nav2_msgs/NavigateToPose` | action: navigator |
 | `/goal_pose` | `geometry_msgs/PoseStamped` | in: navigator |
 | `/clicked_point` | `geometry_msgs/PointStamped` | in: navigator, a goal `clicked_point_offset` above the point |
 | `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | out: every server, once a second |
 
-All topic names are parameters (`topics.*`). The uXRCE-DDS bridge may add a `_vN` suffix to
-versioned PX4 messages. Check `ros2 topic list` and adjust them if so.
+All topic names are parameters (`topics.*`). The PX4 topics default to the right name for
+the bridge in use: uXRCE-DDS adds a `_vN` suffix to versioned PX4 messages, PX4's native
+Zenoh bridge does not.
 
 ## Frames
 

@@ -8,7 +8,9 @@
 #
 # Env overrides: PX4_DIR (default ~/PX4-Autopilot), PX4_GZ_WORLD (default walls; also any
 # world in ./worlds, e.g. obstacle_course),
-# HEADLESS=1 (no Gazebo GUI), plus any other PX4_* / PX4_GZ_* variable.
+# HEADLESS=1 (no Gazebo GUI), PX4_PARAMS (default ../config/px4/uav_nav_params.txt, "" for
+# none), plus any other PX4_* / PX4_GZ_* variable (PX4_PARAM_<NAME>=<value> sets a parameter
+# and wins over the file).
 # Needs ROS 2 sourced (vendored Gazebo libraries) and rmw_zenohd running. Arguments go to
 # the px4 binary: pass -d (no pxh shell) when stdin is not a terminal, e.g. under nohup,
 # or the shell prints its prompt in a loop.
@@ -35,6 +37,19 @@ ln -sfn "$MODEL_SRC" "$PX4_DIR/Tools/simulation/gz/models/$MODEL"
 for world in "$HERE"/worlds/*.sdf; do
   [ -e "$world" ] && ln -sfn "$world" "$PX4_DIR/Tools/simulation/gz/worlds/$(basename "$world")"
 done
+
+# The stack's PX4 parameters (the same file a real vehicle loads as /etc/extras.txt), passed
+# the SITL way: PX4_PARAM_<NAME> environment variables, which PX4's rcS applies at boot.
+PARAMS=${PX4_PARAMS-$HERE/../config/px4/uav_nav_params.txt}
+# SITL only: headless there is no ground station to lose (unless set by hand).
+export PX4_PARAM_NAV_DLL_ACT="${PX4_PARAM_NAV_DLL_ACT:-0}"
+if [ -n "$PARAMS" ]; then
+  while read -r cmd sub name value _; do
+    [ "$cmd" = param ] && [ "$sub" = set-default ] || continue
+    var="PX4_PARAM_$name"
+    [ -z "${!var+x}" ] && export "$var=$value"
+  done < "$PARAMS"
+fi
 
 cd "$BUILD/src/modules/simulation/gz_bridge"
 exec env \

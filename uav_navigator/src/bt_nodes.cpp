@@ -421,6 +421,13 @@ BT::NodeStatus FollowPath::update()
       // Degenerate intermediate segment: the controller hovers; plan again from there.
       RCLCPP_WARN(logger_, "Controller rejected the segment (%s): planning again", msg.c_str());
       setOutput("path_goal_id", static_cast<uint64_t>(0));
+    } else if (code == Action::Result::PILOT_OVERRIDE || code == Action::Result::FAILSAFE) {
+      // The pilot or PX4's failsafe flies the vehicle now: no recovery may command it, the
+      // navigation ends here (the navigator reads abort_navigation after the tick).
+      RCLCPP_WARN(logger_, "Controller stopped the path: %s", msg.c_str());
+      config().blackboard->rootBlackboard()->set<std::string>(
+        "abort_navigation", msg.empty() ? std::string("vehicle taken over") : msg);
+      return fail("controller: " + (msg.empty() ? std::string("vehicle taken over") : msg));
     } else {
       RCLCPP_WARN(logger_, "Controller stopped the path: %s", msg.c_str());
       return fail("controller: " + (msg.empty() ? std::string("path aborted") : msg));
@@ -485,6 +492,14 @@ BT::PortsList BehaviorAction<ActionT>::basePorts(const std::string & default_act
 template<typename ActionT>
 BT::NodeStatus BehaviorAction<ActionT>::onStart()
 {
+  // The pilot or PX4's failsafe flies the vehicle (FollowPath saw it in this tick): a
+  // recovery must not command it.
+  std::string taken_over;
+  if (config().blackboard->rootBlackboard()->get("abort_navigation", taken_over) &&
+    !taken_over.empty())
+  {
+    return fail(action_name_ + " not started: " + taken_over);
+  }
   if (!client_->action_server_is_ready()) {
     return fail(action_name_ + " is not available");
   }

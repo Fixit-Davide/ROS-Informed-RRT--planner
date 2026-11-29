@@ -131,6 +131,7 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
     blackboard_->set<int>("replans", 0);
     blackboard_->set<double>("max_altitude", 0.0);
     blackboard_->set<std::string>("error_msg", "");
+    blackboard_->set<std::string>("abort_navigation", "");
     tree_ = std::make_unique<BT::Tree>(factory_->createTreeFromFile(bt_xml_file_, blackboard_));
     if (groot_port_ > 0) {
       groot_ = std::make_unique<BT::Groot2Publisher>(*tree_, static_cast<unsigned>(groot_port_));
@@ -297,6 +298,7 @@ void Navigator::startNavigation(const Eigen::Vector3d & g)
   blackboard_->set<int>("replans", 0);
   // A goal above the usual volume raises its top to the goal; recoveries may raise it more.
   blackboard_->set<double>("max_altitude", g.z() > bounds_max_.z() ? g.z() : 0.0);
+  blackboard_->set<std::string>("abort_navigation", "");
   RCLCPP_INFO(get_logger(), "New goal: [%.2f, %.2f, %.2f]", g.x(), g.y(), g.z());
   if (!navigating_) {
     // Otherwise the running tree sees the new goal_id and switches to it, keeping the
@@ -350,6 +352,15 @@ void Navigator::tickTree()
     RCLCPP_ERROR(get_logger(), "Behavior tree error: %s", e.what());
     stopNavigation("behavior tree error");
     finishNavigation(false, kNavUnknown, std::string("behavior tree error: ") + e.what());
+    return;
+  }
+  // The pilot or PX4's failsafe took over (FollowPath saw it): no recovery, end it now.
+  const std::string taken_over = blackboard_->get<std::string>("abort_navigation");
+  if (!taken_over.empty()) {
+    blackboard_->set<std::string>("abort_navigation", "");
+    RCLCPP_WARN(get_logger(), "Navigation aborted: %s", taken_over.c_str());
+    stopNavigation("vehicle taken over");
+    finishNavigation(false, kNavUnknown, taken_over);
     return;
   }
   if (status == BT::NodeStatus::SUCCESS) {
