@@ -10,6 +10,7 @@ using namespace std::chrono_literals;
 using px4_msgs::msg::OffboardControlMode;
 using px4_msgs::msg::TrajectorySetpoint;
 using px4_msgs::msg::VehicleCommand;
+using px4_msgs::msg::VehicleCommandAck;
 using px4_msgs::msg::VehicleOdometry;
 using px4_msgs::msg::VehicleStatus;
 
@@ -23,6 +24,13 @@ Eigen::Vector3d toVec(const std::vector<double> & v, const std::string & name)
 {
   if (v.size() != 3) {throw std::invalid_argument(name + " must have 3 elements");}
   return {v[0], v[1], v[2]};
+}
+
+std::string join(const std::vector<std::string> & v)
+{
+  std::string out;
+  for (const auto & x : v) {out += (out.empty() ? "" : ", ") + x;}
+  return out;
 }
 
 }  // namespace
@@ -48,6 +56,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<int>("px4.target_component", 1);
   declare_parameter<std::string>("topics.vehicle_odometry", "/fmu/out/vehicle_odometry");
   declare_parameter<std::string>("topics.vehicle_status", "/fmu/out/vehicle_status");
+  declare_parameter<std::string>("topics.vehicle_command_ack", "/fmu/out/vehicle_command_ack");
   declare_parameter<std::string>("topics.offboard_control_mode", "/fmu/in/offboard_control_mode");
   declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
   declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
@@ -102,6 +111,7 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   t_offboard_ = get_parameter("topics.offboard_control_mode").as_string();
   t_setpoint_ = get_parameter("topics.trajectory_setpoint").as_string();
   t_command_ = get_parameter("topics.vehicle_command").as_string();
+  t_ack_ = get_parameter("topics.vehicle_command_ack").as_string();
   t_map_ = get_parameter("topics.map").as_string();
   t_map_updates_ = get_parameter("topics.map_updates").as_string();
   map_source_ = get_parameter("map_source").as_string();
@@ -167,6 +177,10 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
     t_odom_, px4_qos, [this](VehicleOdometry::SharedPtr m) {odometryCallback(m);});
   status_sub_ = create_subscription<VehicleStatus>(
     t_status_, px4_qos, [this](VehicleStatus::SharedPtr m) {statusCallback(m);});
+  // Acks come once per command: keep a few.
+  ack_sub_ = create_subscription<VehicleCommandAck>(
+    t_ack_, rclcpp::QoS(10).best_effort(), [this](VehicleCommandAck::SharedPtr m) {ackCallback(m);});
+  commands_.reset();
   map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
     *this, map_source_, t_map_, t_map_updates_,
     [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {mapCallback(std::move(m));});
@@ -203,6 +217,7 @@ ControllerServer::CallbackReturn ControllerServer::on_deactivate(const rclcpp_li
   obstacles_sub_.reset();
   status_sub_.reset();
   odom_sub_.reset();
+  ack_sub_.reset();
   offboard_pub_->on_deactivate();
   setpoint_pub_->on_deactivate();
   command_pub_->on_deactivate();
@@ -264,6 +279,25 @@ void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
   arming_state_ = msg->arming_state;
   status_received_ = true;
   last_status_time_ = now();
+}
+
+void ControllerServer::ackCallback(const VehicleCommandAck::SharedPtr msg)
+{
+  // Only answers to this server's own commands (PX4 answers everyone on the same topic).
+  if (msg->target_system != 1 || msg->target_component != 1) {return;}
+  if (commands_.acked(msg->command, msg->result, now().seconds())) {
+    const bool ok = msg->result == VehicleCommandAck::VEHICLE_CMD_RESULT_ACCEPTED ||
+      msg->result == VehicleCommandAck::VEHICLE_CMD_RESULT_IN_PROGRESS;
+    if (ok) {
+      RCLCPP_INFO(get_logger(), "PX4 accepted %s", commandName(msg->command).c_str());
+    } else {
+      RCLCPP_WARN(
+        get_logger(), "PX4 refused %s: %s%s", commandName(msg->command).c_str(),
+        ackResultName(msg->result).c_str(),
+        msg->command == VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM ?
+        " (pre-arm checks: see the PX4 console or QGroundControl)" : "");
+    }
+  }
 }
 
 void ControllerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map)
@@ -402,9 +436,7 @@ void ControllerServer::controlLoop()
       publishSetpoint(hold_position_, hold_yaw_);
       ++offboard_counter_;
       // PX4 only accepts OFFBOARD after it has received a setpoint stream for a while.
-      if (auto_arm_ && !pilot_override_ && offboard_counter_ >= 10 &&
-        offboard_counter_ % 20 == 10)
-      {
+      if (auto_arm_ && !pilot_override_ && status_received_ && offboard_counter_ >= 10) {
         engageOffboardAndArm();
       }
       if (!auto_arm_ || pilot_override_) {
@@ -690,6 +722,8 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
     stat.summary(DiagnosticStatus::WARN, "no vehicle status on " + t_status_);
   } else if (pilot_override_) {
     stat.summary(DiagnosticStatus::WARN, "pilot override: not commanding until disarmed");
+  } else if (!airborne && !commands_.refusals().empty()) {
+    stat.summary(DiagnosticStatus::WARN, "PX4 refused " + join(commands_.refusals()));
   } else if (state_ == State::FOLLOW_PATH && !last_map_time_) {
     stat.summary(DiagnosticStatus::WARN, "following a path without a map");
   } else if (state_ == State::FOLLOW_PATH && map_age > map_timeout_) {
@@ -702,6 +736,7 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
 
   stat.add("state", state);
   stat.add("offboard", isOffboard() ? "true" : "false");
+  if (!commands_.refusals().empty()) {stat.add("command refusals", join(commands_.refusals()));}
   stat.add("armed", isArmed() ? "true" : "false");
   stat.add("path follower", follower_type_);
   stat.addf("odometry age [s]", "%.3f", odom_age);
@@ -844,13 +879,23 @@ void ControllerServer::publishVehicleCommand(uint32_t command, float p1, float p
 
 void ControllerServer::engageOffboardAndArm()
 {
+  // One command at a time, each only when its retry is due: PX4's refusal (with the
+  // reason in the log) makes the next try wait longer.
+  const double t = now().seconds();
   if (!isOffboard()) {
-    // param1 = 1 (custom mode), param2 = 6 (PX4_CUSTOM_MAIN_MODE_OFFBOARD)
-    publishVehicleCommand(VehicleCommand::VEHICLE_CMD_DO_SET_MODE, 1.f, 6.f);
-    RCLCPP_INFO(get_logger(), "Requesting OFFBOARD mode");
+    const uint32_t cmd = VehicleCommand::VEHICLE_CMD_DO_SET_MODE;
+    if (commands_.due(cmd, t)) {
+      // param1 = 1 (custom mode), param2 = 6 (PX4_CUSTOM_MAIN_MODE_OFFBOARD)
+      publishVehicleCommand(cmd, 1.f, 6.f);
+      commands_.sent(cmd, t);
+      RCLCPP_INFO(get_logger(), "Requesting OFFBOARD mode");
+    }
+    return;  // arm once in OFFBOARD: PX4 runs its arming checks for the mode then
   }
-  if (!isArmed()) {
-    publishVehicleCommand(VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.f);
+  const uint32_t cmd = VehicleCommand::VEHICLE_CMD_COMPONENT_ARM_DISARM;
+  if (!isArmed() && commands_.due(cmd, t)) {
+    publishVehicleCommand(cmd, 1.f);
+    commands_.sent(cmd, t);
     RCLCPP_INFO(get_logger(), "Requesting ARM");
   }
 }

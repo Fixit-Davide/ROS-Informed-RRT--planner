@@ -7,6 +7,9 @@
 // vehicle itself (braking does not help then) makes it rise out of the way: the dodge.
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
+//
+// The server reads PX4's answers to its commands: a refused mode change or arm is logged
+// with the reason, once, and tried again after a growing wait.
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 #define UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 
@@ -28,10 +31,12 @@
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
+#include <px4_msgs/msg/vehicle_command_ack.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 
 #include "uav_controller_server/px4_frames.hpp"
+#include "uav_controller_server/px4_link.hpp"
 #include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/collision_world.hpp"
 #include "uav_nav_core/dynamic_obstacles.hpp"
@@ -67,6 +72,7 @@ private:
   // ---- callbacks (all on this node's executor thread: no locking needed) ----
   void odometryCallback(const px4_msgs::msg::VehicleOdometry::SharedPtr msg);
   void statusCallback(const px4_msgs::msg::VehicleStatus::SharedPtr msg);
+  void ackCallback(const px4_msgs::msg::VehicleCommandAck::SharedPtr msg);
   void mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map);
   void controlLoop();
   void blockCheck();
@@ -102,6 +108,7 @@ private:
     const std::optional<Eigen::Vector3d> & vel_world = std::nullopt,
     const std::optional<Eigen::Vector3d> & acc_world = std::nullopt);
   void publishVehicleCommand(uint32_t command, float p1 = 0.f, float p2 = 0.f);
+  // Switch to OFFBOARD and arm, each command when its retry is due.
   void engageOffboardAndArm();
   bool isOffboard() const;
   bool isArmed() const;
@@ -122,6 +129,7 @@ private:
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
+  std::string t_ack_;
   std::string t_map_updates_, map_source_;
   double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
   std::string obstacles_topic_;  // dynamic_obstacles.topic (empty: off)
@@ -133,6 +141,7 @@ private:
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleCommandAck>::SharedPtr ack_sub_;
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   std::unique_ptr<uav_nav_core::DynamicObstacleSubscription> obstacles_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
@@ -165,6 +174,7 @@ private:
   Eigen::Vector3d position_{Eigen::Vector3d::Zero()};
   double yaw_{0.0};
   uint8_t nav_state_{0}, arming_state_{0};
+  CommandRetry commands_;
   Eigen::Vector3d hold_position_{Eigen::Vector3d::Zero()};
   double hold_yaw_{0.0};
   int offboard_counter_{0};
