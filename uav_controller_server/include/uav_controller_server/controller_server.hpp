@@ -2,6 +2,9 @@
 // rate_hz (hold, takeoff, hover, path following), serves the follow_path action and the
 // get_replan_start service, and checks the path ahead against the zero-copy map from the map
 // server, braking before a newly blocked section and reporting it in the action feedback.
+// Moving objects from the perception node (dynamic_obstacles.topic) count as blocks too, as
+// boxes swept along their velocity over dynamic_obstacles.prediction_time. One coming at the
+// vehicle itself (braking does not help then) makes it rise out of the way: the dodge.
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
@@ -31,6 +34,7 @@
 #include "uav_controller_server/px4_frames.hpp"
 #include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/dynamic_obstacles.hpp"
 #include "uav_nav_core/path_follower.hpp"
 #include "uav_nav_core/voxel_map.hpp"
 #include "uav_nav_core/voxel_map_update.hpp"
@@ -89,6 +93,10 @@ private:
 
   // ---- PX4 ----
   void publishOffboardControlMode();
+  // Dodge: a moving object predicted to reach the vehicle within dodge.horizon lifts the
+  // commanded position over it (through free space, below bounds.ceiling); back down once
+  // nothing has come at it for dodge.hold_time.
+  void updateDodge(const rclcpp::Time & t, double dt);
   void publishSetpoint(
     const Eigen::Vector3d & pos_world, double yaw_world,
     const std::optional<Eigen::Vector3d> & vel_world = std::nullopt,
@@ -115,11 +123,17 @@ private:
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
   std::string t_map_updates_, map_source_;
   double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
+  std::string obstacles_topic_;  // dynamic_obstacles.topic (empty: off)
+  double obstacles_timeout_{0.5}, prediction_time_{2.0}, obstacle_margin_{0.1};
+  bool dodge_enabled_{true};
+  double dodge_ceiling_{0.0}, dodge_horizon_{1.5}, dodge_margin_{0.3};
+  double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
+  std::unique_ptr<uav_nav_core::DynamicObstacleSubscription> obstacles_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::TrajectorySetpoint>::SharedPtr setpoint_pub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::VehicleCommand>::SharedPtr command_pub_;
@@ -138,7 +152,11 @@ private:
   uav_nav_core::PathFollower::Ptr follower_;
 
   // ---- map ----
-  std::shared_ptr<const uav_nav_core::CollisionWorld> world_;  // robot box: path checks
+  std::shared_ptr<const uav_nav_core::OccupancySnapshot> map_;  // latest snapshot
+  size_t blocks_by_moving_objects_{0};
+  double dodge_offset_{0.0};               // [m] added to the commanded altitude
+  std::optional<rclcpp::Time> last_threat_;
+  size_t dodges_{0};
 
   // ---- vehicle state ----
   uint8_t state_{State::WAIT_FOR_ODOM};
