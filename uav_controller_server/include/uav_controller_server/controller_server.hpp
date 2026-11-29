@@ -8,8 +8,9 @@
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
 //
-// The server reads PX4's answers to its commands: a refused mode change or arm is logged
-// with the reason, once, and tried again after a growing wait.
+// The server reads PX4's answers to its commands, and its battery, estimator, land detector
+// and failsafe state: it does not arm a vehicle that is not fit to fly, and ends the path
+// with the reason when PX4's failsafe takes over.
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 #define UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 
@@ -28,10 +29,14 @@
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <std_srvs/srv/empty.hpp>
 
+#include <px4_msgs/msg/battery_status.hpp>
+#include <px4_msgs/msg/failsafe_flags.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
 #include <px4_msgs/msg/vehicle_command.hpp>
 #include <px4_msgs/msg/vehicle_command_ack.hpp>
+#include <px4_msgs/msg/vehicle_land_detected.hpp>
+#include <px4_msgs/msg/vehicle_local_position.hpp>
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 
@@ -73,6 +78,7 @@ private:
   void odometryCallback(const px4_msgs::msg::VehicleOdometry::SharedPtr msg);
   void statusCallback(const px4_msgs::msg::VehicleStatus::SharedPtr msg);
   void ackCallback(const px4_msgs::msg::VehicleCommandAck::SharedPtr msg);
+  void subscribeHealth(const rclcpp::QoS & qos);
   void mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map);
   void controlLoop();
   void blockCheck();
@@ -112,6 +118,16 @@ private:
   void engageOffboardAndArm();
   bool isOffboard() const;
   bool isArmed() const;
+  bool airborneByLandDetector() const;
+  // Why PX4's failsafe took over: the failsafe flags that were not set in normal flight,
+  // the battery level and the estimator.
+  std::vector<std::string> takeoverReasons() const;
+  // Ends the path with FAILSAFE and the reasons, once they are known or the time is up.
+  // now: without waiting any longer for the reason.
+  void reportFailsafe(const rclcpp::Time & t, bool now = false);
+  static constexpr double kFailsafeReportTime = 1.0;  // [s]
+  // Ends the path and hovers when PX4 has no valid position estimate any more.
+  void checkNavigationHealth();
   // timestamp of messages to PX4: 0 lets PX4 stamp them on arrival (its clock is not ROS's).
   uint64_t px4Timestamp() const {return 0;}
   void requestMapReset();
@@ -129,7 +145,9 @@ private:
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
-  std::string t_ack_;
+  std::string t_ack_, t_battery_, t_land_, t_local_position_, t_failsafe_flags_;
+  float min_battery_to_fly_{0.3f};
+  uint8_t refuse_battery_warning_{1};  // BatteryStatus::WARNING_LOW
   std::string t_map_updates_, map_source_;
   double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
   std::string obstacles_topic_;  // dynamic_obstacles.topic (empty: off)
@@ -142,6 +160,10 @@ private:
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleStatus>::SharedPtr status_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleCommandAck>::SharedPtr ack_sub_;
+  rclcpp::Subscription<px4_msgs::msg::BatteryStatus>::SharedPtr battery_sub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_sub_;
+  rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_sub_;
+  rclcpp::Subscription<px4_msgs::msg::FailsafeFlags>::SharedPtr failsafe_sub_;
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   std::unique_ptr<uav_nav_core::DynamicObstacleSubscription> obstacles_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
@@ -174,7 +196,13 @@ private:
   Eigen::Vector3d position_{Eigen::Vector3d::Zero()};
   double yaw_{0.0};
   uint8_t nav_state_{0}, arming_state_{0};
+  VehicleHealth health_;
   CommandRetry commands_;
+  std::optional<std::string> not_ready_;     // why the vehicle should not take off now
+  std::optional<std::string> last_takeover_;  // why PX4 or the pilot last took over
+  uint16_t last_takeover_code_{0};            // FollowPath FAILSAFE or PILOT_OVERRIDE
+  std::vector<std::string> normal_flags_;     // failsafe flags set before the flight
+  std::optional<rclcpp::Time> failsafe_report_deadline_;  // PX4 took over, reason pending
   Eigen::Vector3d hold_position_{Eigen::Vector3d::Zero()};
   double hold_yaw_{0.0};
   int offboard_counter_{0};

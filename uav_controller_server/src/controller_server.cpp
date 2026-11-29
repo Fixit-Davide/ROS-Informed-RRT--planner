@@ -7,10 +7,14 @@
 #include <stdexcept>
 
 using namespace std::chrono_literals;
+using px4_msgs::msg::BatteryStatus;
+using px4_msgs::msg::FailsafeFlags;
 using px4_msgs::msg::OffboardControlMode;
 using px4_msgs::msg::TrajectorySetpoint;
 using px4_msgs::msg::VehicleCommand;
 using px4_msgs::msg::VehicleCommandAck;
+using px4_msgs::msg::VehicleLandDetected;
+using px4_msgs::msg::VehicleLocalPosition;
 using px4_msgs::msg::VehicleOdometry;
 using px4_msgs::msg::VehicleStatus;
 
@@ -24,6 +28,31 @@ Eigen::Vector3d toVec(const std::vector<double> & v, const std::string & name)
 {
   if (v.size() != 3) {throw std::invalid_argument(name + " must have 3 elements");}
   return {v[0], v[1], v[2]};
+}
+
+// The failsafe flags that are set, by name.
+std::vector<std::string> failsafeReasons(const FailsafeFlags & f)
+{
+  std::vector<std::string> out;
+  const auto add = [&out](bool set, const char * name) {if (set) {out.emplace_back(name);}};
+  add(f.local_position_invalid, "local position invalid");
+  add(f.local_altitude_invalid, "local altitude invalid");
+  add(f.local_velocity_invalid, "local velocity invalid");
+  add(f.attitude_invalid, "attitude invalid");
+  add(f.offboard_control_signal_lost, "offboard signal lost");
+  add(f.manual_control_signal_lost, "RC lost");
+  add(f.gcs_connection_lost, "GCS connection lost");
+  add(f.battery_warning >= BatteryStatus::WARNING_LOW &&
+    f.battery_warning != BatteryStatus::WARNING_CHARGING, "battery low");
+  add(f.battery_low_remaining_time, "battery: low remaining flight time");
+  add(f.battery_unhealthy, "battery unhealthy");
+  add(f.gf_emer_breach || f.gf_cont_breach, "geofence breached");
+  add(f.fd_critical_failure, "critical failure");
+  add(f.fd_motor_failure, "motor failure");
+  add(f.wind_limit_exceeded, "wind limit exceeded");
+  add(f.flight_time_limit_exceeded, "flight time limit exceeded");
+  add(f.position_accuracy_low, "position accuracy low");
+  return out;
 }
 
 std::string join(const std::vector<std::string> & v)
@@ -54,9 +83,17 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("map_reset_service", "/map_server/reset_map");
   declare_parameter<int>("px4.target_system", 1);
   declare_parameter<int>("px4.target_component", 1);
+  // Not arming (auto_arm) with less battery than this, or
+  // at this BatteryStatus warning or worse (1 low, 2 critical, 3 emergency).
+  declare_parameter<double>("safety.min_battery_to_fly", 0.3);
+  declare_parameter<int>("safety.refuse_battery_warning", BatteryStatus::WARNING_LOW);
   declare_parameter<std::string>("topics.vehicle_odometry", "/fmu/out/vehicle_odometry");
   declare_parameter<std::string>("topics.vehicle_status", "/fmu/out/vehicle_status");
   declare_parameter<std::string>("topics.vehicle_command_ack", "/fmu/out/vehicle_command_ack");
+  declare_parameter<std::string>("topics.battery_status", "/fmu/out/battery_status");
+  declare_parameter<std::string>("topics.vehicle_land_detected", "/fmu/out/vehicle_land_detected");
+  declare_parameter<std::string>("topics.vehicle_local_position", "/fmu/out/vehicle_local_position");
+  declare_parameter<std::string>("topics.failsafe_flags", "/fmu/out/failsafe_flags");
   declare_parameter<std::string>("topics.offboard_control_mode", "/fmu/in/offboard_control_mode");
   declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
   declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
@@ -112,6 +149,13 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   t_setpoint_ = get_parameter("topics.trajectory_setpoint").as_string();
   t_command_ = get_parameter("topics.vehicle_command").as_string();
   t_ack_ = get_parameter("topics.vehicle_command_ack").as_string();
+  t_battery_ = get_parameter("topics.battery_status").as_string();
+  t_land_ = get_parameter("topics.vehicle_land_detected").as_string();
+  t_local_position_ = get_parameter("topics.vehicle_local_position").as_string();
+  t_failsafe_flags_ = get_parameter("topics.failsafe_flags").as_string();
+  min_battery_to_fly_ = static_cast<float>(get_parameter("safety.min_battery_to_fly").as_double());
+  refuse_battery_warning_ = static_cast<uint8_t>(
+    std::clamp<int64_t>(get_parameter("safety.refuse_battery_warning").as_int(), 0, 255));
   t_map_ = get_parameter("topics.map").as_string();
   t_map_updates_ = get_parameter("topics.map_updates").as_string();
   map_source_ = get_parameter("map_source").as_string();
@@ -180,6 +224,7 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
   // Acks come once per command: keep a few.
   ack_sub_ = create_subscription<VehicleCommandAck>(
     t_ack_, rclcpp::QoS(10).best_effort(), [this](VehicleCommandAck::SharedPtr m) {ackCallback(m);});
+  subscribeHealth(px4_qos);
   commands_.reset();
   map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
     *this, map_source_, t_map_, t_map_updates_,
@@ -218,6 +263,10 @@ ControllerServer::CallbackReturn ControllerServer::on_deactivate(const rclcpp_li
   status_sub_.reset();
   odom_sub_.reset();
   ack_sub_.reset();
+  battery_sub_.reset();
+  land_sub_.reset();
+  local_position_sub_.reset();
+  failsafe_sub_.reset();
   offboard_pub_->on_deactivate();
   setpoint_pub_->on_deactivate();
   command_pub_->on_deactivate();
@@ -277,6 +326,7 @@ void ControllerServer::statusCallback(const VehicleStatus::SharedPtr msg)
 {
   nav_state_ = msg->nav_state;
   arming_state_ = msg->arming_state;
+  health_.failsafe = msg->failsafe;
   status_received_ = true;
   last_status_time_ = now();
 }
@@ -300,6 +350,41 @@ void ControllerServer::ackCallback(const VehicleCommandAck::SharedPtr msg)
   }
 }
 
+void ControllerServer::subscribeHealth(const rclcpp::QoS & qos)
+{
+  battery_sub_ = create_subscription<BatteryStatus>(
+    t_battery_, qos, [this](BatteryStatus::SharedPtr m) {
+      if (!m->connected) {return;}
+      health_.battery_received = true;
+      health_.battery_remaining = m->remaining;
+      health_.battery_warning = m->warning;
+    });
+  land_sub_ = create_subscription<VehicleLandDetected>(
+    t_land_, qos, [this](VehicleLandDetected::SharedPtr m) {
+      health_.land_received = true;
+      health_.landed = m->landed;
+    });
+  local_position_sub_ = create_subscription<VehicleLocalPosition>(
+    t_local_position_, qos, [this](VehicleLocalPosition::SharedPtr m) {
+      health_.position_received = true;
+      health_.xy_valid = m->xy_valid;
+      health_.z_valid = m->z_valid;
+      health_.v_xy_valid = m->v_xy_valid;
+      health_.v_z_valid = m->v_z_valid;
+    });
+  failsafe_sub_ = create_subscription<FailsafeFlags>(
+    t_failsafe_flags_, qos, [this](FailsafeFlags::SharedPtr m) {
+      health_.failsafe_reasons = failsafeReasons(*m);
+      // Flags already set before the controller flies (no RC or GCS in SITL, the OFFBOARD
+      // signal outside OFFBOARD) are not what makes PX4 take over later: kept to tell the
+      // new ones apart. Taken before the flight only: in flight a flags message may come
+      // just before the vehicle_status that reports the failsafe it set.
+      if (!health_.failsafe && (state_ == State::PRE_OFFBOARD || state_ == State::TAKEOFF)) {
+        normal_flags_ = health_.failsafe_reasons;
+      }
+    });
+}
+
 void ControllerServer::mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map)
 {
   if (map && map->snapshot) {
@@ -317,8 +402,19 @@ void ControllerServer::acceptPath(const std::shared_ptr<GoalHandle> & gh)
       r->error_msg = msg;
       gh->abort(r);
     };
+  // PX4 took over a moment ago and the reason is still pending: end that path now.
+  if (failsafe_report_deadline_) {reportFailsafe(now(), true);}
   if (state_ != State::HOVER && state_ != State::FOLLOW_PATH) {
-    reject(FollowPath::Result::NOT_AIRBORNE, "vehicle is not hovering or following a path");
+    // While the pilot or PX4 flies it, say so: the navigator ends the navigation then.
+    if (pilot_override_ && last_takeover_) {
+      reject(last_takeover_code_, *last_takeover_);
+    } else {
+      reject(FollowPath::Result::NOT_AIRBORNE, "vehicle is not hovering or following a path");
+    }
+    return;
+  }
+  if (const auto why = cannotNavigate(health_)) {
+    reject(FollowPath::Result::VEHICLE_NOT_READY, *why);
     return;
   }
   if (!goal->path.header.frame_id.empty() && goal->path.header.frame_id != map_frame_) {
@@ -392,12 +488,22 @@ void ControllerServer::controlLoop()
   const double dt = last_tick_ ? std::clamp((t_now - *last_tick_).seconds(), 0.0, 0.2) : 0.0;
   last_tick_ = t_now;
 
-  // Pilot took over (mode switch / disarm): stop commanding the path.
+  // The pilot (mode switch, disarm) or PX4's failsafe took over: stop commanding the path.
   if (status_received_ && state_ != State::WAIT_FOR_ODOM &&
     state_ != State::PRE_OFFBOARD && (!isOffboard() || !isArmed()))
   {
-    RCLCPP_WARN(get_logger(), "Vehicle left offboard mode or disarmed: path aborted");
-    finishGoal(false, FollowPath::Result::PILOT_OVERRIDE, "vehicle left OFFBOARD or disarmed");
+    if (health_.failsafe) {
+      // PX4 flies the vehicle now. The failsafe flags naming the cause may come a moment
+      // after the mode change: the path ends with them, within failsafe_report_time.
+      failsafe_report_deadline_ = t_now + rclcpp::Duration::from_seconds(kFailsafeReportTime);
+      reportFailsafe(t_now);
+    } else {
+      const std::string why = "vehicle left OFFBOARD or disarmed";
+      RCLCPP_WARN(get_logger(), "%s: path aborted", why.c_str());
+      finishGoal(false, FollowPath::Result::PILOT_OVERRIDE, why);
+      last_takeover_ = why;
+      last_takeover_code_ = FollowPath::Result::PILOT_OVERRIDE;
+    }
     clearPath();
     hold_position_ = position_;
     hold_yaw_ = yaw_;
@@ -407,6 +513,8 @@ void ControllerServer::controlLoop()
     state_ = State::PRE_OFFBOARD;
   }
   if (pilot_override_ && status_received_ && !isArmed()) {pilot_override_ = false;}
+
+  if (failsafe_report_deadline_) {reportFailsafe(t_now);}
 
   // A canceled goal: brake along the path, then hover (followTrajectory ends the goal).
   if (goal_ && goal_->is_canceling() && !stop_and_hover_) {
@@ -421,6 +529,9 @@ void ControllerServer::controlLoop()
   }
 
   publishOffboardControlMode();  // must be streamed continuously (> 2 Hz)
+  checkNavigationHealth();
+  // Whether a flight may start (auto_arm).
+  not_ready_ = notReadyToFly(health_, min_battery_to_fly_, refuse_battery_warning_);
   updateDodge(t_now, dt);
 
   switch (state_) {
@@ -437,7 +548,12 @@ void ControllerServer::controlLoop()
       ++offboard_counter_;
       // PX4 only accepts OFFBOARD after it has received a setpoint stream for a while.
       if (auto_arm_ && !pilot_override_ && status_received_ && offboard_counter_ >= 10) {
-        engageOffboardAndArm();
+        if (not_ready_ && !isArmed()) {
+          RCLCPP_WARN_THROTTLE(
+            get_logger(), *get_clock(), 5000, "Not arming: %s", not_ready_->c_str());
+        } else {
+          engageOffboardAndArm();
+        }
       }
       if (!auto_arm_ || pilot_override_) {
         RCLCPP_INFO_THROTTLE(
@@ -445,8 +561,9 @@ void ControllerServer::controlLoop()
           "Streaming setpoints: switch to OFFBOARD and arm from the RC/GCS (or set auto_arm)");
       }
       if (status_received_ && isOffboard() && isArmed()) {
+        last_takeover_.reset();
         if (reset_map_on_takeoff_) {requestMapReset();}
-        if (position_.z() > min_altitude_) {
+        if (airborneByLandDetector()) {
           RCLCPP_INFO(get_logger(), "Already airborne, skipping takeoff");
           enterHover(position_);
         } else {
@@ -720,8 +837,16 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
       "odometry is %.2f s old", odom_age);
   } else if (!last_status_time_ || status_age > status_timeout_) {
     stat.summary(DiagnosticStatus::WARN, "no vehicle status on " + t_status_);
+  } else if (airborne && health_.failsafe) {
+    stat.summary(DiagnosticStatus::ERROR, "PX4 failsafe: " + join(takeoverReasons()));
+  } else if (airborne && cannotNavigate(health_)) {
+    stat.summary(DiagnosticStatus::ERROR, "PX4 has " + *cannotNavigate(health_));
   } else if (pilot_override_) {
-    stat.summary(DiagnosticStatus::WARN, "pilot override: not commanding until disarmed");
+    stat.summary(
+      DiagnosticStatus::WARN, "not commanding until disarmed: " +
+      (last_takeover_ ? *last_takeover_ : std::string("pilot override")));
+  } else if (!airborne && not_ready_) {
+    stat.summary(DiagnosticStatus::WARN, "not ready to fly: " + *not_ready_);
   } else if (!airborne && !commands_.refusals().empty()) {
     stat.summary(DiagnosticStatus::WARN, "PX4 refused " + join(commands_.refusals()));
   } else if (state_ == State::FOLLOW_PATH && !last_map_time_) {
@@ -736,7 +861,17 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
 
   stat.add("state", state);
   stat.add("offboard", isOffboard() ? "true" : "false");
+  if (health_.battery_received) {
+    stat.addf("battery remaining", "%.0f %%", 100.0 * health_.battery_remaining);
+    stat.addf("battery warning", "%u", health_.battery_warning);
+  }
+  if (health_.land_received) {stat.add("landed", health_.landed ? "true" : "false");}
+  stat.add("PX4 failsafe", health_.failsafe ? "true" : "false");
+  if (!health_.failsafe_reasons.empty()) {stat.add("failsafe flags", join(health_.failsafe_reasons));}
+  if (const auto why = cannotNavigate(health_)) {stat.add("estimator", *why);}
+  if (not_ready_) {stat.add("not ready to fly", *not_ready_);}
   if (!commands_.refusals().empty()) {stat.add("command refusals", join(commands_.refusals()));}
+  if (last_takeover_) {stat.add("last takeover", *last_takeover_);}
   stat.add("armed", isArmed() ? "true" : "false");
   stat.add("path follower", follower_type_);
   stat.addf("odometry age [s]", "%.3f", odom_age);
@@ -770,6 +905,76 @@ bool ControllerServer::isOffboard() const
 bool ControllerServer::isArmed() const
 {
   return arming_state_ == VehicleStatus::ARMING_STATE_ARMED;
+}
+
+void ControllerServer::reportFailsafe(const rclcpp::Time & t, bool now)
+{
+  const auto reasons = takeoverReasons();
+  if (reasons.empty() && !now && t < *failsafe_report_deadline_) {return;}  // flags may follow
+  failsafe_report_deadline_.reset();
+  std::string why;
+  if (!reasons.empty()) {
+    why = "PX4 failsafe: " + join(reasons);
+  } else {
+    // Not every trigger has a flag (PX4's distance-aware return, for one): give the battery
+    // level for context, without calling it the cause.
+    why = "PX4 failsafe, no failsafe flag set";
+    if (health_.battery_received && health_.battery_remaining >= 0.f) {
+      why += " (battery at " +
+        std::to_string(static_cast<int>(100.f * health_.battery_remaining + 0.5f)) + " %)";
+    }
+    why += ": see the PX4 console or QGroundControl";
+  }
+  RCLCPP_ERROR(get_logger(), "%s took over: path aborted", why.c_str());
+  finishGoal(false, FollowPath::Result::FAILSAFE, why);
+  last_takeover_ = why;
+  last_takeover_code_ = FollowPath::Result::FAILSAFE;
+}
+
+std::vector<std::string> ControllerServer::takeoverReasons() const
+{
+  // The failsafe flags set now that were not while flying normally, and what this server
+  // sees itself (FailsafeFlags may arrive after the mode change it caused).
+  std::vector<std::string> out;
+  for (const auto & f : health_.failsafe_reasons) {
+    if (std::find(normal_flags_.begin(), normal_flags_.end(), f) == normal_flags_.end()) {
+      out.push_back(f);
+    }
+  }
+  const auto add = [&out](const std::string & r) {
+      if (std::find(out.begin(), out.end(), r) == out.end()) {out.push_back(r);}
+    };
+  if (health_.battery_received && health_.battery_warning >= BatteryStatus::WARNING_LOW &&
+    health_.battery_warning != BatteryStatus::WARNING_CHARGING)
+  {
+    static const char * kLevels[] = {"", "low", "critical", "emergency", "failed"};
+    add(std::string("battery ") +
+      (health_.battery_warning <= 4 ? kLevels[health_.battery_warning] : "unhealthy") +
+      " (" + std::to_string(static_cast<int>(100.f * health_.battery_remaining + 0.5f)) + " %)");
+  }
+  if (const auto why = cannotNavigate(health_)) {add(*why);}
+  return out;
+}
+
+bool ControllerServer::airborneByLandDetector() const
+{
+  // PX4's land detector when it reports, the altitude otherwise.
+  if (health_.land_received) {return !health_.landed;}
+  return position_.z() > min_altitude_;
+}
+
+void ControllerServer::checkNavigationHealth()
+{
+  const bool flying = state_ == State::HOVER || state_ == State::FOLLOW_PATH;
+  if (!flying) {return;}
+  const auto why = cannotNavigate(health_);
+  if (!why) {return;}
+  // Without a position estimate the path cannot be flown; PX4's failsafe takes over too.
+  if (goal_ || following()) {
+    RCLCPP_ERROR(get_logger(), "PX4 has %s: path aborted, holding", why->c_str());
+    finishGoal(false, FollowPath::Result::VEHICLE_NOT_READY, *why);
+    enterHover(position_);
+  }
 }
 
 void ControllerServer::publishOffboardControlMode()
