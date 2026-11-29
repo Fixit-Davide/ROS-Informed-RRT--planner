@@ -138,6 +138,11 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dodge.climb_rate", 1.0);
   declare_parameter<double>("dodge.descent_rate", 0.4);
   declare_parameter<double>("dodge.hold_time", 1.0);
+  declare_parameter<bool>("escape.enabled", true);
+  declare_parameter<double>("escape.max_distance", 2.0);  // [m] farthest way out tried
+  declare_parameter<double>("escape.margin", 0.3);        // [m] beyond the first free point
+  // [m] per side around the robot box: the escape starts when something comes this close
+  declare_parameter<double>("escape.trigger_margin", 0.15);
 }
 
 // ============================================================================
@@ -211,6 +216,10 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   dodge_climb_rate_ = get_parameter("dodge.climb_rate").as_double();
   dodge_descent_rate_ = get_parameter("dodge.descent_rate").as_double();
   dodge_hold_time_ = get_parameter("dodge.hold_time").as_double();
+  escape_enabled_ = get_parameter("escape.enabled").as_bool();
+  escape_max_distance_ = get_parameter("escape.max_distance").as_double();
+  escape_margin_ = get_parameter("escape.margin").as_double();
+  escape_trigger_margin_ = std::max(0.0, get_parameter("escape.trigger_margin").as_double());
   if (!(control_rate_ > 2.0) || !(block_check_rate_ > 0.0)) {
     RCLCPP_ERROR(get_logger(), "rate_hz must be > 2 (PX4 offboard) and block_check_rate_hz > 0");
     return CallbackReturn::FAILURE;
@@ -650,6 +659,7 @@ void ControllerServer::controlLoop()
       break;
 
     case State::HOVER:
+      escapeIfOccupied();
       publishSetpoint(hold_position_, hold_yaw_);
       break;
 
@@ -955,6 +965,7 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
     stat.addf("moving objects now", "%zu", obstacles_sub_->latest(t, obstacles_timeout_).size());
     stat.addf("blocks by moving objects (total)", "%zu", blocks_by_moving_objects_);
     stat.addf("dodges (total)", "%zu", dodges_);
+  stat.addf("escapes (total)", "%zu", escapes_);
     stat.addf("dodge height now [m]", "%.2f", dodge_offset_);
   }
   stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
@@ -1073,6 +1084,31 @@ void ControllerServer::publishOffboardControlMode()
   msg.body_rate = false;
   msg.timestamp = px4Timestamp();
   offboard_pub_->publish(msg);
+}
+
+void ControllerServer::escapeIfOccupied()
+{
+  // A dodge is already moving the vehicle out of a moving object's way.
+  if (!escape_enabled_ || !map_ || dodge_offset_ > 0.05) {return;}
+  // The robot box grown by the trigger margin: react before the object touches the vehicle.
+  const uav_nav_core::CollisionWorld world(
+    map_, robot_size_ + Eigen::Vector3d::Constant(2.0 * escape_trigger_margin_));
+  if (world.isFree(hold_position_)) {return;}
+  const double top = dodge_ceiling_ > 0.0 ? dodge_ceiling_ : hold_position_.z() + escape_max_distance_;
+  const auto out = uav_nav_core::findWayOut(
+    world, hold_position_, escape_max_distance_, escape_margin_, min_altitude_, top);
+  if (!out) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000,
+      "Something is in the vehicle's space and no way out within %.1f m", escape_max_distance_);
+    return;
+  }
+  ++escapes_;
+  RCLCPP_WARN(
+    get_logger(), "Something came into the vehicle's space: moving %.1f m %s out of it",
+    out->distance, out->up ? "up" : "aside");
+  hold_position_ = out->position;
+  publishState(true);
 }
 
 void ControllerServer::updateDodge(const rclcpp::Time & t, double dt)
