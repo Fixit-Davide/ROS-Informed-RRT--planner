@@ -249,6 +249,7 @@ protected:
       const std::shared_ptr<const NavigateToPose::Feedback> fb) {recoveries_ = fb->number_of_recoveries;};
     o.result_callback = [this](const rclcpp_action::ClientGoalHandle<NavigateToPose>::WrappedResult & r) {
         nav_results_.push_back(r.code);
+        nav_messages_.push_back(r.result ? r.result->error_msg : std::string());
       };
     const size_t n = nav_goals_.size();
     nav_client_->async_send_goal(g, o);
@@ -273,6 +274,7 @@ protected:
   rclcpp_action::Client<NavigateToPose>::SharedPtr nav_client_;
   std::vector<rclcpp_action::ClientGoalHandle<NavigateToPose>::SharedPtr> nav_goals_;
   std::vector<rclcpp_action::ResultCode> nav_results_;
+  std::vector<std::string> nav_messages_;
   int recoveries_{0};
 };
 
@@ -555,6 +557,30 @@ TEST_F(NavigatorRecoveryTree, CancelDuringARecoveryCancelsIt)
   fake_->waits[0]->canceled(std::make_shared<Wait::Result>());
   ASSERT_TRUE(waitResults(1));
   EXPECT_EQ(nav_results_[0], rclcpp_action::ResultCode::CANCELED);
+}
+
+TEST_F(NavigatorRecoveryTree, PX4TakeoverEndsTheNavigationWithoutRecoveries)
+{
+  // PX4's failsafe took over: no wait, climb or back up may command the vehicle now.
+  navigate(8.0, 0.0);
+  ASSERT_TRUE(waitPlans(1));
+  fake_->answerPlan(0, true);
+  ASSERT_TRUE(waitFollows(1));
+  auto r = std::make_shared<FollowPath::Result>();
+  r->error_code = FollowPath::Result::FAILSAFE;
+  r->error_msg = "PX4 failsafe: battery critical (7 %)";
+  fake_->follows[0]->abort(r);
+  ASSERT_TRUE(waitResults(1));
+  EXPECT_EQ(nav_results_[0], rclcpp_action::ResultCode::ABORTED);
+  EXPECT_EQ(nav_messages_[0], "PX4 failsafe: battery critical (7 %)");
+  spinFor(0.5);
+  EXPECT_TRUE(fake_->waits.empty());
+  EXPECT_TRUE(fake_->climbs.empty());
+  EXPECT_TRUE(fake_->back_ups.empty());
+  EXPECT_EQ(fake_->plans.size(), 1u);
+  // The next goal starts afresh.
+  navigate(4.0, 0.0);
+  ASSERT_TRUE(waitPlans(2));
 }
 
 TEST_F(NavigatorRecoveryTree, GoalsHaveAHeight)
