@@ -2,7 +2,7 @@
   <img src="https://media.giphy.com/media/M9gbBd9nbDrOTu1Mqx/giphy.gif" width="100"/>
 </div>
 
-# ROS-Informed-RRT* planner
+# uav_nav
 
 Autonomous 3D navigation with obstacle avoidance for a PX4 multirotor on ROS 2.
 
@@ -338,8 +338,8 @@ The obstacle-course map after one tour saved to 1.6 MB. Flying the same tour aga
 the drone knew the maze from the start: 4 blocked-path replans instead of 13 (1 instead of 7
 in the maze), all four goals reached.
 
-The map server used to be `octomap_server`. [docs/bonxai_eval](docs/bonxai_eval/) compares
-the two on recorded SITL scans. Bonxai inserts scans 8.8× faster at 0.2 m, and 16.6× faster
+Why Bonxai rather than OctoMap: [docs/bonxai_eval](docs/bonxai_eval/) compares the two on
+recorded SITL scans. Bonxai inserts scans 8.8× faster at 0.2 m, and 16.6× faster
 at 0.1 m, a resolution at which octomap_server can no longer keep up with a 10 Hz lidar.
 
 ### 2. Moving objects (`perception`)
@@ -556,18 +556,18 @@ Compared with Informed-RRT* to the goal (1 s solves), three SITL walls tours gav
 
 **Obstacle course.** The `obstacle_course` world (see [Run](#in-simulation-px4-sitl--gazebo))
 has a closed maze of 5 m walls, a field of 36 pillars, a wall with a window and a low wall.
-A four-goal mission reached every goal, both with the single node this started as and with
-the servers:
+A four-goal mission (servers in one container, routes kept below `bounds.max`) reached every
+goal:
 
-| Leg | Single node | Servers (one container) | Notes |
-|---|---|---|---|
-| Into the maze | 129 s, 145 m | 56.7 s, 57 m | single node: went round the outside first, 3 route fallbacks |
-| Through the pillar field | 22–55 s | 55.0 s | |
-| Through the window | 23–26 s | 28.4 s | |
-| Over the low wall | 16.5 s | 16.4 s | |
+| Leg | Time, flown |
+|---|---|
+| Into the maze | 56.7 s, 57 m |
+| Through the pillar field | 55.0 s |
+| Through the window | 28.4 s |
+| Over the low wall | 16.4 s |
 
-The servers' run replanned 12 times on blocked paths, with no failed plan and no route
-fallback. Each column is one or two runs, and the maze leg varies most: A* treats unmapped
+The run replanned 12 times on blocked paths, with no failed plan and no route
+fallback. The maze leg varies most between runs: A* treats unmapped
 space as free, so how far the drone goes round the outside of the closed maze depends on when
 its walls get mapped.
 
@@ -739,7 +739,7 @@ back:
 On the obstacle course the raised routes go over the maze walls and through the pillar field
 from above, all four goals reached:
 
-| Leg | PR #6 | This (perception, recoveries, raised routes) |
+| Leg | Before perception and recoveries | With perception, recoveries and raised routes |
 |-|-|-|
 | Into the maze | 45.8 s | 45.2 s (over the maze walls) |
 | Pillar field | 53.9 s | 33.0 s (over the pillars) |
@@ -1030,31 +1030,3 @@ up. With `nwu`, RViz shows the scene mirrored compared with Gazebo's ENU world.
 - **Lifecycle publishers and type adapters:** `rclcpp_lifecycle::LifecyclePublisher` has no
   type-adapted `publish(unique_ptr)`, so the map server publishes `voxel_map` with a plain
   rclcpp publisher and only while active.
-
-## History
-
-This started as a ROS 1 / MAVROS / ArduPilot planner (GUIDED mode, `CommandTOL` takeoff,
-goals and objective typed on stdin). The `ros2` branch is the ROS 2 Lyrical + PX4 port.
-Compared with the ROS 1 version:
-
-- **ROS 2 and PX4:** composable nodes, PX4 OFFBOARD control and parameters instead of prompts.
-- **Libraries:** FCL + OctoMap were replaced by a Bonxai map.
-- **Search space:** SE(3) became R³, since random orientations were wasted samples.
-- **Pipeline:** lidar mapping, the trajectory follower, replanning in flight, plan retries and
-  the planning margin are new.
-- **Servers:** the single `path_planning` node was split, Nav2 style, into map, planner,
-  controller and navigator lifecycle servers, with the planners as plugins and the map
-  shared zero-copy between them. The path follower became a plugin too, with limits that
-  change in flight, the navigator runs a BehaviorTree.CPP tree, and every server reports on
-  `/diagnostics`. Snapshots became incremental, the map is also sent as a change stream,
-  A* routes are reused while free, and maps can be saved and loaded.
-- **Moving objects and recoveries:** a perception node tracks moving objects and keeps them
-  out of the map; the planner and controller avoid where they are heading. The map knows the
-  space it has seen, forgets what is far away and clears what the lidar looks through towards
-  the ground. A behavior server climbs, backs up and waits when planning fails, the default
-  tree runs those recoveries, plans may then use a higher volume, height costs extra, and
-  goals have a height.
-- **Bug fixes:** several ROS 1 bugs, such as the undefined clearance objective, an infinite
-  loop in the objective selection and blocking planning in callbacks.
-
-`main` keeps the ROS 1 code.
