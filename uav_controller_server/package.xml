@@ -4,7 +4,8 @@
   <name>uav_controller_server</name>
   <version>3.0.0</version>
   <description>
-    Lifecycle controller server for PX4 offboard flight: setpoint stream, takeoff and hover,
+    Lifecycle controller server for PX4 (OFFBOARD or its own external flight mode): setpoint
+    stream, takeoff and hover, PX4 command answers, battery / estimator / failsafe checks,
     path following with segment splicing (follow_path action) through a path follower plugin,
     and braking before path sections that the zero-copy map shows blocked.
   </description>
@@ -22,6 +23,7 @@
   <depend>pluginlib</depend>
   <depend>std_srvs</depend>
   <depend>px4_msgs</depend>
+  <depend>px4_ros2_cpp</depend>
   <depend>eigen</depend>
   <depend>uav_nav_core</depend>
   <depend>uav_nav_msgs</depend>

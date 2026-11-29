@@ -8,9 +8,11 @@
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
 //
-// The server reads PX4's answers to its commands, and its battery, estimator, land detector
-// and failsafe state: it does not arm a vehicle that is not fit to fly, and ends the path
-// with the reason when PX4's failsafe takes over.
+// PX4 is driven either through OFFBOARD mode (px4.interface: offboard) or as a flight mode
+// of its own registered with the PX4 ROS 2 Interface Library (external_mode, see
+// px4_mode.hpp). Either way the server reads PX4's answers to its commands, and its battery,
+// estimator, land detector and failsafe state: it does not arm a vehicle that is not fit to
+// fly, and ends the path with the reason when PX4's failsafe takes over.
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 #define UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 
@@ -42,6 +44,7 @@
 
 #include "uav_controller_server/px4_frames.hpp"
 #include "uav_controller_server/px4_link.hpp"
+#include "uav_controller_server/px4_mode.hpp"
 #include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/collision_world.hpp"
 #include "uav_nav_core/dynamic_obstacles.hpp"
@@ -114,11 +117,15 @@ private:
     const std::optional<Eigen::Vector3d> & vel_world = std::nullopt,
     const std::optional<Eigen::Vector3d> & acc_world = std::nullopt);
   void publishVehicleCommand(uint32_t command, float p1 = 0.f, float p2 = 0.f);
-  // Switch to OFFBOARD and arm, each command when its retry is due.
-  void engageOffboardAndArm();
+  // Select the controller's PX4 mode and arm, each command when its retry is due.
+  void engageModeAndArm();
+  bool externalMode() const {return px4_mode_ != nullptr;}
+  // The vehicle is in the controller's mode: OFFBOARD, or the registered external mode.
+  bool inControlMode() const;
   bool isOffboard() const;
   bool isArmed() const;
   bool airborneByLandDetector() const;
+  std::string modeLabel() const;
   // Why PX4's failsafe took over: the failsafe flags that were not set in normal flight,
   // the battery level and the estimator.
   std::vector<std::string> takeoverReasons() const;
@@ -146,6 +153,7 @@ private:
   int target_system_{1}, target_component_{1};
   std::string t_odom_, t_status_, t_offboard_, t_setpoint_, t_command_, t_map_, reset_service_;
   std::string t_ack_, t_battery_, t_land_, t_local_position_, t_failsafe_flags_;
+  std::string px4_interface_{"external_mode"}, mode_name_{"UAV Nav"};
   float min_battery_to_fly_{0.3f};
   uint8_t refuse_battery_warning_{1};  // BatteryStatus::WARNING_LOW
   std::string t_map_updates_, map_source_;
@@ -164,6 +172,7 @@ private:
   rclcpp::Subscription<px4_msgs::msg::VehicleLandDetected>::SharedPtr land_sub_;
   rclcpp::Subscription<px4_msgs::msg::VehicleLocalPosition>::SharedPtr local_position_sub_;
   rclcpp::Subscription<px4_msgs::msg::FailsafeFlags>::SharedPtr failsafe_sub_;
+  std::unique_ptr<Px4ExternalMode> px4_mode_;   // px4.interface: external_mode
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
   std::unique_ptr<uav_nav_core::DynamicObstacleSubscription> obstacles_sub_;
   rclcpp_lifecycle::LifecyclePublisher<px4_msgs::msg::OffboardControlMode>::SharedPtr offboard_pub_;
@@ -207,6 +216,7 @@ private:
   double hold_yaw_{0.0};
   int offboard_counter_{0};
   bool pilot_override_{false};
+  bool was_armed_{false};
   std::optional<rclcpp::Time> last_tick_, last_state_publish_;
   uint8_t last_published_state_{255};
 
