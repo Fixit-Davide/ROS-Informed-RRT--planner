@@ -98,6 +98,10 @@ BT::PortsList PlanSegment::providedPorts()
     BT::InputPort<double>(
       "replan_distance", 5.0, "[m] plan the next segment when this much is left"),
     BT::InputPort<bool>("replan_on_block", true, "replan when the path ahead gets blocked"),
+    BT::InputPort<int>(
+      "max_blocked_replans", 5,
+      "this many blocked-path replans within blocked_window: fail (recoveries take over; 0: off)"),
+    BT::InputPort<double>("blocked_window", 8.0, "[s] see max_blocked_replans"),
     BT::InputPort<double>(
       "lookahead_margin", 0.2, "[s] added to solve_time for where the plan must start"),
     BT::InputPort<double>(
@@ -158,6 +162,24 @@ BT::NodeStatus PlanSegment::start(Kind kind)
   if (failures_goal_id_ != goal_id) {
     failures_ = 0;
     failures_goal_id_ = goal_id;
+    blocked_times_.clear();
+  }
+  if (kind == Kind::BLOCKED) {
+    // Every new path blocked again at once (something keeps coming into the space the vehicle
+    // is in, a turning bar sweeping through it): replanning alone does not get out of that.
+    // Fail, so that the recoveries (wait, climb, back up) take over. The times are kept: the
+    // retries fail too until the window has passed.
+    const auto now = std::chrono::steady_clock::now();
+    const auto window = std::chrono::duration<double>(input<double>(*this, "blocked_window", 8.0));
+    blocked_times_.push_back(now);
+    while (now - blocked_times_.front() > window) {blocked_times_.pop_front();}
+    const int max_blocked = input<int>(*this, "max_blocked_replans", 5);
+    if (max_blocked > 0 && static_cast<int>(blocked_times_.size()) >= max_blocked) {
+      RCLCPP_WARN(
+        logger_, "Path blocked %zu times in %.0f s: replanning does not help, recovering",
+        blocked_times_.size(), window.count());
+      return fail("path blocked again after every replan");
+    }
   }
   if (!start_client_->service_is_ready() || !plan_client_->action_server_is_ready()) {
     return fail(

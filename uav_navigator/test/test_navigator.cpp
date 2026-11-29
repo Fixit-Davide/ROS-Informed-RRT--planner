@@ -583,6 +583,25 @@ TEST_F(NavigatorRecoveryTree, PX4TakeoverEndsTheNavigationWithoutRecoveries)
   ASSERT_TRUE(waitPlans(2));
 }
 
+TEST_F(NavigatorRecoveryTree, PathsBlockedOverAndOverStartARecovery)
+{
+  // Every new path is blocked at once: after 5 blocked replans in a few seconds the
+  // recoveries take over instead of a sixth plan.
+  navigate(8.0, 0.0);
+  ASSERT_TRUE(waitPlans(1));
+  fake_->answerPlan(0, false);
+  for (size_t i = 0; i < 4; ++i) {
+    ASSERT_TRUE(waitFollows(i + 1));
+    fake_->feedback(i, 6.0, true);
+    ASSERT_TRUE(waitPlans(i + 2));
+    fake_->answerPlan(i + 1, false);
+  }
+  ASSERT_TRUE(waitFollows(5));
+  fake_->feedback(4, 6.0, true);
+  ASSERT_TRUE(waitFor(fake_->waits, 1));
+  EXPECT_EQ(fake_->plans.size(), 5u);
+}
+
 TEST_F(NavigatorRecoveryTree, GoalsHaveAHeight)
 {
   // Above bounds.max z (4 m): the goal raises the planning volume to its height.
