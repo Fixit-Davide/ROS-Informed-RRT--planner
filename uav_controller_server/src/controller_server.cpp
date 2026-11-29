@@ -6,6 +6,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include <px4_ros2/utils/message_version.hpp>
+
 using namespace std::chrono_literals;
 using px4_msgs::msg::BatteryStatus;
 using px4_msgs::msg::FailsafeFlags;
@@ -28,6 +30,14 @@ Eigen::Vector3d toVec(const std::vector<double> & v, const std::string & name)
 {
   if (v.size() != 3) {throw std::invalid_argument(name + " must have 3 elements");}
   return {v[0], v[1], v[2]};
+}
+
+// PX4 topic name for message T: uXRCE-DDS appends the message version (_v1, ...), PX4's
+// native Zenoh bridge does not (px4_ros2 knows which RMW is in use).
+template<typename T>
+std::string px4Topic(const std::string & base)
+{
+  return base + px4_ros2::getMessageNameVersion<T>();
 }
 
 // The failsafe flags that are set, by name.
@@ -91,16 +101,26 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   // at this BatteryStatus warning or worse (1 low, 2 critical, 3 emergency).
   declare_parameter<double>("safety.min_battery_to_fly", 0.3);
   declare_parameter<int>("safety.refuse_battery_warning", BatteryStatus::WARNING_LOW);
-  declare_parameter<std::string>("topics.vehicle_odometry", "/fmu/out/vehicle_odometry");
-  declare_parameter<std::string>("topics.vehicle_status", "/fmu/out/vehicle_status");
-  declare_parameter<std::string>("topics.vehicle_command_ack", "/fmu/out/vehicle_command_ack");
-  declare_parameter<std::string>("topics.battery_status", "/fmu/out/battery_status");
-  declare_parameter<std::string>("topics.vehicle_land_detected", "/fmu/out/vehicle_land_detected");
-  declare_parameter<std::string>("topics.vehicle_local_position", "/fmu/out/vehicle_local_position");
-  declare_parameter<std::string>("topics.failsafe_flags", "/fmu/out/failsafe_flags");
-  declare_parameter<std::string>("topics.offboard_control_mode", "/fmu/in/offboard_control_mode");
-  declare_parameter<std::string>("topics.trajectory_setpoint", "/fmu/in/trajectory_setpoint");
-  declare_parameter<std::string>("topics.vehicle_command", "/fmu/in/vehicle_command");
+  declare_parameter<std::string>(
+    "topics.vehicle_odometry", px4Topic<VehicleOdometry>("/fmu/out/vehicle_odometry"));
+  declare_parameter<std::string>(
+    "topics.vehicle_status", px4Topic<VehicleStatus>("/fmu/out/vehicle_status"));
+  declare_parameter<std::string>(
+    "topics.vehicle_command_ack", px4Topic<VehicleCommandAck>("/fmu/out/vehicle_command_ack"));
+  declare_parameter<std::string>(
+    "topics.battery_status", px4Topic<BatteryStatus>("/fmu/out/battery_status"));
+  declare_parameter<std::string>(
+    "topics.vehicle_land_detected", px4Topic<VehicleLandDetected>("/fmu/out/vehicle_land_detected"));
+  declare_parameter<std::string>(
+    "topics.vehicle_local_position", px4Topic<VehicleLocalPosition>("/fmu/out/vehicle_local_position"));
+  declare_parameter<std::string>(
+    "topics.failsafe_flags", px4Topic<FailsafeFlags>("/fmu/out/failsafe_flags"));
+  declare_parameter<std::string>(
+    "topics.offboard_control_mode", px4Topic<OffboardControlMode>("/fmu/in/offboard_control_mode"));
+  declare_parameter<std::string>(
+    "topics.trajectory_setpoint", px4Topic<TrajectorySetpoint>("/fmu/in/trajectory_setpoint"));
+  declare_parameter<std::string>(
+    "topics.vehicle_command", px4Topic<VehicleCommand>("/fmu/in/vehicle_command"));
   declare_parameter<std::string>("topics.map", "voxel_map");
   declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
   declare_parameter<std::string>("map_source", "full");  // or "updates" (separate processes)
