@@ -105,7 +105,8 @@ private:
   void engageOffboardAndArm();
   bool isOffboard() const;
   bool isArmed() const;
-  uint64_t px4Timestamp() const;
+  // timestamp of messages to PX4: 0 lets PX4 stamp them on arrival (its clock is not ROS's).
+  uint64_t px4Timestamp() const {return 0;}
   void requestMapReset();
   // /diagnostics: PX4 link (odometry and status age, mode, arming), map age, path following.
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);

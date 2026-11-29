@@ -727,11 +727,6 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
 // PX4 helpers
 // ============================================================================
 
-uint64_t ControllerServer::px4Timestamp() const
-{
-  return static_cast<uint64_t>(get_clock()->now().nanoseconds() / 1000);
-}
-
 bool ControllerServer::isOffboard() const
 {
   return nav_state_ == VehicleStatus::NAVIGATION_STATE_OFFBOARD;
