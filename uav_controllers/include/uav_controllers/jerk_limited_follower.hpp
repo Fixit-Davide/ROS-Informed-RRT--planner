@@ -1,13 +1,17 @@
 // Path follower plugin: a reference moves along the path with a speed profile (corner speeds
 // from a lateral acceleration limit, braking to every slower point ahead) and jerk-limited
 // acceleration; PX4 gets the reference position with velocity and acceleration feed-forward,
-// so the vehicle flies through the waypoints without stopping. The yaw follows the path
-// tangent, rate limited. The reference slows down, then waits, when the vehicle lags behind.
+// so the vehicle flies through the waypoints without stopping. The nose (and the front
+// camera) faces the direction of travel: the yaw turns, rate limited, toward the path
+// direction a moment ahead, and the reference slows down, or does not start, while the yaw
+// is more than heading_tolerance off it. The reference also slows down, then waits, when
+// the vehicle lags behind.
 //
 // Parameters (under "<name>."), all of them can be changed at runtime with `ros2 param set`;
 // the new limits apply from the next control tick, the current path included:
 //   max_speed [m/s], max_accel [m/s^2], max_lateral_accel [m/s^2], max_jerk [m/s^3],
-//   max_yaw_rate [rad/s], tracking_lag_soft [m], tracking_lag_max [m]
+//   max_yaw_rate [rad/s], heading_tolerance [rad], yaw_lookahead [s], tracking_lag_soft [m],
+//   tracking_lag_max [m]
 #ifndef UAV_CONTROLLERS__JERK_LIMITED_FOLLOWER_HPP_
 #define UAV_CONTROLLERS__JERK_LIMITED_FOLLOWER_HPP_
 
@@ -28,12 +32,20 @@ struct FollowerParams
 {
   Limits limits;
   double max_yaw_rate{1.0};  // [rad/s]
+  // [rad] full speed with the yaw within this of the path direction, slowing down to a stop
+  // at twice it (a path starting behind the vehicle: it turns on the spot first); 0: off.
+  double heading_tolerance{0.35};
+  double yaw_lookahead{0.5};  // [s] the yaw aims at the path direction this far ahead
   double lag_soft{1.0};      // [m] the reference slows down above this distance from the vehicle
   double lag_max{2.0};       // [m] ... and waits for it at this distance
 };
 
 // Empty string if p is usable, otherwise what is wrong with it.
 std::string validate(const FollowerParams & p);
+
+// The fraction of the speed limit allowed with the yaw `error` [rad] off the path
+// direction: 1 within `tolerance`, falling linearly to 0 at twice it. 1 for tolerance 0.
+double headingSpeedScale(double error, double tolerance);
 
 class JerkLimitedFollower : public uav_nav_core::PathFollower
 {

@@ -43,7 +43,18 @@ std::string validate(const FollowerParams & p)
   if (!(p.lag_soft >= 0.0) || !(p.lag_max > p.lag_soft)) {
     return "tracking_lag_max must be > tracking_lag_soft >= 0";
   }
+  if (!(p.heading_tolerance >= 0.0) || !(p.heading_tolerance < M_PI / 2.0) ||
+    !(p.yaw_lookahead >= 0.0))
+  {
+    return "heading_tolerance must be in [0, pi/2), yaw_lookahead >= 0";
+  }
   return {};
+}
+
+double headingSpeedScale(double error, double tolerance)
+{
+  if (!(tolerance > 0.0)) {return 1.0;}
+  return std::clamp(2.0 - std::abs(error) / tolerance, 0.0, 1.0);
 }
 
 JerkLimitedFollower::JerkLimitedFollower(const FollowerParams & params)
@@ -68,7 +79,13 @@ void JerkLimitedFollower::configure(
     *node, name + ".max_lateral_accel", 1.0, "[m/s^2] sets the corner speeds");
   l.max_jerk = declareOrGet(*node, name + ".max_jerk", 2.0, "[m/s^3]");
   params_.max_yaw_rate = declareOrGet(
-    *node, name + ".max_yaw_rate", 1.0, "[rad/s] yaw follows the path tangent");
+    *node, name + ".max_yaw_rate", 1.0, "[rad/s] yaw follows the path direction");
+  params_.heading_tolerance = declareOrGet(
+    *node, name + ".heading_tolerance", 0.35,
+    "[rad] full speed with the yaw within this of the path direction, a stop at twice it "
+    "(turns toward the path before moving); 0: off");
+  params_.yaw_lookahead = declareOrGet(
+    *node, name + ".yaw_lookahead", 0.5, "[s] the yaw aims at the path direction this far ahead");
   params_.lag_soft = declareOrGet(
     *node, name + ".tracking_lag_soft", 1.0,
     "[m] the reference slows down above this distance from the vehicle");
@@ -108,6 +125,8 @@ bool JerkLimitedFollower::assign(
       key == "max_lateral_accel" ? &p.limits.max_lateral_accel :
       key == "max_jerk" ? &p.limits.max_jerk :
       key == "max_yaw_rate" ? &p.max_yaw_rate :
+      key == "heading_tolerance" ? &p.heading_tolerance :
+      key == "yaw_lookahead" ? &p.yaw_lookahead :
       key == "tracking_lag_soft" ? &p.lag_soft :
       key == "tracking_lag_max" ? &p.lag_max : nullptr;
     if (!target) {continue;}
@@ -198,21 +217,35 @@ uav_nav_core::Setpoint JerkLimitedFollower::update(
       (params_.lag_max - lag) / (params_.lag_max - params_.lag_soft), 0.0, 1.0);
   }
 
+  // Face the way the vehicle goes: the yaw aims at the path direction yaw_lookahead ahead
+  // (it turns into a corner before it), and the speed waits for it. A path that starts off
+  // the nose is turned toward on the spot. Vertical stretches leave the yaw as it is.
+  const double s_look = std::min(ref.s + ref.v * params_.yaw_lookahead, path_->length());
+  const Eigen::Vector3d t_look = path_->tangent(s_look);
+  const bool steer = t_look.head<2>().norm() > 0.3;
+  const double yaw_target = steer ? std::atan2(t_look.y(), t_look.x()) : ref.yaw;
+  const double heading_scale =
+    headingSpeedScale(wrapPi(yaw_target - ref.yaw), params_.heading_tolerance);
+  // Slowing for the heading goes through the jerk limit (it is a target, not a cap).
+  const double v_target = v_cap * heading_scale;
+
   // Jerk-limited speed control: the acceleration needed to reach v_cap within one control
   // period (at least 0.1 s) is clamped to [-2a, a] and may change by at most max_jerk * dt
   // per tick. The braking profile uses a, so the jerk-limited ramp up to 2a has room to
   // follow it; if it falls behind, the clamp below holds the speed at v_cap.
-  double a_des = dt > 0.0 ? (v_cap - ref.v) / std::max(dt, 0.1) : 0.0;
+  double a_des = dt > 0.0 ? (v_target - ref.v) / std::max(dt, 0.1) : 0.0;
   a_des = std::clamp(a_des, -2.0 * a, a);
-  // Taper the acceleration so it reaches zero as the speed reaches v_cap (v + a^2 / 2j).
-  if (a_des > 0.0) {a_des = std::min(a_des, std::sqrt(2.0 * j * std::max(0.0, v_cap - ref.v)));}
+  // Taper the acceleration so it reaches zero as the speed reaches the target (v + a^2 / 2j).
+  if (a_des > 0.0) {
+    a_des = std::min(a_des, std::sqrt(2.0 * j * std::max(0.0, v_target - ref.v)));
+  }
   ref.a = std::clamp(a_des, ref.a - j * dt, ref.a + j * dt);
   // Never exceed the speed limit, even if the jerk limit is still ramping the braking up.
   const double v_prev = ref.v;
   ref.v = std::clamp(ref.v + ref.a * dt, 0.0, std::max(v_cap, 0.0));
   if (dt > 0.0) {ref.a = (ref.v - v_prev) / dt;}
   // The braking profile tends to zero at the stop point: creep the last centimetres.
-  if (ref.v < 0.05 && ref.s < s_end - 1e-3 && lag < params_.lag_soft) {
+  if (ref.v < 0.05 && ref.s < s_end - 1e-3 && lag < params_.lag_soft && heading_scale > 0.0) {
     ref.v = 0.05;
     ref.a = 0.0;  // the creep is a constant speed: no acceleration feed-forward
   }
@@ -224,10 +257,9 @@ uav_nav_core::Setpoint JerkLimitedFollower::update(
   }
 
   const Eigen::Vector3d t = path_->tangent(ref.s);
-  if (t.head<2>().norm() > 0.3) {
-    const double dyaw = wrapPi(std::atan2(t.y(), t.x()) - ref.yaw);
+  if (steer) {
     const double step = params_.max_yaw_rate * dt;
-    ref.yaw = wrapPi(ref.yaw + std::clamp(dyaw, -step, step));
+    ref.yaw = wrapPi(ref.yaw + std::clamp(wrapPi(yaw_target - ref.yaw), -step, step));
   }
   sp.position = path_->position(ref.s);
   sp.yaw = ref.yaw;

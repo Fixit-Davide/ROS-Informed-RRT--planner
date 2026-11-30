@@ -10,6 +10,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
+#include "uav_controllers/jerk_limited_follower.hpp"
 #include "uav_nav_core/path_follower.hpp"
 
 using uav_nav_core::ArcLengthPath;
@@ -130,6 +131,84 @@ TEST_F(Follower, WaitsForAVehicleThatLagsBehind)
   for (int i = 0; i < 40; ++i) {follower_->update(ref, 20.0, Vector3d(2.0, 0.0, 2.0), 0.05);}
   EXPECT_LT(ref.v, 1e-9);
   EXPECT_LT(ref.s, 5.5);
+}
+
+double headingError(const ArcLengthPath & path, const Reference & ref)
+{
+  const Vector3d t = path.tangent(ref.s);
+  const double d = std::atan2(t.y(), t.x()) - ref.yaw;
+  return std::abs(std::atan2(std::sin(d), std::cos(d)));
+}
+
+TEST(HeadingSpeedScale, FullWithinToleranceStoppedAtTwiceIt)
+{
+  using uav_controllers::headingSpeedScale;
+  EXPECT_DOUBLE_EQ(headingSpeedScale(0.0, 0.35), 1.0);
+  EXPECT_DOUBLE_EQ(headingSpeedScale(-0.35, 0.35), 1.0);
+  EXPECT_NEAR(headingSpeedScale(0.525, 0.35), 0.5, 1e-12);
+  EXPECT_DOUBLE_EQ(headingSpeedScale(0.7, 0.35), 0.0);
+  EXPECT_DOUBLE_EQ(headingSpeedScale(3.0, 0.35), 0.0);
+  // Off.
+  EXPECT_DOUBLE_EQ(headingSpeedScale(3.0, 0.0), 1.0);
+}
+
+TEST_F(Follower, TurnsTowardAPathBehindBeforeMoving)
+{
+  const auto path = straight(10.0);  // along +x
+  follower_->setPath(path);
+  Reference ref;
+  ref.yaw = M_PI;  // the nose points the other way
+  int ticks_before_moving = 0;
+  double worst_moving = 0.0;
+  for (int i = 0; i < 1000 && ref.s < path->length() - 1e-6; ++i) {
+    const double err = headingError(*path, ref);
+    const double s_before = ref.s;
+    follower_->update(ref, path->length(), Vector3d(ref.s, 0.0, 2.0), 0.05);
+    if (ref.s == s_before && ref.s == 0.0) {++ticks_before_moving;}
+    if (ref.s > s_before) {worst_moving = std::max(worst_moving, err);}
+  }
+  EXPECT_NEAR(ref.s, path->length(), 1e-6);
+  // Turning from pi to twice the tolerance (0.7 rad) at 1 rad/s before the first step.
+  EXPECT_NEAR(ticks_before_moving * 0.05, M_PI - 0.7, 0.1);
+  // Never moving with the nose more than twice the tolerance off the way.
+  EXPECT_LE(worst_moving, 0.7 + 0.05);
+}
+
+TEST_F(Follower, TurnsIntoACornerAndKeepsFacingTheWay)
+{
+  // 10 m along +x, then 10 m along +y: a right-angle corner.
+  std::vector<Vector3d> pts;
+  for (double x = 0.0; x <= 10.0 + 1e-9; x += 1.0) {pts.emplace_back(x, 0.0, 2.0);}
+  for (double y = 1.0; y <= 10.0 + 1e-9; y += 1.0) {pts.emplace_back(10.0, y, 2.0);}
+  const auto path = std::make_shared<const ArcLengthPath>(pts);
+  follower_->setPath(path);
+  Reference ref;
+  double worst = 0.0;
+  bool turned_before_corner = false;
+  for (int i = 0; i < 2000 && ref.s < path->length() - 1e-6; ++i) {
+    follower_->update(ref, path->length(), path->position(ref.s), 0.05);
+    if (ref.v > 0.3) {worst = std::max(worst, headingError(*path, ref));}
+    if (ref.s < 10.0 && ref.yaw > 0.1) {turned_before_corner = true;}
+  }
+  EXPECT_NEAR(ref.s, path->length(), 1e-6);
+  EXPECT_TRUE(turned_before_corner);
+  // Faster than 0.3 m/s, the nose stays within twice the tolerance of the way it flies.
+  EXPECT_LE(worst, 0.7 + 0.05);
+}
+
+TEST_F(Follower, HeadingToleranceZeroMovesAtOnce)
+{
+  ASSERT_TRUE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.heading_tolerance", 0.0)).successful);
+  EXPECT_FALSE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.heading_tolerance", -0.1)).successful);
+  EXPECT_FALSE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.yaw_lookahead", -1.0)).successful);
+  follower_->setPath(straight(10.0));
+  Reference ref;
+  ref.yaw = M_PI;
+  for (int i = 0; i < 10; ++i) {follower_->update(ref, 10.0, Vector3d(ref.s, 0.0, 2.0), 0.05);}
+  EXPECT_GT(ref.s, 0.0);
 }
 
 int main(int argc, char ** argv)
