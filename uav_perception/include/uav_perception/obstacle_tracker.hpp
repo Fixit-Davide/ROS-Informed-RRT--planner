@@ -32,6 +32,14 @@
 // view of only part of its height (the top of a person at the lower edge of the view) does
 // not move a track's estimate, and its velocity changes by max_accel * dt at most per scan.
 // Scans taken while the sensor turns or climbs fast (steady = false) do not count as votes.
+//
+// A track is floating (an object flying, Track::floating) once floating_confirm scans in a
+// row showed empty space under it: its bottom at least floating_clearance above ground_z,
+// at least view_margin above the lower edge of the lidar's view there (a person whose legs
+// are below the view ends at that edge, and does not count), and no point of the scan under
+// its footprint between that edge and its bottom. A scan with something under it clears it;
+// a scan that cannot tell (a partial view, the bottom at the edge of the view) leaves it.
+// The planner and controller keep a floating object's box as it is, others reach the ground.
 #ifndef UAV_PERCEPTION__OBSTACLE_TRACKER_HPP_
 #define UAV_PERCEPTION__OBSTACLE_TRACKER_HPP_
 
@@ -82,6 +90,10 @@ struct TrackerOptions
   // person above the lower edge of the view): it does not move the estimate.
   double partial_view_fraction{0.5};
   double trail_time{2.0};           // [s] covered by Track::trail
+  double ground_z{0.0};             // [m] ground level in the map frame
+  double floating_clearance{1.0};   // [m] a floating object's bottom is this far above ground_z
+  double view_margin{0.3};          // [m] ... and above the lower edge of the lidar's view
+  int floating_confirm{3};          // scans in a row with nothing under it
 };
 
 struct Cluster
@@ -106,6 +118,8 @@ struct Track
   bool moving{false};
   double free_fraction{0.0};  // of the last cluster, see TrackerOptions::min_free_fraction
   bool near_structure{false};  // its box touched the map's occupied voxels (last scan)
+  int floating_scans{0};       // scans in a row that showed empty space under it
+  bool floating{false};        // floating_confirm of them: an object flying
   // The map when the track started (used when it is older than the lagged one).
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> birth_map;
   double birth_map_time{0.0};
@@ -167,6 +181,11 @@ private:
     const Cluster & c, const std::vector<Eigen::Vector3d> & points,
     const uav_nav_core::OccupancySnapshot * map) const;
   bool touchesStructure(const Cluster & c, const uav_nav_core::OccupancySnapshot * map) const;
+  // What this scan says about the space under cluster c: +1 seen empty, -1 something under
+  // it (or too low to fly under), 0 cannot tell (below the lidar's view).
+  int emptyBelow(
+    const Cluster & c, const std::vector<Eigen::Vector3d> & points,
+    const Eigen::Vector3d & sensor) const;
   // The newest map at least map_lag old at t (null if none).
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> laggedMap(double t, double * map_time) const;
 

@@ -134,6 +134,14 @@ perception:
       partial_view_fraction: 0.5      # a view of less of its height (its top) does not move it
       max_accel: 4.0                  # [m/s^2] the velocity estimate changes this fast at most
       trail_time: 2.0                 # [s] where it was, cleared from the map
+      # An object flying, with the space under it seen empty on floating_confirm scans in a
+      # row (its bottom floating_clearance above ground_z and view_margin above the lower edge
+      # of the lidar's view, no point under it), keeps its own height: the drone may pass
+      # under it. Other moving objects reach down to the ground.
+      ground_z: 0.0                   # [m]
+      floating_clearance: 1.0         # [m]
+      view_margin: 0.3                # [m]
+      floating_confirm: 3
     # Scans taken while the sensor turns or climbs faster than this do not count towards
     # calling a track moving: the pose, and so where the scan lands in the map, is least sure.
     steady:

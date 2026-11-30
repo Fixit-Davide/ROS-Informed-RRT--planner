@@ -389,3 +389,60 @@ TEST(ObstacleTracker, OtherSensorsPointsInMovingObjectsAreFlagged)
   const auto none = empty.inMovingObjects(cam, t_cam, 0.2);
   EXPECT_EQ(std::count(none.begin(), none.end(), 1), 0);
 }
+
+namespace
+{
+
+// A box moving at 1 m/s along y, `range` m in front of a sensor at z = 2, for 3 s; `under`
+// adds a post below it (something standing under it). The track's floating flag at the end.
+bool floatingAfterFlight(
+  double range, const Eigen::Vector3d & size, double centre_z, bool under = false,
+  double cut_below = -100.0)
+{
+  const Eigen::Vector3d eye(0.0, 0.0, 2.0);
+  const auto map = emptyFieldMap(eye);
+  ObstacleTracker tracker;
+  std::vector<Eigen::Vector3d> pts;
+  for (int k = 0; k < 30; ++k) {
+    const double t = 0.1 * k;
+    const Eigen::Vector3d c(range, -1.5 + t, centre_z);
+    pts.clear();
+    visibleFaces(c, size, eye, pts);
+    if (under) {
+      // A post from the ground to 0.3 m under the box.
+      const double top = c.z() - 0.5 * size.z() - 0.3;
+      visibleFaces(Eigen::Vector3d(c.x(), c.y(), 0.5 * (0.3 + top)), {0.3, 0.3, top - 0.3}, eye, pts);
+    }
+    // The lidar's view cut: no points below cut_below (the lower edge up close).
+    pts.erase(
+      std::remove_if(pts.begin(), pts.end(), [&](const Eigen::Vector3d & p) {return p.z() < cut_below;}),
+      pts.end());
+    tracker.update(t, pts, eye, map);
+  }
+  for (const auto & tr : tracker.tracks()) {
+    if (tr.floating) {return true;}
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(ObstacleTracker, AnObjectFlyingWithNothingUnderItIsFloating)
+{
+  // A 0.6 m ball-sized box at 2.2 m, 10 m away: the view reaches the ground there, empty.
+  EXPECT_TRUE(floatingAfterFlight(10.0, {0.6, 0.6, 0.6}, 2.2));
+  // A person (from the ground up): not floating.
+  EXPECT_FALSE(floatingAfterFlight(10.0, {0.5, 0.5, 1.6}, 1.1));
+  // The same flying box with a post under it: not floating.
+  EXPECT_FALSE(floatingAfterFlight(10.0, {0.6, 0.6, 0.6}, 2.2, true));
+  // Too low to fly under (bottom under floating_clearance): not floating.
+  EXPECT_FALSE(floatingAfterFlight(10.0, {0.6, 0.6, 0.4}, 1.0));
+}
+
+TEST(ObstacleTracker, ThePartOfAPersonAboveTheViewIsNotFloating)
+{
+  // 3 m away the lower edge of the view is at 2 - 3 tan(15 deg) = 1.2 m: only the top of a
+  // person is seen, from there up, and it ends at the edge of the view: it cannot tell.
+  const double edge = 2.0 - 2.75 * std::tan(0.2618);
+  EXPECT_FALSE(floatingAfterFlight(3.0, {0.5, 0.5, 1.8}, 0.9, false, edge));
+}

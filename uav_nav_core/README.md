@@ -54,8 +54,11 @@ replan, because RRT* paths hug the boundary they are planned with.
 
 Both worlds also hold the moving objects as extra boxes: each object swept along its
 velocity over `dynamic_obstacles.prediction_time`, and reaching down to the ground (what the
-lidar saw of a person far off is a floating slice, and a planner routed under it). A state is
-free when the robot box overlaps neither an occupied voxel nor one of those boxes.
+lidar saw of a person far off is a floating slice, and a planner routed under it). Only an
+object the perception node saw flying, with the space under it empty
+([`floating`](../uav_perception/README.md#flying-objects)), keeps its own height, so the drone
+may pass under it. A state is free when the robot box overlaps neither an occupied voxel nor
+one of those boxes.
 `isKnownFree` additionally needs every voxel under the box to have been seen.
 
 ## Plugin interfaces
@@ -80,11 +83,15 @@ colcon test --packages-select uav_nav_core && colcon test-result --verbose
 Map and collision checks, the incremental snapshots (same voxels as Bonxai's
 `ProbabilisticMap`, shared chunks, exact deltas, box queries, save / load), the seen layer
 (against Bonxai's cells, through the change stream), forgetting, clearing a box, rays to the
-ground clearing what stood there, unseen space under an obstacle, the way out of an
-obstacle, moving-object boxes reaching the ground, the change stream and its assembler,
+ground clearing what stood there, unseen space under an obstacle, the space under an
+obstacle that appears up close becoming unseen (and not under the flicker of a wall face, nor
+beyond `unsee_max_range`), the seen fraction of a box and the first unseen part of a path, the
+way out of an obstacle, moving-object boxes reaching the ground unless floating, the change
+stream and its assembler,
 polylines, the arc-length path and the `VoxelMap` adapter.
 
 ## Known issues
 
-- **Moving objects are columns:** their boxes reach the ground, so the drone goes round or
-  over a flying object, never under it.
+- **Flying objects:** a moving object keeps its own height only once the lidar has seen the
+  space under it empty on 3 scans in a row; until then (or seen from too close to tell) its
+  box reaches the ground, and the drone goes round or over it.

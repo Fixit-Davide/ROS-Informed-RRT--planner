@@ -151,6 +151,29 @@ double ObstacleTracker::freeFraction(
   return static_cast<double>(free) / static_cast<double>(c.points.size());
 }
 
+int ObstacleTracker::emptyBelow(
+  const Cluster & c, const std::vector<Eigen::Vector3d> & points,
+  const Eigen::Vector3d & sensor) const
+{
+  const double bottom = c.min.z();
+  if (bottom < options_.ground_z + options_.floating_clearance) {return -1;}
+  // Lower edge of the view at the nearest side of the footprint: the highest it is there.
+  const Eigen::Vector2d d = ((0.5 * (c.min + c.max) - sensor).head<2>().cwiseAbs() -
+    0.5 * (c.max - c.min).head<2>()).cwiseMax(Eigen::Vector2d::Zero());
+  const double view_low = sensor.z() - d.norm() * std::tan(options_.fov_down);
+  if (bottom < view_low + options_.view_margin) {return 0;}  // it may end at the view's edge
+  // Any point of the scan under its footprint, between the view's edge and its bottom?
+  const double margin = options_.cluster_resolution;
+  const Eigen::AlignedBox3d under(
+    Eigen::Vector3d(c.min.x() - margin, c.min.y() - margin, view_low),
+    Eigen::Vector3d(c.max.x() + margin, c.max.y() + margin, bottom - margin));
+  if (under.isEmpty()) {return 0;}
+  for (const auto & p : points) {
+    if (under.contains(p)) {return -1;}
+  }
+  return 1;
+}
+
 bool ObstacleTracker::hiddenBelowView(
   const Track & tr, double t, const Eigen::Vector3d & sensor) const
 {
@@ -251,6 +274,14 @@ std::vector<uint8_t> ObstacleTracker::update(
       freeFraction(cl, points, ref),
       lagged_time < tr.birth_map_time ? freeFraction(cl, points, tr.birth_map.get()) : 0.0);
     tr.near_structure = touchesStructure(cl, ref);
+    const int below = emptyBelow(cl, points, sensor);
+    if (below > 0) {
+      ++tr.floating_scans;
+      tr.floating = tr.floating || tr.floating_scans >= options_.floating_confirm;
+    } else if (below < 0) {
+      tr.floating_scans = 0;
+      tr.floating = false;
+    }
     const bool vote = tr.velocity.head<2>().norm() >= options_.min_speed &&
       (tr.position - tr.first_position).head<2>().norm() >= options_.min_displacement &&
       tr.free_fraction >= options_.min_free_fraction && !tr.near_structure;

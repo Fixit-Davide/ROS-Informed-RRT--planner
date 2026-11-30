@@ -16,6 +16,7 @@ std::vector<DynamicObstacle> fromMsg(const uav_nav_msgs::msg::DynamicObstacleArr
     d.position = {o.position.x, o.position.y, o.position.z};
     d.velocity = {o.velocity.x, o.velocity.y, o.velocity.z};
     d.size = {o.size.x, o.size.y, o.size.z};
+    d.floating = o.floating;
     if (d.position.allFinite() && d.velocity.allFinite() && d.size.allFinite()) {out.push_back(d);}
   }
   return out;
@@ -33,7 +34,7 @@ std::vector<Eigen::AlignedBox3d> sweptBoxes(
     const Eigen::Vector3d b = o.position + o.velocity * (from + std::max(horizon, 0.0));
     Eigen::AlignedBox3d box(a - half, a + half);
     box.extend(Eigen::AlignedBox3d(b - half, b + half));
-    if (std::isfinite(ground_z) && box.min().z() > ground_z) {box.min().z() = ground_z;}
+    if (!o.floating && std::isfinite(ground_z) && box.min().z() > ground_z) {box.min().z() = ground_z;}
     out.push_back(box);
   }
   return out;

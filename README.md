@@ -173,7 +173,8 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
   the fix is checked by unit tests only.
 - **Below the lidar:** to the sides and behind, a person closer than about 2 m is below the
   lidar's ±15° view and is followed by prediction only.
-- **Moving objects are columns:** the drone goes round or over a flying object, never under.
+- **Flying objects:** a moving object keeps its own height only once the lidar has seen the
+  space under it empty on 3 scans in a row; until then its box reaches the ground.
 - **Measured in simulation:** every number in these READMEs comes from PX4 SITL; the depth
   camera has not been tried on real hardware yet.
 
