@@ -50,6 +50,22 @@ object block it:
 - **The navigator replans** from just ahead of the reference, with a fresh global route.
 - **The new path is spliced on**, as above.
 
+## Unseen space
+
+The planner treats space nothing has seen as free, so a path may lead behind a wall corner
+or over a wall top into space no sensor has looked at. The controller does not fly into it
+at speed: every tick the stop point it gives the follower stays before the first part of the
+path, within `seen_space.check_distance` (6 m) ahead, whose robot box the sensors have seen
+less than `seen_space.min_fraction` (60 %) of. The follower's braking profile then keeps the
+drone able to stop in seen space, whatever its speed. The stop point is always at least
+`seen_space.lead` (0.5 m) ahead of the reference, so the drone still moves into unseen space,
+at the speed that can stop within it (about 0.6 m/s), until the sensors see it, and never
+stalls. The front depth camera faces the way of travel, so what is ahead gets seen. The log
+says `Slowing down: unseen space ... ahead` when it brakes for it, and the diagnostics report
+the share of path time it did. `seen_space.enabled: false` turns it off. In SITL it slows the drone mostly where a path climbs
+over a wall it has not seen the top of, or turns round a wall end; tour times were unchanged
+(walls tour, wall-end corner, obstacle course: within the run-to-run spread).
+
 ## Avoiding what comes at the vehicle
 
 **Dodging.** Braking does not help against an object that comes at the vehicle. When a

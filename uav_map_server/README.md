@@ -162,8 +162,9 @@ and cleared under moving objects, and the intra-process subscribers.
 
 ## Known issues
 
-- **Unknown space is free:** only mapped obstacles are avoided. Fly slower than the sensors
-  can map ahead.
+- **Unknown space is free for the planner:** only mapped obstacles are planned around. The
+  controller keeps the drone able to stop in seen space
+  ([unseen space](../uav_controller_server/README.md#unseen-space)).
 - **Lifecycle publishers and type adapters:** `rclcpp_lifecycle::LifecyclePublisher` has no
   type-adapted `publish(unique_ptr)`, so the map server publishes `voxel_map` with a plain
   rclcpp publisher and only while active.

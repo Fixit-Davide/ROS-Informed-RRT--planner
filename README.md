@@ -164,8 +164,9 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
 
 ## Limitations
 
-- **Unknown space is free:** only what the sensors have mapped is avoided, so fly slower than
-  they can map ahead.
+- **Unknown space is free for the planner:** only what the sensors have mapped is planned
+  around. The controller keeps the drone able to stop in seen space, so it crawls (about
+  0.6 m/s) where a path leads into space nothing has seen yet.
 - **Fresh obstacles close in front:** when something appears right in front of the drone (a
   sliding door closing), its lower part is not seen at close range while the space below was
   seen free earlier, and the planner may duck under it, down to the planning floor (0.5 m).

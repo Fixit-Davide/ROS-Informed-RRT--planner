@@ -89,5 +89,6 @@ colcon test --packages-select uav_planners && colcon test-result --verbose
   NaN states for the rest of the solve time. They are rejected before the collision check
   and counted in a warning; the path found is unaffected.
 - **Unknown space is free:** A\* routes through space nothing has seen. Raised routes over a
-  detour fly over walls into space the lidar has not seen behind them; the controller's path
-  check and the replans handle what appears there.
+  detour fly over walls into space the lidar has not seen behind them; the controller slows
+  down to stop within seen space there, and its path check and the replans handle what
+  appears.

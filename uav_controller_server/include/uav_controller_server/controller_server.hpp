@@ -99,6 +99,8 @@ private:
   void clearPath();
   bool following() const {return path_ && !path_->empty();}
   double stopArcLength() const {return brake_s_ ? *brake_s_ : path_->length();}
+  // stopArcLength, moved before unseen space ahead (seen_space.*).
+  double stopBeforeUnseen(double s_stop);
   void enterHover(const Eigen::Vector3d & p);
   // Ends the active goal (if any) with the given outcome.
   void finishGoal(bool success, uint16_t code, const std::string & msg, bool canceled = false);
@@ -169,6 +171,11 @@ private:
   double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};
   bool escape_enabled_{true};
   double escape_max_distance_{2.0}, escape_margin_{0.3}, escape_trigger_margin_{0.15};
+  // seen_space.*: the stop point stays before the first part of the path the sensors have
+  // not seen (less than min_fraction of the robot box), looking check_distance ahead, but at
+  // least lead ahead of the reference (into unseen space at a crawl, ~0.6 m/s for 0.5 m).
+  bool seen_enabled_{true};
+  double seen_min_fraction_{0.6}, seen_lead_{0.5}, seen_check_distance_{6.0};
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
@@ -201,6 +208,8 @@ private:
   // ---- map ----
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> map_;  // latest snapshot
   size_t blocks_by_moving_objects_{0};
+  std::optional<double> unseen_s_;         // arc length of the first unseen part ahead, if any
+  size_t ticks_following_{0}, ticks_unseen_limited_{0};  // diagnostics: how often it slowed
   double dodge_offset_{0.0};               // [m] added to the commanded altitude
   std::optional<rclcpp::Time> last_threat_;
   size_t dodges_{0};

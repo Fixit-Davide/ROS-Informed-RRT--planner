@@ -193,6 +193,15 @@ controller_server:
     acceptance_radius: 0.3            # [m]
     takeoff_altitude: 2.0             # [m] above the arming position
     stop_margin: 0.5                  # [m] stop this far before a newly blocked path section
+    # Unknown space is not flown at speed: the stop point stays before the first part of the
+    # path ahead the sensors have not seen (less than min_fraction of the robot box), so the
+    # drone can always stop in seen space. It still moves into unseen space at a crawl (the
+    # speed that stops within lead: ~0.6 m/s for 0.5 m) until it is seen.
+    seen_space:
+      enabled: true
+      min_fraction: 0.6               # of the robot box's voxels seen
+      lead: 0.5                       # [m] always allowed ahead of the reference
+      check_distance: 6.0             # [m] looked ahead (more than the stopping distance)
     # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
     # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
     # position + velocity + acceleration feed-forward, so the drone flies through waypoints
