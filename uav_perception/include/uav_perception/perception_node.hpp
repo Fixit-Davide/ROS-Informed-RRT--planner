@@ -16,6 +16,7 @@
 #define UAV_PERCEPTION__PERCEPTION_NODE_HPP_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -77,6 +78,12 @@ private:
   double max_turn_rate_{0.6}, max_vertical_speed_{0.8};  // steady.*: above, scans do not vote
   double coast_growth_{0.5};  // a predicted (not seen) object's box grows by this * speed * time
 
+  // The scan callbacks come through tf2 MessageFilters, which call them from whichever thread
+  // makes the scan transformable: the executor's, or the tf listener's own when the tf
+  // arrives after the scan. So the lidar and the depth camera callbacks can run at once,
+  // and both refill points_ / index_. This lock serializes them, and guards what they share
+  // with the map callback, the diagnostics and the lifecycle (tracker_, map_, the counters).
+  std::mutex scan_mutex_;
   std::unique_ptr<ObstacleTracker> tracker_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> map_;
   std::vector<Eigen::Vector3d> points_;  // usable points of the scan, map frame

@@ -72,6 +72,26 @@ std::optional<std::string> notReadyToFly(
 // Why the vehicle cannot navigate now, if it cannot: no valid position or velocity estimate.
 std::optional<std::string> cannotNavigate(const VehicleHealth & h);
 
+// What decides whether auto_arm may ask PX4 for the controller's mode now.
+struct EngageState
+{
+  bool external_mode{true};   // the controller's own PX4 mode (else OFFBOARD)
+  bool registered{false};     // the external mode is registered with PX4
+  int setpoints_streamed{0};  // OFFBOARD: setpoints sent so far
+  bool armed{false};
+  bool airborne{false};       // PX4's land detector
+  bool taking_off{false};     // PX4's Takeoff mode flies the vehicle
+  bool failsafe{false};       // PX4's failsafe flies the vehicle
+};
+
+// OFFBOARD: once PX4 has received a setpoint stream for a while (it refuses the mode
+// before). The external mode, once registered: disarmed (the controller arms next, and
+// the mode's executor flies PX4's Takeoff mode), or already flying in another mode, as
+// after a takeoff from the RC or the PX4 shell: then the mode takes over in the air. Not
+// during PX4's own takeoff (the executor's, or someone else's: it hands over itself), nor
+// while PX4's failsafe flies the vehicle, nor armed on the ground in another mode.
+bool mayEngage(const EngageState & s);
+
 }  // namespace uav_controller_server
 
 #endif  // UAV_CONTROLLER_SERVER__PX4_LINK_HPP_

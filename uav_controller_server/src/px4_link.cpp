@@ -123,6 +123,14 @@ std::optional<std::string> notReadyToFly(
   return std::nullopt;
 }
 
+bool mayEngage(const EngageState & s)
+{
+  if (!s.external_mode) {return s.setpoints_streamed >= 10;}
+  if (!s.registered) {return false;}
+  if (!s.armed) {return true;}
+  return s.airborne && !s.taking_off && !s.failsafe;
+}
+
 std::optional<std::string> cannotNavigate(const VehicleHealth & h)
 {
   if (!h.position_received) {return std::nullopt;}  // only odometry: trust it

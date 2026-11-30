@@ -117,6 +117,11 @@ suffix to versioned messages, PX4's native Zenoh bridge does not.
 
 - With `auto_arm` the controller selects its mode and arms the vehicle itself, which is meant
   for simulation. Otherwise the pilot does both from the RC or ground station.
+- **Already flying:** with `auto_arm`, a vehicle that is airborne in another mode (in Hold
+  after a takeoff from the RC or the PX4 shell, say) is taken over in the air: the
+  controller selects its mode and hovers where the vehicle is. Not during PX4's own Takeoff
+  mode, nor while PX4's failsafe flies it, nor armed on the ground in another mode. Without
+  `auto_arm`, the pilot selects "UAV Nav" in the air for the same result.
 - **PX4's answers:** every mode change and arm request is checked against PX4's
   `VehicleCommandAck`. A refusal (denied, rejected, failed, or no answer within 1.5 s) is
   logged once with the result ("PX4 refused ARM: DENIED"), shown on `/diagnostics`, and

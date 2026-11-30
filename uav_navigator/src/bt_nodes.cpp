@@ -59,7 +59,9 @@ bool WaitForAirborne::airborne()
 BT::NodeStatus WaitForAirborne::onStart()
 {
   if (airborne()) {return BT::NodeStatus::SUCCESS;}
-  RCLCPP_INFO(logger_, "Vehicle not airborne yet: planning will start after takeoff");
+  RCLCPP_INFO(
+    logger_, "Waiting for the controller to fly the vehicle (its takeoff, or its PX4 mode "
+    "taking over in the air): planning starts then");
   return BT::NodeStatus::RUNNING;
 }
 

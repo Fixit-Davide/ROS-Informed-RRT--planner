@@ -23,9 +23,15 @@ a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
   acceleration is limited to `max_accel` (braking up to twice that), and changes by at most
   `max_jerk` (2 m/s³). It tapers off before the speed limit, and braking looks ahead so it
   can ramp in smoothly.
+- **Facing the way:** the nose, and with it the front depth camera, faces the direction of
+  travel. The yaw turns at up to `max_yaw_rate` (1 rad/s) toward the path direction
+  `yaw_lookahead` (0.5 s) ahead, so it turns into a corner before reaching it. The speed
+  waits for it: full speed with the yaw within `heading_tolerance` (0.35 rad, 20°) of that
+  direction, slowing down (through the jerk limit) to a stop at twice it. A path that starts
+  behind the drone is turned toward on the spot before the drone moves. Vertical stretches
+  (a climb) leave the yaw as it is. `heading_tolerance: 0` turns the waiting off.
 - **What PX4 receives:** a `TrajectorySetpoint` with the reference position, velocity and
-  acceleration as feed-forward, plus a yaw that follows the path direction at up to
-  `max_yaw_rate`.
+  acceleration as feed-forward, plus that yaw.
 - **Lag guard:** if the drone falls more than `tracking_lag_soft` (1 m) behind, the
   reference slows down, and it waits at `tracking_lag_max` (2 m).
 - **Limits in flight:** every `path_follower.*` parameter can be changed at runtime:
@@ -44,7 +50,8 @@ tracking error.
 
 ## Tests
 
-The speed profile and the follower with its runtime limits:
+The speed profile and the follower with its runtime limits, turning toward a path behind it
+before moving, and facing the way through a corner:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose

@@ -204,7 +204,11 @@ controller_server:
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
       max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
       max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
-      max_yaw_rate: 1.0               # [rad/s] yaw follows the path tangent
+      max_yaw_rate: 1.0               # [rad/s] yaw follows the path direction
+      heading_tolerance: 0.35         # [rad] full speed with the nose within this of the path
+                                      # direction, a stop at twice it: the drone turns toward
+                                      # the path before moving, the camera facing the way; 0: off
+      yaw_lookahead: 0.5              # [s] the yaw aims at the path direction this far ahead
       tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
       tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
     # A moving object predicted to reach the vehicle within horizon (braking does not help

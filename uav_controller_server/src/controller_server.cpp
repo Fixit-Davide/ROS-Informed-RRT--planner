@@ -604,12 +604,17 @@ void ControllerServer::controlLoop()
       if (!isArmed() || !inControlMode()) {hold_position_ = position_; hold_yaw_ = yaw_;}
       publishSetpoint(hold_position_, hold_yaw_);
       ++offboard_counter_;
-      // PX4 only accepts OFFBOARD after it has received a setpoint stream for a while. The
-      // external mode must have been registered, and is only selected from the ground,
-      // disarmed: once armed, its executor (PX4's Takeoff mode, then the mode) or the pilot
-      // is in charge.
-      const bool can_engage = externalMode() ?
-        px4_mode_->registered() && !isArmed() : offboard_counter_ >= 10;
+      // When the mode may be requested: see mayEngage (px4_link.hpp). Flying already in
+      // another mode, the external mode takes over in the air.
+      EngageState engage;
+      engage.external_mode = externalMode();
+      engage.registered = externalMode() && px4_mode_->registered();
+      engage.setpoints_streamed = offboard_counter_;
+      engage.armed = status_received_ && isArmed();
+      engage.airborne = airborneByLandDetector();
+      engage.taking_off = nav_state_ == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF;
+      engage.failsafe = health_.failsafe;
+      const bool can_engage = mayEngage(engage);
       if (auto_arm_ && !pilot_override_ && status_received_ && can_engage) {
         if (not_ready_ && !isArmed()) {
           RCLCPP_WARN_THROTTLE(
