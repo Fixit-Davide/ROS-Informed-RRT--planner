@@ -1,0 +1,47 @@
+<?xml version="1.0"?>
+<!--
+  The sensor frames of the x500_lidar_3d model, for robot_state_publisher (mapping.launch.py).
+  It sits next to model.sdf, in the model folder that run_px4_sitl.sh links into PX4's
+  Tools/simulation/gz/models, so the Gazebo model and its ROS description stay together; the
+  poses below match the ones in model.sdf. base_link is the vehicle (map -> base_link comes
+  from drone_pose, PX4 odometry).
+
+    base_link
+    |- lidar_link                    16-channel lidar, lidar_z above base_link
+    `- depth_camera_link             front depth camera: camera_x ahead, camera_z up, pitched
+       |                             camera_pitch down (x forward, as the camera looks)
+       `- depth_camera_optical_frame z forward, x right, y down: the depth image and its cloud
+
+  On a real drone, set the arguments to where the sensors are mounted.
+-->
+<robot name="x500_lidar_3d" xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:arg name="base_frame" default="base_link"/>
+  <xacro:arg name="lidar_frame" default="lidar_link"/>
+  <xacro:arg name="lidar_z" default="0.30"/>
+  <xacro:arg name="camera_x" default="0.12"/>
+  <xacro:arg name="camera_z" default="0.05"/>
+  <xacro:arg name="camera_pitch" default="0.349"/>
+
+  <link name="$(arg base_frame)"/>
+
+  <link name="$(arg lidar_frame)"/>
+  <joint name="lidar_joint" type="fixed">
+    <parent link="$(arg base_frame)"/>
+    <child link="$(arg lidar_frame)"/>
+    <origin xyz="0 0 $(arg lidar_z)" rpy="0 0 0"/>
+  </joint>
+
+  <link name="depth_camera_link"/>
+  <joint name="depth_camera_joint" type="fixed">
+    <parent link="$(arg base_frame)"/>
+    <child link="depth_camera_link"/>
+    <origin xyz="$(arg camera_x) 0 $(arg camera_z)" rpy="0 $(arg camera_pitch) 0"/>
+  </joint>
+
+  <link name="depth_camera_optical_frame"/>
+  <joint name="depth_camera_optical_joint" type="fixed">
+    <parent link="depth_camera_link"/>
+    <child link="depth_camera_optical_frame"/>
+    <origin xyz="0 0 0" rpy="${-pi/2} 0 ${-pi/2}"/>
+  </joint>
+</robot>
