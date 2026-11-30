@@ -18,6 +18,7 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
 
 namespace uav_nav_core
@@ -45,6 +46,10 @@ public:
   // isFree, and every voxel the box covers has been seen by the lidar (false when the map
   // has no seen layer).
   bool isKnownFree(const Eigen::Vector3d & p) const;
+  // The fraction of the voxels the box centred at `p` covers that have been seen by the
+  // sensors. 1 when the map is null or has no seen layer: nothing is known about unseen
+  // space then, so nothing is limited by it. 0 for an unusable position.
+  double seenFraction(const Eigen::Vector3d & p) const;
   // Distance from the box centred at `p` to the closest occupied voxel or obstacle box (0 if
   // overlapping).
   double clearance(const Eigen::Vector3d & p) const;
@@ -69,6 +74,14 @@ private:
 // directions (never down: the ground), to the first free position plus `margin` of free space
 // beyond it, within max_distance and with z in [min_z, max_z]. The way may cross what the box
 // is in, not anything behind it. Nothing if no such way (or `p` is free: nothing to do).
+// The first arc length in [s0, s1] (sampled every `step`) where less than min_fraction of
+// the robot box has been seen, or nothing if the box is seen enough all along. The
+// controller keeps its stop point before it, so the vehicle can always stop in space the
+// sensors have seen: unknown space is not assumed free at speed.
+std::optional<double> firstUnseen(
+  const CollisionWorld & world, const ArcLengthPath & path, double s0, double s1, double step,
+  double min_fraction);
+
 struct WayOut
 {
   Eigen::Vector3d position;

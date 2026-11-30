@@ -205,6 +205,19 @@ bool OccupancySnapshot::allSeen(const CoordT & lo, const CoordT & hi) const
   return all;
 }
 
+size_t OccupancySnapshot::countSeen(const CoordT & lo, const CoordT & hi) const
+{
+  if (!tracks_seen_) {return 0;}
+  size_t n = 0;
+  forEachChunkInBox(
+    seen_, lo, hi, [&n](const ChunkBits * ch, uint64_t mask, int z0, int z1) {
+      if (!ch) {return true;}
+      for (int z = z0; z <= z1; ++z) {n += static_cast<size_t>(__builtin_popcountll(ch->words[z] & mask));}
+      return true;
+    });
+  return n;
+}
+
 // ============================================================================
 // OccupancyMap
 // ============================================================================

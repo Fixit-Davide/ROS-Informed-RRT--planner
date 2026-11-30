@@ -210,6 +210,8 @@ public:
   bool isSeen(const Bonxai::CoordT & c) const;
   // True if every voxel with lo <= coord <= hi has been seen (false without a seen layer).
   bool allSeen(const Bonxai::CoordT & lo, const Bonxai::CoordT & hi) const;
+  // How many voxels with lo <= coord <= hi have been seen (0 without a seen layer).
+  size_t countSeen(const Bonxai::CoordT & lo, const Bonxai::CoordT & hi) const;
   // The seen bits of the chunk with this key, or null if none of its voxels was seen.
   const ChunkBits * seenChunk(const Bonxai::CoordT & key) const {return seen_.get(key);}
   template<typename F>

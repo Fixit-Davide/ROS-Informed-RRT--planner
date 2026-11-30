@@ -29,6 +29,10 @@ the x500 airframe plus a safety margin.
   voxel above it, within 2 m, and every voxel from the box's top up to it is unseen, the box
   is not free. The lidar often maps only the top of a person far off; a path under that band
   would fly through their legs. Once the lidar has seen under it, the space is flyable.
+- **Seen fraction** (`seenFraction`): the share of the box's voxels the sensors have seen,
+  counted with one popcount per chunk layer. `firstUnseen` walks a path and returns the first
+  arc length where it drops below a threshold; the controller keeps its stop point before
+  it (see [unseen space](../uav_controller_server/README.md#unseen-space)).
 - **Segments:** a segment is free when every sample along it, every
   `collision_check_resolution` (0.1 m), is free.
 - **Clearance:** the distance from the box to the nearest occupied voxel, used by the

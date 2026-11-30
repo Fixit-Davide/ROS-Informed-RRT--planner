@@ -173,6 +173,42 @@ TEST(CollisionWorld, UnseenSpaceUnderAnObstacleIsNotFree)
   EXPECT_TRUE(CollisionWorld(map.snapshot(), box).isFree(under));
 }
 
+TEST(CollisionWorld, SeenFractionAndTheFirstUnseenPartOfAPath)
+{
+  // A wall at x = 5 seen from the origin: the space in front is seen, behind it is not.
+  OccupancyMap map(MapOptions{});
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  const auto snap = map.snapshot();
+  const CollisionWorld world(snap, Eigen::Vector3d(0.9, 0.9, 0.6));
+  EXPECT_GT(world.seenFraction({2.0, 0.0, 2.0}), 0.9);
+  EXPECT_DOUBLE_EQ(world.seenFraction({8.0, 0.0, 2.0}), 0.0);
+  EXPECT_DOUBLE_EQ(world.seenFraction({2.0, 0.0, std::nan("")}), 0.0);
+  // countSeen agrees with isSeen voxel by voxel.
+  const Bonxai::CoordT lo{20, -5, 7}, hi{30, 5, 12};
+  size_t n = 0;
+  for (int32_t x = lo.x; x <= hi.x; ++x) {
+    for (int32_t y = lo.y; y <= hi.y; ++y) {
+      for (int32_t z = lo.z; z <= hi.z; ++z) {n += snap->isSeen({x, y, z});}
+    }
+  }
+  EXPECT_EQ(snap->countSeen(lo, hi), n);
+  EXPECT_GT(n, 0u);
+
+  // A path through the wall and on: unseen where the box reaches past the wall.
+  const uav_nav_core::ArcLengthPath path({{0.0, 0.0, 2.0}, {9.0, 0.0, 2.0}});
+  const auto s = uav_nav_core::firstUnseen(world, path, 0.5, 9.0, 0.1, 0.6);
+  ASSERT_TRUE(s.has_value());
+  EXPECT_GT(*s, 4.5);
+  EXPECT_LT(*s, 5.8);
+  // Within the seen part only: nothing.
+  EXPECT_FALSE(uav_nav_core::firstUnseen(world, path, 0.5, 4.0, 0.1, 0.6).has_value());
+  // A map without a seen layer limits nothing.
+  const auto no_seen = std::make_shared<const uav_nav_core::OccupancySnapshot>(0.2, snap->voxels());
+  const CollisionWorld blind(no_seen, Eigen::Vector3d(0.9, 0.9, 0.6));
+  EXPECT_DOUBLE_EQ(blind.seenFraction({8.0, 0.0, 2.0}), 1.0);
+  EXPECT_FALSE(uav_nav_core::firstUnseen(blind, path, 0.5, 9.0, 0.1, 0.6).has_value());
+}
+
 TEST(CollisionWorld, WayOutOfAnObstacle)
 {
   // A wall at x = 5.0 .. 5.2 (z up to ~4 m), the vehicle box (1 m) half in it.
