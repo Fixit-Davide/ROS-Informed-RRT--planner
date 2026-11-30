@@ -52,6 +52,10 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   each moving object's box and recent trail from the map (`dynamic_obstacles.topic`): what
   was mapped of it before it was recognised as moving. Cleared voxels become unseen, not
   free; the next hit maps them again.
+- **Threads:** the scans come through tf message filters, which call back from the
+  executor's thread or the tf listener's own; one lock keeps the two sensors' scans, the
+  clearing of moving objects, forgetting, publishing, the services and the diagnostics from
+  touching the map at the same time.
 - **Timing:** a scan is held back by a tf message filter until `map → sensor frame` is known
   at its stamp. In SITL, inserting a 16-channel scan takes about 3–4 ms, and the map of the
   walls world takes about 0.3 MB. A 320 × 240 depth image is 77k points, but the rays are

@@ -166,6 +166,7 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
     // Without scans (lidar off, map just reset) subscribers still get a map regularly.
     republish_timer_ = create_wall_timer(
       std::chrono::duration<double>(republish_period_), [this]() {
+        std::lock_guard<std::recursive_mutex> lock(map_mutex_);
         if (!published_since_tick_) {publishMap(now(), true);}
         published_since_tick_ = false;
       });
@@ -173,7 +174,10 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
   if (keyframe_period_ > 0.0) {
     // Lets late subscribers of the updates (and recordings) start from a whole map.
     keyframe_timer_ = create_wall_timer(
-      std::chrono::duration<double>(keyframe_period_), [this]() {publishUpdate(now(), true);});
+      std::chrono::duration<double>(keyframe_period_), [this]() {
+        std::lock_guard<std::recursive_mutex> lock(map_mutex_);
+        publishUpdate(now(), true);
+      });
   }
   if (forget_radius_ > 0.0 && forget_period_ > 0.0) {
     forget_timer_ = create_wall_timer(
@@ -213,6 +217,7 @@ MapServer::CallbackReturn MapServer::on_cleanup(const rclcpp_lifecycle::State &)
   marker_pub_.reset();
   updates_pub_.reset();
   map_pub_.reset();
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   last_marker_snapshot_.reset();
   last_snapshot_.reset();
   map_.reset();
@@ -228,6 +233,7 @@ MapServer::CallbackReturn MapServer::on_shutdown(const rclcpp_lifecycle::State &
 
 void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_) {return;}
   geometry_msgs::msg::TransformStamped tf;
   try {
@@ -380,6 +386,7 @@ void MapServer::publishMarkers(
 
 void MapServer::resetMap()
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!map_) {return;}
   map_->reset();
   std::string restored;
@@ -400,6 +407,7 @@ void MapServer::resetMap()
 
 void MapServer::forgetFar()
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_ || !last_origin_) {return;}
   const size_t n = map_->forget(*last_origin_, forget_radius_);
   if (n == 0) {return;}
@@ -412,6 +420,7 @@ void MapServer::forgetFar()
 
 void MapServer::obstaclesCallback(const uav_nav_msgs::msg::DynamicObstacleArray & msg)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_) {return;}
   ++obstacle_msgs_;
   if (!msg.header.frame_id.empty() && msg.header.frame_id != map_frame_) {
@@ -436,6 +445,7 @@ void MapServer::saveMap(
   const std::shared_ptr<uav_nav_msgs::srv::SaveMap::Request> req,
   std::shared_ptr<uav_nav_msgs::srv::SaveMap::Response> res)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   const std::string file = req->filename.empty() ? map_file_ : req->filename;
   if (!map_ || file.empty()) {
     res->success = false;
@@ -459,6 +469,7 @@ void MapServer::loadMap(
   const std::shared_ptr<uav_nav_msgs::srv::LoadMap::Request> req,
   std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   const std::string file = req->filename.empty() ? map_file_ : req->filename;
   if (!map_ || file.empty()) {
     res->success = false;
@@ -485,6 +496,7 @@ void MapServer::loadMap(
 
 void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   using diagnostic_msgs::msg::DiagnosticStatus;
   const rclcpp::Time t = now();
   const double period = last_diag_time_ ? (t - *last_diag_time_).seconds() : 0.0;

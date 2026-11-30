@@ -11,6 +11,7 @@
 #define UAV_MAP_SERVER__MAP_SERVER_HPP_
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -90,6 +91,12 @@ private:
   std::string obstacles_topic_;  // empty: no clearing of moving objects
   double clear_margin_{0.1};     // [m] around each object's box
 
+  // The cloud callbacks come through tf2 MessageFilters, which call them from whichever
+  // thread makes a scan transformable: the executor's or the tf listener's own. This lock
+  // keeps them from inserting into the map at the same time as each other, or as the
+  // executor's moving-object clearing, forgetting, publishing, services and diagnostics.
+  // Recursive: some of those call one another (a reset publishes the map).
+  std::recursive_mutex map_mutex_;
   std::unique_ptr<uav_nav_core::OccupancyMap> map_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
   std::vector<Eigen::Vector3d> cloud_points_;
