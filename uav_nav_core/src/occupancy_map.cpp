@@ -296,9 +296,10 @@ size_t OccupancyMap::insert(
     const bool hit = d2 < max_range_sqr && i < n_hits;
     const bool in_range = d2 < max_range_sqr;
     const CoordT c = coordOf(in_range ? p : Eigen::Vector3d(origin + v / std::sqrt(d2) * options_.max_range));
+    const bool existed = accessor.value(c, false) != nullptr;
     MapCell * cell = cellOf(c);
     if (cell->flags == MapCell::kUnseen) {
-      ray_targets_.emplace_back(c, cell);
+      ray_targets_.push_back({c, cell, existed});
       cell->flags = MapCell::kFree;
     }
     if (hit) {cell->flags = MapCell::kHit;}  // a hit wins over a miss within one scan
@@ -315,17 +316,54 @@ size_t OccupancyMap::insert(
       return true;
     };
   const CoordT c_origin = coordOf(origin);
-  for (const auto & [c_end, cell] : ray_targets_) {
+  for (const auto & [c_end, cell, existed] : ray_targets_) {
     if (options_.exact_rays) {
       Bonxai::ExactRayIterator(origin, c_origin, c_end, options_.resolution, visit);
     } else {
       Bonxai::RayIterator(c_origin, c_end, visit);
     }
   }
-  for (const auto & [c, cell] : ray_targets_) {
+  appeared_.clear();
+  for (const auto & [c, cell, existed] : ray_targets_) {
+    const bool was = occupied(*cell);
     apply(c, cell, cell->flags == MapCell::kHit ? hit_ : miss_);
-    cell->flags = MapCell::kUnseen;
+    if (existed && !was && occupied(*cell)) {appeared_.push_back(c);}
   }
+  // Under an obstacle that appeared in space seen free: unseen again, down to
+  // unsee_below_new, unless this scan saw through it (its flags are still set here) or an
+  // occupied voxel comes first. Rays and endpoints are all applied: no cell pointer of this
+  // scan is invalidated (setCellOff only clears the cell's bit).
+  if (options_.unsee_below_new > 0.0 && !appeared_.empty()) {
+    const int32_t depth = static_cast<int32_t>(std::ceil(options_.unsee_below_new / options_.resolution));
+    const int32_t z_min = static_cast<int32_t>(std::floor(options_.min_z / options_.resolution));
+    const double range2 = options_.unsee_max_range * options_.unsee_max_range;
+    // An existing surface: occupied now, and not one of the voxels that turned occupied in
+    // this scan (those are the new thing itself).
+    std::unordered_set<CoordT, CoordHash> fresh(appeared_.begin(), appeared_.end());
+    const auto surface = [&](const CoordT & c) {
+        const MapCell * cell = accessor.value(c, false);
+        return cell && occupied(*cell) && !fresh.count(c);
+      };
+    const auto besideSurface = [&](const CoordT & c) {
+        return surface({c.x + 1, c.y, c.z}) || surface({c.x - 1, c.y, c.z}) ||
+               surface({c.x, c.y + 1, c.z}) || surface({c.x, c.y - 1, c.z});
+      };
+    for (const CoordT & top : appeared_) {
+      const double dx = (top.x + 0.5) * options_.resolution - origin.x();
+      const double dy = (top.y + 0.5) * options_.resolution - origin.y();
+      if (dx * dx + dy * dy > range2 || besideSurface(top)) {continue;}
+      for (int32_t z = top.z - 1; z >= std::max(top.z - depth, z_min); --z) {
+        const CoordT c{top.x, top.y, z};
+        MapCell * cell = accessor.value(c, false);
+        if (!cell) {continue;}  // unseen already
+        if (occupied(*cell) || cell->flags != MapCell::kUnseen || besideSurface(c)) {break;}
+        accessor.setCellOff(c);
+        seen_dirty_.insert(ChunkBits::keyOf(c));
+        ++unseen_below_new_;
+      }
+    }
+  }
+  for (const auto & target : ray_targets_) {target.cell->flags = MapCell::kUnseen;}
   for (MapCell * cell : traversed_) {cell->flags = MapCell::kUnseen;}
   ray_targets_.clear();
   traversed_.clear();

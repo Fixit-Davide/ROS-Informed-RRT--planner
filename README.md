@@ -168,8 +168,9 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
   around. The controller keeps the drone able to stop in seen space, so it crawls (about
   0.6 m/s) where a path leads into space nothing has seen yet.
 - **Fresh obstacles close in front:** when something appears right in front of the drone (a
-  sliding door closing), its lower part is not seen at close range while the space below was
-  seen free earlier, and the planner may duck under it, down to the planning floor (0.5 m).
+  sliding door closing), the space under it now counts as unseen until the sensors see
+  through it. The SITL door runs never reproduced the old duck-under, with or without it, so
+  the fix is checked by unit tests only.
 - **Below the lidar:** to the sides and behind, a person closer than about 2 m is below the
   lidar's ±15° view and is followed by prediction only.
 - **Moving objects are columns:** the drone goes round or over a flying object, never under.

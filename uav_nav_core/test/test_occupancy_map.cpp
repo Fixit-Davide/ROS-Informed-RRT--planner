@@ -71,6 +71,98 @@ TEST(OccupancyMap, RemovedObstacleIsClearedByLaterScans)
   EXPECT_TRUE(snap->isOccupied(coordOf({8.05, 0.0, 2.0}, 0.2)));
 }
 
+// The top of a door at x = 3 (z 1.6 to 2.6), as the lidar sees it up close: no rays below.
+std::vector<Eigen::Vector3d> doorTop()
+{
+  std::vector<Eigen::Vector3d> pts;
+  for (double y = -1.0; y <= 1.0; y += 0.05) {
+    for (double z = 1.6; z <= 2.6; z += 0.05) {pts.emplace_back(3.05, y, z);}
+  }
+  return pts;
+}
+
+// The wall at x = 6 and the ground in front of it (below the band: it clears down to it), as
+// the lidar sees them from afar: everything up to the wall is seen.
+std::vector<Eigen::Vector3d> wallAndGround()
+{
+  auto pts = wall(6.05);
+  for (double x = 0.5; x <= 6.0; x += 0.05) {
+    for (double y = -3.0; y <= 3.0; y += 0.1) {pts.emplace_back(x, y, 0.0);}
+  }
+  return pts;
+}
+
+TEST(OccupancyMap, SpaceUnderAnObstacleThatAppearsInSeenSpaceBecomesUnseen)
+{
+  for (const double depth : {0.0, 2.0}) {
+    MapOptions o;
+    o.unsee_below_new = depth;
+    OccupancyMap map(o);
+    for (int i = 0; i < 3; ++i) {map.insert(wallAndGround(), kOrigin);}  // seen free to x = 6
+    const Eigen::Vector3d below(3.1, 0.0, 1.0);
+    ASSERT_TRUE(map.snapshot()->isSeen(coordOf(below, 0.2)));
+    // Beside the door (more than a voxel away from it): their seen state, before.
+    std::vector<Bonxai::CoordT> beside;
+    for (const double y : {-2.0, -1.6, 1.6, 2.0}) {
+      for (const double z : {0.6, 1.0, 1.4}) {beside.push_back(coordOf({3.1, y, z}, 0.2));}
+    }
+    std::vector<bool> seen_before;
+    for (const auto & c : beside) {seen_before.push_back(map.snapshot()->isSeen(c));}
+    for (int i = 0; i < 4; ++i) {map.insert(doorTop(), kOrigin);}
+    const auto snap = map.snapshot();
+    ASSERT_TRUE(snap->isOccupied(coordOf({3.05, 0.0, 2.0}, 0.2)));
+    const CollisionWorld world(snap, Eigen::Vector3d(0.9, 0.9, 0.6));
+    if (depth == 0.0) {
+      // Off: the space under the door keeps its old "seen free": a path can duck under it.
+      EXPECT_TRUE(snap->isSeen(coordOf(below, 0.2)));
+      EXPECT_TRUE(world.isFree(below));
+      EXPECT_EQ(map.unseenBelowNew(), 0u);
+    } else {
+      // On: unseen below it, down to the band; the space under the door is blocked.
+      EXPECT_FALSE(snap->isSeen(coordOf(below, 0.2)));
+      EXPECT_FALSE(snap->isSeen(coordOf({3.1, 0.0, 0.4}, 0.2)));
+      EXPECT_FALSE(world.isFree(below));
+      EXPECT_GT(map.unseenBelowNew(), 0u);
+      // Beside the door nothing changed.
+      for (size_t i = 0; i < beside.size(); ++i) {EXPECT_EQ(snap->isSeen(beside[i]), seen_before[i]);}
+      // Once the sensors see through it again it is free again.
+      for (int i = 0; i < 3; ++i) {map.insert(wallAndGround(), kOrigin);}
+      EXPECT_TRUE(map.snapshot()->isSeen(coordOf(below, 0.2)));
+    }
+  }
+}
+
+TEST(OccupancyMap, OnlySomethingNewUpCloseMakesTheSpaceUnderItUnseen)
+{
+  // Beyond unsee_max_range: the door top 3 m away, the range 2 m.
+  {
+    MapOptions o;
+    o.unsee_max_range = 2.0;
+    OccupancyMap map(o);
+    for (int i = 0; i < 3; ++i) {map.insert(wallAndGround(), kOrigin);}
+    for (int i = 0; i < 4; ++i) {map.insert(doorTop(), kOrigin);}
+    EXPECT_EQ(map.unseenBelowNew(), 0u);
+    EXPECT_TRUE(map.snapshot()->isSeen(coordOf({3.1, 0.0, 1.0}, 0.2)));
+  }
+  // Next to an existing surface: a wall at x = 3 already mapped, then voxels just in front of
+  // its face turn occupied (the face seen a voxel off, at a grazing angle).
+  {
+    OccupancyMap map(MapOptions{});
+    std::vector<Eigen::Vector3d> scene = wallAndGround();
+    for (double y = -1.0; y <= 1.0; y += 0.05) {
+      for (double z = 0.5; z <= 3.0; z += 0.05) {scene.emplace_back(3.25, y, z);}
+    }
+    for (int i = 0; i < 4; ++i) {map.insert(scene, kOrigin);}
+    std::vector<Eigen::Vector3d> off_face;
+    for (double y = -1.0; y <= 1.0; y += 0.05) {
+      for (double z = 1.6; z <= 3.0; z += 0.05) {off_face.emplace_back(3.05, y, z);}
+    }
+    for (int i = 0; i < 4; ++i) {map.insert(off_face, kOrigin);}
+    ASSERT_TRUE(map.snapshot()->isOccupied(coordOf({3.05, 0.0, 2.0}, 0.2)));
+    EXPECT_EQ(map.unseenBelowNew(), 0u);
+  }
+}
+
 TEST(OccupancyMap, ResetEmptiesTheMap)
 {
   OccupancyMap map(MapOptions{});

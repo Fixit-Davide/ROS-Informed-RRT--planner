@@ -39,6 +39,8 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("sensor_model.min", 0.12);
   declare_parameter<double>("sensor_model.max", 0.97);
   declare_parameter<bool>("exact_rays", true);
+  declare_parameter<double>("unsee_below_new", 2.0);
+  declare_parameter<double>("unsee_max_range", 5.0);
   declare_parameter<double>("republish_period", 1.0);
   declare_parameter<double>("markers.publish_rate_hz", 2.0);
   declare_parameter<double>("markers.max_z", 5.0);
@@ -74,6 +76,8 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   map_options_.clamp_min = get_parameter("sensor_model.min").as_double();
   map_options_.clamp_max = get_parameter("sensor_model.max").as_double();
   map_options_.exact_rays = get_parameter("exact_rays").as_bool();
+  map_options_.unsee_below_new = std::max(0.0, get_parameter("unsee_below_new").as_double());
+  map_options_.unsee_max_range = std::max(0.0, get_parameter("unsee_max_range").as_double());
   republish_period_ = get_parameter("republish_period").as_double();
   scan_timeout_ = get_parameter("diagnostics.scan_timeout").as_double();
   const double marker_rate = get_parameter("markers.publish_rate_hz").as_double();
@@ -276,10 +280,11 @@ void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
     const double n = static_cast<double>(scans_since_log_);
     RCLCPP_INFO(
       get_logger(), "Map: %zu scans, %zu occupied voxels, %.2f MB; per scan %.2f ms insert + "
-      "%.2f ms snapshot and publish (%zu intra-process / %zu total subscribers)", scans_total_,
+      "%.2f ms snapshot and publish (%zu intra-process / %zu total subscribers), %zu voxels "
+      "unseen under new obstacles", scans_total_,
       last_snapshot_->size(), static_cast<double>(map_->memoryUsage()) / (1024.0 * 1024.0),
       insert_ms_sum_ / n, snapshot_ms_sum_ / n, map_pub_->get_intra_process_subscription_count(),
-      map_pub_->get_subscription_count());
+      map_pub_->get_subscription_count(), map_->unseenBelowNew());
     insert_ms_sum_ = snapshot_ms_sum_ = 0.0;
     scans_since_log_ = 0;
   }
@@ -531,6 +536,7 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
     stat.addf("seen chunks (8^3 voxels)", "%zu", last_snapshot_->seenChunkCount());
   }
   stat.addf("voxels forgotten (total)", "%zu", forgotten_total_);
+  if (map_) {stat.addf("voxels unseen under new obstacles (total)", "%zu", map_->unseenBelowNew());}
   if (!obstacles_topic_.empty()) {
     stat.addf("moving-object messages", "%zu", obstacle_msgs_);
     stat.addf("voxels cleared under moving objects (total)", "%zu", cleared_total_);

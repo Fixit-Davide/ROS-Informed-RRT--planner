@@ -43,6 +43,18 @@ struct MapOptions
   double clamp_min{0.12};
   double clamp_max{0.97};
   bool exact_rays{true};   // exact voxel traversal (false: faster Bresenham approximation)
+  // [m] An obstacle that appears in space seen free before (a sliding door closing, something
+  // moved in) is often seen only in part at close range: the lidar sees its top, not the
+  // space below it, which keeps its old "free" state. When a voxel seen free turns occupied,
+  // the free voxels below it, down to this depth, that this scan did not see through are made
+  // unseen again; the collision check then treats the space under the obstacle as blocked
+  // (unseen space under an obstacle) until the sensors see through it. 0: off.
+  // Only for something new up close: a voxel within unsee_max_range of the sensor
+  // (horizontally) with no occupied horizontal neighbour before the scan (not the flicker of
+  // an existing surface, a wall face seen at a grazing angle). The column stops at a voxel
+  // beside an occupied one: an existing surface bounds the space there.
+  double unsee_below_new{2.0};
+  double unsee_max_range{5.0};  // [m]
 };
 
 struct CoordHash
@@ -280,6 +292,8 @@ public:
   // previous call (the same snapshot if none did); `delta`, if given, gets those changes.
   std::shared_ptr<const OccupancySnapshot> snapshot(MapDelta * delta = nullptr);
   size_t memoryUsage() const;  // [bytes]
+  // Voxels made unseen under newly appeared obstacles (unsee_below_new), in all.
+  size_t unseenBelowNew() const {return unseen_below_new_;}
   const MapOptions & options() const {return options_;}
 
   // The whole probabilistic map (free space included) as a Bonxai serialized grid. load()
@@ -299,12 +313,20 @@ private:
   int32_t hit_, miss_, clamp_min_, clamp_max_, threshold_;
   std::unique_ptr<Grid> grid_;
   std::vector<Eigen::Vector3d> filtered_, clipped_;
-  std::vector<std::pair<Bonxai::CoordT, MapCell *>> ray_targets_;
+  struct RayTarget
+  {
+    Bonxai::CoordT coord;
+    MapCell * cell;
+    bool existed;  // the voxel had been seen before this scan
+  };
+  std::vector<RayTarget> ray_targets_;
+  std::vector<Bonxai::CoordT> appeared_;  // seen free before, occupied after this scan
   std::vector<MapCell *> traversed_;
   // Chunks with a voxel that changed state since the last snapshot / that were first seen
   // or forgotten.
   std::unordered_set<Bonxai::CoordT, CoordHash> dirty_, seen_dirty_;
   std::shared_ptr<const OccupancySnapshot> snapshot_;
+  size_t unseen_below_new_{0};
 };
 
 }  // namespace uav_nav_core

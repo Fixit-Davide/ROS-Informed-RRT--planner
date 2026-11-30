@@ -64,6 +64,14 @@ map_server:
       min: 0.12
       max: 0.97
     exact_rays: true                  # false: Bresenham rays, ~20 % faster, slightly coarser
+    # An obstacle appearing in space seen free (a sliding door closing) is often seen only in
+    # part up close: its top, not the space below. The free voxels below a voxel that turns
+    # occupied there, down to this depth [m], become unseen again, so the space under it
+    # counts as blocked until the sensors see through it. 0: off. Only for something new up
+    # close: within unsee_max_range [m] of the sensor, with no occupied voxel beside it
+    # before (not the flicker of a wall face); the column stops beside an occupied voxel.
+    unsee_below_new: 2.0
+    unsee_max_range: 5.0
     republish_period: 1.0             # [s] republish the map when it did not change
     updates:
       keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
