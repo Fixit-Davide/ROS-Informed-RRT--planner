@@ -64,6 +64,14 @@ map_server:
       min: 0.12
       max: 0.97
     exact_rays: true                  # false: Bresenham rays, ~20 % faster, slightly coarser
+    # An obstacle appearing in space seen free (a sliding door closing) is often seen only in
+    # part up close: its top, not the space below. The free voxels below a voxel that turns
+    # occupied there, down to this depth [m], become unseen again, so the space under it
+    # counts as blocked until the sensors see through it. 0: off. Only for something new up
+    # close: within unsee_max_range [m] of the sensor, with no occupied voxel beside it
+    # before (not the flicker of a wall face); the column stops beside an occupied voxel.
+    unsee_below_new: 2.0
+    unsee_max_range: 5.0
     republish_period: 1.0             # [s] republish the map when it did not change
     updates:
       keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
@@ -126,6 +134,14 @@ perception:
       partial_view_fraction: 0.5      # a view of less of its height (its top) does not move it
       max_accel: 4.0                  # [m/s^2] the velocity estimate changes this fast at most
       trail_time: 2.0                 # [s] where it was, cleared from the map
+      # An object flying, with the space under it seen empty on floating_confirm scans in a
+      # row (its bottom floating_clearance above ground_z and view_margin above the lower edge
+      # of the lidar's view, no point under it), keeps its own height: the drone may pass
+      # under it. Other moving objects reach down to the ground.
+      ground_z: 0.0                   # [m]
+      floating_clearance: 1.0         # [m]
+      view_margin: 0.3                # [m]
+      floating_confirm: 3
     # Scans taken while the sensor turns or climbs faster than this do not count towards
     # calling a track moving: the pose, and so where the scan lands in the map, is least sure.
     steady:
@@ -193,6 +209,15 @@ controller_server:
     acceptance_radius: 0.3            # [m]
     takeoff_altitude: 2.0             # [m] above the arming position
     stop_margin: 0.5                  # [m] stop this far before a newly blocked path section
+    # Unknown space is not flown at speed: the stop point stays before the first part of the
+    # path ahead the sensors have not seen (less than min_fraction of the robot box), so the
+    # drone can always stop in seen space. It still moves into unseen space at a crawl (the
+    # speed that stops within lead: ~0.6 m/s for 0.5 m) until it is seen.
+    seen_space:
+      enabled: true
+      min_fraction: 0.6               # of the robot box's voxels seen
+      lead: 0.5                       # [m] always allowed ahead of the reference
+      check_distance: 6.0             # [m] looked ahead (more than the stopping distance)
     # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
     # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
     # position + velocity + acceleration feed-forward, so the drone flies through waypoints
@@ -204,6 +229,8 @@ controller_server:
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
       max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
       max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
+      corner_deviation: 0.15          # [m] corners slow enough to stay within this of the corner
+                                      # point (PX4 overshoots: 0.6 m/s at 90 deg); 0: off
       max_yaw_rate: 1.0               # [rad/s] yaw follows the path direction
       heading_tolerance: 0.35         # [rad] full speed with the nose within this of the path
                                       # direction, a stop at twice it: the drone turns toward

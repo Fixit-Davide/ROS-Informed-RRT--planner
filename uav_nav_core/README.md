@@ -29,6 +29,10 @@ the x500 airframe plus a safety margin.
   voxel above it, within 2 m, and every voxel from the box's top up to it is unseen, the box
   is not free. The lidar often maps only the top of a person far off; a path under that band
   would fly through their legs. Once the lidar has seen under it, the space is flyable.
+- **Seen fraction** (`seenFraction`): the share of the box's voxels the sensors have seen,
+  counted with one popcount per chunk layer. `firstUnseen` walks a path and returns the first
+  arc length where it drops below a threshold; the controller keeps its stop point before
+  it (see [unseen space](../uav_controller_server/README.md#unseen-space)).
 - **Segments:** a segment is free when every sample along it, every
   `collision_check_resolution` (0.1 m), is free.
 - **Clearance:** the distance from the box to the nearest occupied voxel, used by the
@@ -50,8 +54,11 @@ replan, because RRT* paths hug the boundary they are planned with.
 
 Both worlds also hold the moving objects as extra boxes: each object swept along its
 velocity over `dynamic_obstacles.prediction_time`, and reaching down to the ground (what the
-lidar saw of a person far off is a floating slice, and a planner routed under it). A state is
-free when the robot box overlaps neither an occupied voxel nor one of those boxes.
+lidar saw of a person far off is a floating slice, and a planner routed under it). Only an
+object the perception node saw flying, with the space under it empty
+([`floating`](../uav_perception/README.md#flying-objects)), keeps its own height, so the drone
+may pass under it. A state is free when the robot box overlaps neither an occupied voxel nor
+one of those boxes.
 `isKnownFree` additionally needs every voxel under the box to have been seen.
 
 ## Plugin interfaces
@@ -76,11 +83,15 @@ colcon test --packages-select uav_nav_core && colcon test-result --verbose
 Map and collision checks, the incremental snapshots (same voxels as Bonxai's
 `ProbabilisticMap`, shared chunks, exact deltas, box queries, save / load), the seen layer
 (against Bonxai's cells, through the change stream), forgetting, clearing a box, rays to the
-ground clearing what stood there, unseen space under an obstacle, the way out of an
-obstacle, moving-object boxes reaching the ground, the change stream and its assembler,
+ground clearing what stood there, unseen space under an obstacle, the space under an
+obstacle that appears up close becoming unseen (and not under the flicker of a wall face, nor
+beyond `unsee_max_range`), the seen fraction of a box and the first unseen part of a path, the
+way out of an obstacle, moving-object boxes reaching the ground unless floating, the change
+stream and its assembler,
 polylines, the arc-length path and the `VoxelMap` adapter.
 
 ## Known issues
 
-- **Moving objects are columns:** their boxes reach the ground, so the drone goes round or
-  over a flying object, never under it.
+- **Flying objects:** a moving object keeps its own height only once the lidar has seen the
+  space under it empty on 3 scans in a row; until then (or seen from too close to tell) its
+  box reaches the ground, and the drone goes round or over it.

@@ -39,6 +39,8 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("sensor_model.min", 0.12);
   declare_parameter<double>("sensor_model.max", 0.97);
   declare_parameter<bool>("exact_rays", true);
+  declare_parameter<double>("unsee_below_new", 2.0);
+  declare_parameter<double>("unsee_max_range", 5.0);
   declare_parameter<double>("republish_period", 1.0);
   declare_parameter<double>("markers.publish_rate_hz", 2.0);
   declare_parameter<double>("markers.max_z", 5.0);
@@ -74,6 +76,8 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   map_options_.clamp_min = get_parameter("sensor_model.min").as_double();
   map_options_.clamp_max = get_parameter("sensor_model.max").as_double();
   map_options_.exact_rays = get_parameter("exact_rays").as_bool();
+  map_options_.unsee_below_new = std::max(0.0, get_parameter("unsee_below_new").as_double());
+  map_options_.unsee_max_range = std::max(0.0, get_parameter("unsee_max_range").as_double());
   republish_period_ = get_parameter("republish_period").as_double();
   scan_timeout_ = get_parameter("diagnostics.scan_timeout").as_double();
   const double marker_rate = get_parameter("markers.publish_rate_hz").as_double();
@@ -166,6 +170,7 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
     // Without scans (lidar off, map just reset) subscribers still get a map regularly.
     republish_timer_ = create_wall_timer(
       std::chrono::duration<double>(republish_period_), [this]() {
+        std::lock_guard<std::recursive_mutex> lock(map_mutex_);
         if (!published_since_tick_) {publishMap(now(), true);}
         published_since_tick_ = false;
       });
@@ -173,7 +178,10 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
   if (keyframe_period_ > 0.0) {
     // Lets late subscribers of the updates (and recordings) start from a whole map.
     keyframe_timer_ = create_wall_timer(
-      std::chrono::duration<double>(keyframe_period_), [this]() {publishUpdate(now(), true);});
+      std::chrono::duration<double>(keyframe_period_), [this]() {
+        std::lock_guard<std::recursive_mutex> lock(map_mutex_);
+        publishUpdate(now(), true);
+      });
   }
   if (forget_radius_ > 0.0 && forget_period_ > 0.0) {
     forget_timer_ = create_wall_timer(
@@ -213,6 +221,7 @@ MapServer::CallbackReturn MapServer::on_cleanup(const rclcpp_lifecycle::State &)
   marker_pub_.reset();
   updates_pub_.reset();
   map_pub_.reset();
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   last_marker_snapshot_.reset();
   last_snapshot_.reset();
   map_.reset();
@@ -228,6 +237,7 @@ MapServer::CallbackReturn MapServer::on_shutdown(const rclcpp_lifecycle::State &
 
 void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_) {return;}
   geometry_msgs::msg::TransformStamped tf;
   try {
@@ -270,10 +280,11 @@ void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
     const double n = static_cast<double>(scans_since_log_);
     RCLCPP_INFO(
       get_logger(), "Map: %zu scans, %zu occupied voxels, %.2f MB; per scan %.2f ms insert + "
-      "%.2f ms snapshot and publish (%zu intra-process / %zu total subscribers)", scans_total_,
+      "%.2f ms snapshot and publish (%zu intra-process / %zu total subscribers), %zu voxels "
+      "unseen under new obstacles", scans_total_,
       last_snapshot_->size(), static_cast<double>(map_->memoryUsage()) / (1024.0 * 1024.0),
       insert_ms_sum_ / n, snapshot_ms_sum_ / n, map_pub_->get_intra_process_subscription_count(),
-      map_pub_->get_subscription_count());
+      map_pub_->get_subscription_count(), map_->unseenBelowNew());
     insert_ms_sum_ = snapshot_ms_sum_ = 0.0;
     scans_since_log_ = 0;
   }
@@ -380,6 +391,7 @@ void MapServer::publishMarkers(
 
 void MapServer::resetMap()
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!map_) {return;}
   map_->reset();
   std::string restored;
@@ -400,6 +412,7 @@ void MapServer::resetMap()
 
 void MapServer::forgetFar()
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_ || !last_origin_) {return;}
   const size_t n = map_->forget(*last_origin_, forget_radius_);
   if (n == 0) {return;}
@@ -412,6 +425,7 @@ void MapServer::forgetFar()
 
 void MapServer::obstaclesCallback(const uav_nav_msgs::msg::DynamicObstacleArray & msg)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_) {return;}
   ++obstacle_msgs_;
   if (!msg.header.frame_id.empty() && msg.header.frame_id != map_frame_) {
@@ -436,6 +450,7 @@ void MapServer::saveMap(
   const std::shared_ptr<uav_nav_msgs::srv::SaveMap::Request> req,
   std::shared_ptr<uav_nav_msgs::srv::SaveMap::Response> res)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   const std::string file = req->filename.empty() ? map_file_ : req->filename;
   if (!map_ || file.empty()) {
     res->success = false;
@@ -459,6 +474,7 @@ void MapServer::loadMap(
   const std::shared_ptr<uav_nav_msgs::srv::LoadMap::Request> req,
   std::shared_ptr<uav_nav_msgs::srv::LoadMap::Response> res)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   const std::string file = req->filename.empty() ? map_file_ : req->filename;
   if (!map_ || file.empty()) {
     res->success = false;
@@ -485,6 +501,7 @@ void MapServer::loadMap(
 
 void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
 {
+  std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   using diagnostic_msgs::msg::DiagnosticStatus;
   const rclcpp::Time t = now();
   const double period = last_diag_time_ ? (t - *last_diag_time_).seconds() : 0.0;
@@ -519,6 +536,7 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
     stat.addf("seen chunks (8^3 voxels)", "%zu", last_snapshot_->seenChunkCount());
   }
   stat.addf("voxels forgotten (total)", "%zu", forgotten_total_);
+  if (map_) {stat.addf("voxels unseen under new obstacles (total)", "%zu", map_->unseenBelowNew());}
   if (!obstacles_topic_.empty()) {
     stat.addf("moving-object messages", "%zu", obstacle_msgs_);
     stat.addf("voxels cleared under moving objects (total)", "%zu", cleared_total_);

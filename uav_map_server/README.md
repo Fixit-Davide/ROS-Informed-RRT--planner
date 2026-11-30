@@ -35,6 +35,18 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   *and seen* (`CollisionWorld::isKnownFree`); the climb recovery uses it. Unseen space is
   still free for the planner, except under an obstacle (see
   [collision checking](../uav_nav_core/README.md#collision-checking)).
+- **Under a new obstacle:** an obstacle that appears in space seen free before (a sliding
+  door closing in front of the drone) is often seen only in part up close: the lidar sees
+  its top, not the space below, which keeps its old "free" state, and the planner could
+  route under it. When a voxel seen free turns occupied, the free voxels below it, down to
+  `unsee_below_new` (2 m), that this scan did not see through become unseen again, so the
+  [unseen-space-under-an-obstacle](../uav_nav_core/README.md#collision-checking) rule blocks
+  them until the sensors see through. Only for something new up close: the voxel is within
+  `unsee_max_range` (5 m) of the sensor and had no occupied horizontal neighbour before (the
+  flicker of a wall face seen at a grazing angle does not count; without that test the
+  static walls world made 10 000 voxels unseen in one flight). The column ends at an
+  occupied voxel or one beside an occupied voxel. `0` turns it off. In SITL it made 2–27 voxels unseen per flight in the static walls world, about 100
+  in `mixed_field` (doors, movers).
 - **Forgetting:** every `forget.period` (2 s) the blocks of 32³ voxels (6.4 m) lying farther
   than `forget.radius` (40 m) from the vehicle horizontally are dropped, so memory and
   whole-map queries (`clearance()`, keyframes, markers) stay bounded on a long flight. In the
@@ -52,6 +64,10 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   each moving object's box and recent trail from the map (`dynamic_obstacles.topic`): what
   was mapped of it before it was recognised as moving. Cleared voxels become unseen, not
   free; the next hit maps them again.
+- **Threads:** the scans come through tf message filters, which call back from the
+  executor's thread or the tf listener's own; one lock keeps the two sensors' scans, the
+  clearing of moving objects, forgetting, publishing, the services and the diagnostics from
+  touching the map at the same time.
 - **Timing:** a scan is held back by a tf message filter until `map → sensor frame` is known
   at its stamp. In SITL, inserting a 16-channel scan takes about 3–4 ms, and the map of the
   walls world takes about 0.3 MB. A 320 × 240 depth image is 77k points, but the rays are
@@ -154,12 +170,14 @@ which octomap_server can no longer keep up with a 10 Hz lidar.
 `map_server: map` on `/diagnostics` turns WARN when no scan was inserted for `scan_timeout`
 (1 s), ERROR when every scan is dropped for want of a transform. It also reports the scan
 rate, dropped scans, voxels, seen chunks, memory, insert and publish time, voxels forgotten
-and cleared under moving objects, and the intra-process subscribers.
+and cleared under moving objects, voxels made unseen under new obstacles, and the
+intra-process subscribers.
 
 ## Known issues
 
-- **Unknown space is free:** only mapped obstacles are avoided. Fly slower than the sensors
-  can map ahead.
+- **Unknown space is free for the planner:** only mapped obstacles are planned around. The
+  controller keeps the drone able to stop in seen space
+  ([unseen space](../uav_controller_server/README.md#unseen-space)).
 - **Lifecycle publishers and type adapters:** `rclcpp_lifecycle::LifecyclePublisher` has no
   type-adapted `publish(unique_ptr)`, so the map server publishes `voxel_map` with a plain
   rclcpp publisher and only while active.

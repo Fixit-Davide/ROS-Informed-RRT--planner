@@ -3,6 +3,8 @@
 // crosses where the object will be in the next seconds counts as blocked. The boxes reach
 // down to the ground: the lidar often sees only part of a person (one or two rings from
 // afar), and a box floating where that part was let the planner route under the person.
+// Only objects the perception has seen flying, with the space under them seen empty
+// (DynamicObstacle::floating), keep their own height: the drone may pass under them.
 #ifndef UAV_NAV_CORE__DYNAMIC_OBSTACLES_HPP_
 #define UAV_NAV_CORE__DYNAMIC_OBSTACLES_HPP_
 
@@ -28,13 +30,14 @@ struct DynamicObstacle
   Eigen::Vector3d position{Eigen::Vector3d::Zero()};  // box centre [m]
   Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};  // [m/s]
   Eigen::Vector3d size{Eigen::Vector3d::Zero()};      // box edges [m]
+  bool floating{false};  // the space under it was seen empty: not taken down to the ground
 };
 
 std::vector<DynamicObstacle> fromMsg(const uav_nav_msgs::msg::DynamicObstacleArray & msg);
 
 // The box each obstacle covers between `from` and `from + horizon` seconds after the
 // observation (constant velocity), grown by `margin` per side, and down to ground_z when its
-// bottom is above it.
+// bottom is above it, unless it is floating.
 std::vector<Eigen::AlignedBox3d> sweptBoxes(
   const std::vector<DynamicObstacle> & obstacles, double from, double horizon, double margin,
   double ground_z = -std::numeric_limits<double>::infinity());

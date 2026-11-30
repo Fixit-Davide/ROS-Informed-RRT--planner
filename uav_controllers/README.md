@@ -17,6 +17,12 @@ a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
 - **Speed profile:** the path is parameterized by arc length, with a speed limit along it:
   - at most `max_speed` (1.5 m/s);
   - corner speeds from `max_lateral_accel` and the turn angle at each waypoint;
+  - corners slow enough to stay within `corner_deviation` (0.15 m) of the corner point: a
+    turn of θ needs an arc of radius `corner_deviation / (1 / cos(θ/2) − 1)`, flown at
+    `max_lateral_accel` (0.6 m/s at 90°, 1.35 m/s at 45°, not limited below about 25°). θ is
+    the turn over 0.5 m on either side, so a corner the planner cut into small bends counts
+    as one. The turn-angle curvature alone barely slowed a sharp corner between long legs
+    (1.78 m/s at 90° with 5 m legs). `0` turns it off;
   - a stop at the goal;
   - all of it reachable by braking at `max_accel`.
 - **Reference:** every control tick (20 Hz) a reference point advances along the path. Its
@@ -50,8 +56,9 @@ tracking error.
 
 ## Tests
 
-The speed profile and the follower with its runtime limits, turning toward a path behind it
-before moving, and facing the way through a corner:
+The speed profile (corner speeds, a corner cut into small bends) and the follower with its
+runtime limits, turning toward a path behind it before moving, and facing the way through a
+corner:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose
@@ -60,6 +67,8 @@ colcon test --packages-select uav_controllers && colcon test-result --verbose
 ## Known issues
 
 - **Overshoot and corner clearance:** PX4 briefly overshoots the commanded speed, to about
-  1.8–1.9 m/s at 1.5 m/s, when reaching cruise speed or leaving a corner. The tightest SITL
-  pass left about 0.17 m between airframe and wall. Lower `path_follower.max_speed` or
-  `max_lateral_accel` for more clearance.
+  1.8–1.9 m/s at 1.5 m/s, when reaching cruise speed or leaving a corner. Before
+  `corner_deviation`, the tightest SITL pass left about 0.17 m between airframe and wall.
+  Round the end of a wall in the walls world (3 runs each), the closest pass of the drone's
+  centre to the wall was 0.48–0.70 m before and 0.76–0.93 m with it (and the other changes
+  of that release: seen space, the space under new obstacles), in the same leg times. Lower `corner_deviation`, `max_speed` or `max_lateral_accel` for more clearance.

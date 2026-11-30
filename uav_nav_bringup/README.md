@@ -360,7 +360,11 @@ reports WARN `inactive`.
 ## Changing things without code
 
 - **Flight limits, in flight:** `ros2 param set /controller_server path_follower.max_speed 1.0`
-  (also `max_accel`, `max_lateral_accel`, `max_jerk`, `max_yaw_rate`, `tracking_lag_*`).
+  (also `max_accel`, `max_lateral_accel`, `max_jerk`, `corner_deviation`, `max_yaw_rate`,
+  `heading_tolerance`, `yaw_lookahead`, `tracking_lag_*`).
+- **Unknown space:** `controller_server.seen_space.*` (stop within seen space, crawl into
+  the rest), `map_server.unsee_below_new` / `unsee_max_range` (the space under a new obstacle
+  up close counts as unseen).
 - **Path follower:** `controller_server.path_follower.plugin` (default
   `uav_controllers::JerkLimitedFollower`).
 - **Planners:** `planner_server.global_planner.plugin`, `local_planner.plugin`.
@@ -376,7 +380,8 @@ reports WARN `inactive`.
   heights and distances are XML attributes). `navigate_segments.xml` has no recoveries,
   `navigate_segments_wait_and_retry.xml` only hovers and retries. `navigator.bt.groot_port`
   > 0 shows the tree live in Groot2.
-- **Moving objects:** `perception.tracker.*` (what counts as moving), `dynamic_obstacles.*`
+- **Moving objects:** `perception.tracker.*` (what counts as moving, and as flying:
+  `floating_clearance`, `view_margin`, `floating_confirm`), `dynamic_obstacles.*`
   under `/**` (prediction time, margin; an empty `topic` turns them off everywhere),
   `controller_server.dodge.*` (rising out of the way of one that comes at the vehicle),
   `controller_server.escape.*` (stepping out of the way of an untracked obstacle that comes

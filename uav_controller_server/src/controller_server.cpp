@@ -141,6 +141,10 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<bool>("escape.enabled", true);
   declare_parameter<double>("escape.max_distance", 2.0);  // [m] farthest way out tried
   declare_parameter<double>("escape.margin", 0.3);        // [m] beyond the first free point
+  declare_parameter<bool>("seen_space.enabled", true);
+  declare_parameter<double>("seen_space.min_fraction", 0.6);
+  declare_parameter<double>("seen_space.lead", 0.5);
+  declare_parameter<double>("seen_space.check_distance", 6.0);
   // [m] per side around the robot box: the escape starts when something comes this close
   declare_parameter<double>("escape.trigger_margin", 0.15);
 }
@@ -166,6 +170,10 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   acceptance_radius_ = get_parameter("acceptance_radius").as_double();
   takeoff_altitude_ = get_parameter("takeoff_altitude").as_double();
   stop_margin_ = get_parameter("stop_margin").as_double();
+  seen_enabled_ = get_parameter("seen_space.enabled").as_bool();
+  seen_min_fraction_ = std::clamp(get_parameter("seen_space.min_fraction").as_double(), 0.0, 1.0);
+  seen_lead_ = std::max(0.05, get_parameter("seen_space.lead").as_double());
+  seen_check_distance_ = std::max(seen_lead_, get_parameter("seen_space.check_distance").as_double());
   auto_arm_ = get_parameter("auto_arm").as_bool();
   reset_map_on_takeoff_ = get_parameter("reset_map_on_takeoff").as_bool();
   reset_service_ = get_parameter("map_reset_service").as_string();
@@ -241,10 +249,11 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   }
 
   RCLCPP_INFO(
-    get_logger(), "Configured: %.0f Hz, frame %s, auto_arm %s, follower %s, PX4 %s", control_rate_,
+    get_logger(), "Configured: %.0f Hz, frame %s, auto_arm %s, follower %s, PX4 %s, %s", control_rate_,
     world_frame_ == WorldFrame::ENU ? "ENU" : "NWU", auto_arm_ ? "true" : "false",
     follower_type_.c_str(),
-    px4_interface_ == "offboard" ? "OFFBOARD mode" : ("mode '" + mode_name_ + "'").c_str());
+    px4_interface_ == "offboard" ? "OFFBOARD mode" : ("mode '" + mode_name_ + "'").c_str(),
+    seen_enabled_ ? "stops within seen space" : "unseen space flown at speed");
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("px4 system " + std::to_string(target_system_));
   diagnostics_->add("controller", this, &ControllerServer::diagnose);
@@ -784,6 +793,34 @@ bool ControllerServer::startPath(const std::vector<Eigen::Vector3d> & waypoints)
   return true;
 }
 
+// Unknown space is not assumed free at speed: the stop point stays before the first part of
+// the path ahead whose robot box the sensors have seen less than min_fraction of, so the
+// follower's braking profile keeps the vehicle able to stop in seen space. It is at least
+// `lead` ahead of the reference, so the vehicle still moves into unseen space, at the speed
+// that can stop within lead (a crawl), until the sensors see it. The front camera faces the
+// way of travel (the follower turns the nose first), so what is ahead gets seen.
+double ControllerServer::stopBeforeUnseen(double s_stop)
+{
+  unseen_s_.reset();
+  ++ticks_following_;
+  if (!seen_enabled_ || !map_ || !map_->tracksSeen()) {return s_stop;}
+  const uav_nav_core::CollisionWorld world(map_, robot_size_);
+  const double s0 = ref_.s + seen_lead_;
+  if (s0 >= s_stop) {return s_stop;}
+  unseen_s_ = uav_nav_core::firstUnseen(
+    world, *path_, s0, std::min(s_stop, ref_.s + seen_check_distance_),
+    std::max(check_resolution_, 0.05), seen_min_fraction_);
+  if (!unseen_s_ || *unseen_s_ >= s_stop) {return s_stop;}
+  // Braking for it now (it is within the distance the speed needs to stop)?
+  if (*unseen_s_ - ref_.s < follower_->stoppingDistance(ref_) + seen_lead_) {
+    ++ticks_unseen_limited_;
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 5000, "Slowing down: unseen space %.1f m ahead",
+      *unseen_s_ - ref_.s);
+  }
+  return *unseen_s_;
+}
+
 // The follower plugin moves the reference along the path (up to the stop point) and gives
 // the setpoint; this server sends it and decides when the path is done.
 void ControllerServer::followPath(double dt)
@@ -793,7 +830,7 @@ void ControllerServer::followPath(double dt)
     enterHover(position_);
     return;
   }
-  const double s_stop = std::min(stopArcLength(), path_->length());
+  const double s_stop = stopBeforeUnseen(std::min(stopArcLength(), path_->length()));
   const auto sp = follower_->update(ref_, s_stop, position_, dt);
   publishSetpoint(sp.position, sp.yaw, sp.velocity, sp.acceleration);
   hold_position_ = sp.position;
@@ -971,6 +1008,11 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
     stat.addf("blocks by moving objects (total)", "%zu", blocks_by_moving_objects_);
     stat.addf("dodges (total)", "%zu", dodges_);
   stat.addf("escapes (total)", "%zu", escapes_);
+  if (ticks_following_ > 0) {
+    stat.addf(
+      "slowed for unseen space [% of path time]", "%.1f",
+      100.0 * static_cast<double>(ticks_unseen_limited_) / static_cast<double>(ticks_following_));
+  }
     stat.addf("dodge height now [m]", "%.2f", dodge_offset_);
   }
   stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
@@ -980,6 +1022,7 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
     stat.addf("speed [m/s]", "%.2f", ref_.v);
     stat.addf("distance remaining [m]", "%.2f", std::max(0.0, path_->length() - ref_.s));
     stat.add("blocked", blocked_ ? "true" : "false");
+    if (unseen_s_) {stat.addf("unseen space ahead [m]", "%.1f", *unseen_s_ - ref_.s);}
   }
 }
 

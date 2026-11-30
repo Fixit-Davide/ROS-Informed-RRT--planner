@@ -56,6 +56,28 @@ bool CollisionWorld::isKnownFree(const Eigen::Vector3d & p) const
   return map_ && voxelRange(p, c_lo, c_hi) && map_->allSeen(c_lo, c_hi) && isFree(p);
 }
 
+double CollisionWorld::seenFraction(const Eigen::Vector3d & p) const
+{
+  if (!map_ || !map_->tracksSeen()) {return 1.0;}
+  Bonxai::CoordT lo, hi;
+  if (!voxelRange(p, lo, hi)) {return 0.0;}
+  const double n = static_cast<double>(hi.x - lo.x + 1) * (hi.y - lo.y + 1) * (hi.z - lo.z + 1);
+  return n > 0.0 ? static_cast<double>(map_->countSeen(lo, hi)) / n : 1.0;
+}
+
+std::optional<double> firstUnseen(
+  const CollisionWorld & world, const ArcLengthPath & path, double s0, double s1, double step,
+  double min_fraction)
+{
+  if (path.empty() || !(step > 0.0)) {return std::nullopt;}
+  s0 = std::max(s0, 0.0);
+  s1 = std::min(s1, path.length());
+  for (double s = s0; s <= s1 + 1e-9; s += step) {
+    if (world.seenFraction(path.position(s)) < min_fraction) {return s;}
+  }
+  return std::nullopt;
+}
+
 bool CollisionWorld::voxelRange(
   const Eigen::Vector3d & p, Bonxai::CoordT & c_lo, Bonxai::CoordT & c_hi) const
 {

@@ -63,6 +63,7 @@ TEST(IncrementalMap, SameVoxelsAsBonxaiProbabilisticMap)
     opt.min_z = -100.0;
     opt.max_z = 100.0;
     opt.exact_rays = exact;
+    opt.unsee_below_new = 0.0;  // Bonxai's map has no such rule
     OccupancyMap map(opt);
     Bonxai::ProbabilisticMap ref(opt.resolution);
     auto o = ref.options();
@@ -227,6 +228,7 @@ TEST(IncrementalMap, SeenLayerIsEveryVoxelARayReached)
   MapOptions opt;
   opt.min_z = -100.0;
   opt.max_z = 100.0;
+  opt.unsee_below_new = 0.0;  // compared with Bonxai's map, which has no such rule
   OccupancyMap map(opt);
   Bonxai::ProbabilisticMap ref(opt.resolution);
   std::mt19937 rng(5);

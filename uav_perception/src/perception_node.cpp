@@ -58,6 +58,10 @@ PerceptionNode::PerceptionNode(const rclcpp::NodeOptions & options)
   declare_parameter<double>("steady.max_turn_rate", 0.6);      // [rad/s]
   declare_parameter<double>("steady.max_vertical_speed", 0.8);  // [m/s]
   declare_parameter<double>("tracker.trail_time", d.trail_time);
+  declare_parameter<double>("tracker.ground_z", d.ground_z);
+  declare_parameter<double>("tracker.floating_clearance", d.floating_clearance);
+  declare_parameter<double>("tracker.view_margin", d.view_margin);
+  declare_parameter<int>("tracker.floating_confirm", d.floating_confirm);
 }
 
 PerceptionNode::~PerceptionNode() = default;
@@ -108,6 +112,10 @@ PerceptionNode::CallbackReturn PerceptionNode::on_configure(const rclcpp_lifecyc
   max_turn_rate_ = get_parameter("steady.max_turn_rate").as_double();
   max_vertical_speed_ = get_parameter("steady.max_vertical_speed").as_double();
   o.trail_time = get_parameter("tracker.trail_time").as_double();
+  o.ground_z = get_parameter("tracker.ground_z").as_double();
+  o.floating_clearance = get_parameter("tracker.floating_clearance").as_double();
+  o.view_margin = get_parameter("tracker.view_margin").as_double();
+  o.floating_confirm = static_cast<int>(get_parameter("tracker.floating_confirm").as_int());
   if (!(o.cluster_resolution > 0.0) || !(o.gate > 0.0) || !(o.alpha > 0.0 && o.alpha <= 1.0) ||
     !(o.beta >= 0.0))
   {
@@ -303,6 +311,7 @@ void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSha
     o.size.x = size.x();
     o.size.y = size.y();
     o.size.z = size.z();
+    o.floating = track.floating;
     auto trail = track.trailBox();
     trail.extend(Eigen::AlignedBox3d(c - 0.5 * track.size, c + 0.5 * track.size));
     o.trail_min.x = trail.min().x();

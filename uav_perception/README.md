@@ -65,6 +65,27 @@ wraps it.
   points inside a moving object's box (plus `extra_clouds_margin`, 0.2 m) are removed, and
   the rest goes to `/static_points` with the lidar scans.
 
+## Flying objects
+
+A moving object's box is taken down to the ground by everyone who uses it, because the lidar
+often sees only the top of a person far off. An object that flies would then be a wall from
+the ground up. The tracker calls a track `floating` (published in the message) once
+`tracker.floating_confirm` (3) scans in a row showed empty space under it:
+
+- its bottom is at least `floating_clearance` (1 m) above `ground_z` (0);
+- its bottom is at least `view_margin` (0.3 m) above the lower edge of the lidar's view at its
+  distance. A person whose legs are below the view ends exactly at that edge: such a scan
+  cannot tell, and leaves the flag as it is;
+- no point of the scan lies under its footprint between that edge and its bottom.
+
+A scan with something under it, or with the bottom too low, clears the flag. Floating boxes
+keep their own height, so the planner may route under them, with the usual margins.
+
+In `mixed_field`, crossing the line of the flying ball (0.7 m across, at 2.2 m) with goals at
+1.2 m, one SITL run each: with its box a column to the ground the leg took 52 s, 30 blocked
+paths, and the closest pass to the ball was 0.25 m; with the flag (278 of the 298 messages
+near it floating) 46 s, 16 blocked paths, closest pass 1.08 m.
+
 ## Who uses the moving objects
 
 Each scan, the node publishes the moving objects on `dynamic_obstacles` (position,
@@ -75,8 +96,9 @@ static scan:
   before it was recognised).
 - **planner_server** and **controller_server** add each object to their collision world as
   its box swept along its velocity over `dynamic_obstacles.prediction_time` (2 s), plus
-  `margin`, reaching down to the ground: the planner plans around where it is going, the
-  controller's path check brakes before it and the navigator replans.
+  `margin`, reaching down to the ground unless it is floating (above): the planner plans
+  around where it is going, the controller's path check brakes before it and the navigator
+  replans.
 - **behavior_server** waits for them to leave (the `Wait` recovery).
 - **controller_server** also rises out of the way of one that comes at the vehicle itself
   (the [dodge](../uav_controller_server/README.md#avoiding-what-comes-at-the-vehicle)).
