@@ -34,6 +34,20 @@ Visualization Manager:
       Color Transformer: AxisColor
       Axis: Z
       Decay Time: 0
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Depth camera cloud
+      Enabled: true
+      Topic:
+        Value: /depth_camera/points
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 5
+      Style: Points
+      Size (Pixels): 1
+      Color Transformer: FlatColor
+      Color: 0; 255; 255
+      Decay Time: 0
     - Class: rviz_default_plugins/MarkerArray
       Name: Occupied voxels
       Enabled: true

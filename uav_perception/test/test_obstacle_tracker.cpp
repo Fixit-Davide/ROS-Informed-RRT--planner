@@ -355,3 +355,37 @@ TEST(ObstacleTracker, AFailedScanTakesOneVoteAway)
   EXPECT_EQ(nextVotes(2, false, false), 2);
   EXPECT_EQ(nextVotes(2, true, false), 2);
 }
+
+TEST(ObstacleTracker, OtherSensorsPointsInMovingObjectsAreFlagged)
+{
+  // A walking box found moving from the lidar; points of the depth camera's scan inside its
+  // box (where it is predicted, plus the margin) are flagged, the ground and a wall are not.
+  const Eigen::Vector3d eye(0.0, 0.0, 2.0);
+  const auto map = emptyFieldMap(eye);
+  ObstacleTracker tracker;
+  double t = 0.0;
+  for (int k = 0; k < 40; ++k, t += 0.1) {
+    std::vector<Eigen::Vector3d> pts;
+    visibleFaces({6.0, -3.0 + t, 1.1}, {0.5, 0.5, 1.6}, eye, pts);
+    tracker.update(t, pts, eye, map);
+  }
+  ASSERT_EQ(tracker.moving().size(), 1u);
+  const double t_cam = t + 0.05;  // between two lidar scans: where it is predicted then
+  const double y = -3.0 + t_cam;
+  const std::vector<Eigen::Vector3d> cam = {
+    {5.8, y, 1.0}, {6.0, y + 0.2, 1.7},  // on the person
+    {6.0, y + 0.4, 1.0},                 // just beside: within the 0.2 m margin
+    {6.0, y, 0.0}, {9.0, 0.0, 1.0}, {6.0, y + 1.5, 1.0}};  // ground, a wall, farther along
+  const auto flags = tracker.inMovingObjects(cam, t_cam, 0.2);
+  ASSERT_EQ(flags.size(), cam.size());
+  EXPECT_EQ(flags[0], 1);
+  EXPECT_EQ(flags[1], 1);
+  EXPECT_EQ(flags[2], 1);
+  EXPECT_EQ(flags[3], 0);
+  EXPECT_EQ(flags[4], 0);
+  EXPECT_EQ(flags[5], 0);
+  // Nothing moving: nothing flagged.
+  ObstacleTracker empty;
+  const auto none = empty.inMovingObjects(cam, t_cam, 0.2);
+  EXPECT_EQ(std::count(none.begin(), none.end(), 1), 0);
+}

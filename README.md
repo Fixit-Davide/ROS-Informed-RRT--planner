@@ -59,6 +59,7 @@ flowchart LR
         NV["navigator"]
     end
     LIDAR["3D lidar<br/>/lidar/points"] --> PE
+    DEPTH["front depth camera<br/>/depth_camera/points"] --> PE
     PE -- "static_points" --> MS
     PE -- "dynamic_obstacles" --> PS
     PE -- "dynamic_obstacles" --> CS
@@ -119,6 +120,7 @@ flowchart TB
     RVIZ["RViz2"]
 
     LIDAR -->|"/lidar/points<br/>PointCloud2"| PE
+    DEPTH -->|"/depth_camera/points<br/>PointCloud2"| PE
     PE ==>|"/static_points<br/>PointCloud2"| MS
     PE ==>|"dynamic_obstacles<br/>DynamicObstacleArray"| PS
     PE ==>|"dynamic_obstacles"| CS
@@ -147,7 +149,8 @@ flowchart TB
 | Exchange | Kind | From → to | Message | Notes |
 |-|-|-|-|-|
 | `/lidar/points` | topic | lidar → perception | `sensor_msgs/PointCloud2` | sensor-data QoS, held until its tf is known (→ map_server with `perception:=false`) |
-| `/static_points` | topic | perception → map_server | `sensor_msgs/PointCloud2` | the scan without the points of moving objects; same frame and stamp |
+| `/depth_camera/points` | topic | depth_image_proc → perception | `sensor_msgs/PointCloud2` | the front depth camera's image as a cloud, in `depth_camera_optical_frame` (→ map_server with `perception:=false`) |
+| `/static_points` | topic | perception → map_server | `sensor_msgs/PointCloud2` | the lidar scan and the depth cloud without the points of moving objects; same frame and stamp as each came |
 | `dynamic_obstacles` | topic | perception → map, planner, controller, behavior servers | `uav_nav_msgs/DynamicObstacleArray` | every scan; position, velocity, size and recent trail of each moving object |
 | `voxel_map` | topic | map_server → planner, controller, behavior, perception | `uav_nav_core::VoxelMap` ⇄ `uav_nav_msgs/VoxelMap` | volatile, keep last 1, when the map changed (else every 1 s); zero-copy in the container |
 | `voxel_map_updates` | topic | map_server → outside subscribers | `uav_nav_msgs/VoxelMapUpdate` | voxels added / removed and seen chunks per snapshot, keyframes every 5 s; `map_source: updates` |
@@ -256,13 +259,22 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   unit test a wall 40 m away is forgotten and the map's memory shrinks; mapping there again
   works as on a fresh map. Set the radius to 0 to keep everything (also needed for a
   `map_file` larger than it).
-- **Moving objects:** the map server maps the perception node's `/static_points` (the scan
-  without the moving objects), and clears each moving object's box and recent trail from the
+- **Two sensors:** the 16-channel lidar sees all around but only ±15° up and down: not the
+  ground, nor low objects, close in front. A depth camera at the front (87° × 65°, 0.3–10 m,
+  pitched 20° down, RealSense D435-like) covers that space. `mapping.launch.py` turns its
+  depth image into a cloud (`depth_image_proc`), and the map server maps it like the lidar
+  scan, each with its own sensor origin from the tf (`topics.extra_clouds`). Its rays to the
+  ground clear the space in front of the drone too. `depth_camera:=false` turns it off.
+- **Moving objects:** the map server maps the perception node's `/static_points` (the scans
+  without the moving objects; the perception tracks with the lidar and removes the points
+  inside the moving objects' boxes from the depth cloud), and clears each moving object's box and recent trail from the
   map (`dynamic_obstacles.topic`): what was mapped of it before it was recognised as moving.
   Cleared voxels become unseen, not free; the next hit maps them again.
-- **Timing:** a scan is held back by a tf message filter until `map → lidar frame` is known
+- **Timing:** a scan is held back by a tf message filter until `map → sensor frame` is known
   at its stamp. In SITL, inserting a 16-channel scan takes about 3–4 ms, and the map of the
-  walls world takes about 0.3 MB.
+  walls world takes about 0.3 MB. A 320 × 240 depth image is 77k points, but the rays are
+  cast once per end voxel: in `mixed_field` the two sensors together average about 12 ms
+  per inserted cloud, 20 clouds a second.
 - **Visualization:** the occupied voxels are published as height-coloured cubes on
   `~/occupied_voxels` at `markers.publish_rate_hz` (2 Hz).
 
@@ -963,9 +975,10 @@ uav_nav_bringup/
 ├── config/nav.rviz           RViz2 view: map, cloud, route, trajectory, drone
 ├── config/px4/uav_nav_params.txt  PX4 parameters the stack relies on (SD card /etc/extras.txt)
 ├── launch/bringup.launch.py  servers (+ lifecycle manager, mapping, Gazebo bridge, RViz2)
-├── launch/mapping.launch.py  drone_pose, lidar tf, ros_gz_bridge
+├── launch/mapping.launch.py  drone_pose, sensor frames (robot_state_publisher), depth image -> cloud, ros_gz_bridge
 └── sim/
-    ├── models/x500_lidar_3d/      Gazebo model: PX4 x500 + 16-channel 3D lidar
+    ├── models/x500_lidar_3d/      PX4 x500 + 16-channel 3D lidar + front depth camera: model.sdf (Gazebo)
+    │                              and x500_lidar_3d.urdf.xacro (sensor frames for robot_state_publisher)
     ├── worlds/obstacle_course.sdf maze, pillar field, window wall and low wall
     ├── worlds/recovery_course.sdf a walking box and a barrier to fly over
     ├── worlds/mixed_field.sdf     100 m x 100 m: dense and sparse halves, walkers, turnstiles, sliding doors
@@ -1092,8 +1105,12 @@ ros2 launch uav_nav_bringup bringup.launch.py
 Load [`config/px4/uav_nav_params.txt`](uav_nav_bringup/config/px4/uav_nav_params.txt) as the
 SD card's `/etc/extras.txt` first. The pilot selects "UAV Nav" (or OFFBOARD with
 `px4.interface: offboard`) and arms. Point `topics.cloud` (perception, and the map
-server with `perception:=false`) at the real sensor's cloud, and `lidar_frame` and `lidar_z`
-of `mapping.launch.py` at its mounting.
+server with `perception:=false`) at the real lidar's cloud, and `lidar_frame` and `lidar_z`
+of `mapping.launch.py` at its mounting. For the depth camera, point `depth_image` and
+`depth_camera_info` at its driver's topics (a RealSense: `/camera/depth/image_rect_raw`,
+`/camera/depth/camera_info`) and set `camera_x`, `camera_z`, `camera_pitch` to its mounting;
+the image's `frame_id` must be `depth_camera_optical_frame` (or use the driver's own frames
+and drop the camera from `sim/models/x500_lidar_3d/x500_lidar_3d.urdf.xacro`).
 
 ### Sending goals
 
@@ -1116,7 +1133,9 @@ in z. RViz's **Publish Point** on a map voxel sends a goal 1 m above it (`/click
 | Topic / action / service | Type | Node |
 |-|-|-|
 | `/lidar/points` | `sensor_msgs/PointCloud2` | in: perception (map_server with `perception:=false`) |
-| `/static_points` | `sensor_msgs/PointCloud2` | perception → map_server: the scan without moving objects |
+| `/depth_camera/image`, `/depth_camera/camera_info` | `sensor_msgs/Image`, `CameraInfo` | in: the front depth camera (32FC1 m or 16UC1 mm) |
+| `/depth_camera/points` | `sensor_msgs/PointCloud2` | depth_image_proc → perception (map_server with `perception:=false`) |
+| `/static_points` | `sensor_msgs/PointCloud2` | perception → map_server: the scans without moving objects |
 | `dynamic_obstacles` | `uav_nav_msgs/DynamicObstacleArray` | perception → map, planner, controller, behavior servers |
 | `/perception/markers` | `visualization_msgs/MarkerArray` | out: tracked and moving boxes, velocities |
 | `voxel_map` | `uav_nav_msgs/VoxelMap` (as `uav_nav_core::VoxelMap` in the container) | map_server → planner_server, controller_server |
@@ -1172,8 +1191,9 @@ up. With `nwu`, RViz shows the scene mirrored compared with Gazebo's ENU world.
 - **Unknown space is free:** only mapped obstacles are avoided. Fly slower than the lidar can
   map ahead. Raised routes over a detour fly over walls into space the lidar has not seen
   behind them; the controller's path check and the replans handle what appears there.
-- **Below the lidar:** the 16-channel lidar sees ±15°. A person closer than about 2 m is below
-  its view; their track coasts on its last velocity while predicted there (8 s at most). A
+- **Below the lidar:** the 16-channel lidar sees ±15°. In front, the depth camera maps what is
+  below that; to the sides and behind, a person closer than about 2 m is below the lidar's
+  view; their track coasts on its last velocity while predicted there (8 s at most). A
   person who turns while hidden is where the prediction is not. Fly higher than the people
   around, or with a wider sensor.
 - **Moving objects are columns:** their boxes reach the ground, so the drone goes round or

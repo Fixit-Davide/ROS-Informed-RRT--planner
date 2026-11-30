@@ -49,6 +49,9 @@ map_server:
   ros__parameters:
     topics:
       cloud: /lidar/points            # PointCloud2, any frame with a tf to map_frame
+      # extra_clouds (more clouds mapped the same way) is set by bringup.launch.py: the front
+      # depth camera's cloud with perception:=false (with perception it comes through
+      # static_points); keep it out of this file, where it would win over the launch file.
     resolution: 0.20                  # [m] voxel edge
     max_range: 15.0                   # [m] rays longer than this only clear free space
     # Points outside [min_z, max_z] in map_frame are dropped before ray casting. 0.3 m keeps
@@ -84,7 +87,9 @@ map_server:
 
 # Moving objects in the lidar scans (uav_perception). The map server maps its static_points
 # (the scan without them; the launch file remaps the map server's cloud topic when
-# perception:=true).
+# perception:=true). With depth_camera:=true the launch file also gives it the front depth
+# camera's cloud (topics.extra_clouds): not tracked, but the points inside moving objects'
+# boxes are removed, and the rest goes to static_points as well.
 perception:
   ros__parameters:
     topics:
@@ -94,6 +99,7 @@ perception:
     min_z: 0.3                        # same band as the map server
     max_z: 8.0
     max_range: 20.0                   # [m] farther points are left alone
+    extra_clouds_margin: 0.2          # [m] around moving objects' boxes in the depth cloud
     markers: true                     # ~/markers: tracked (grey) and moving (orange) boxes
     # An object out of view (or seen only in part) is published where its velocity predicts
     # it, its box grown per side by this * its speed * the time since it was last fully seen:

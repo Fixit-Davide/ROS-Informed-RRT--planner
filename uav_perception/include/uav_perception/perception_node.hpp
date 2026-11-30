@@ -9,6 +9,9 @@
 //    of view or seen only in part is published where its velocity predicts it, its box grown
 //    by coast_growth * speed * the time since it was last fully seen (it may have turned).
 // Its "seen free" test uses the map server's map (map_source, as for the other servers).
+// topics.extra_clouds (the front depth camera's cloud) are not tracked: their points inside a
+// moving object's box (where the lidar tracks predict it) are removed, the rest go out on
+// topics.static_cloud too, in their own frame, so the map server maps both sensors.
 #ifndef UAV_PERCEPTION__PERCEPTION_NODE_HPP_
 #define UAV_PERCEPTION__PERCEPTION_NODE_HPP_
 
@@ -53,6 +56,13 @@ protected:
 
 private:
   void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg);
+  void extraCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg);
+  // points_ / index_ from the scan (map frame); false if its tf is unknown.
+  bool loadScan(
+    const sensor_msgs::msg::PointCloud2 & msg, Eigen::Matrix3d & rot, Eigen::Vector3d & origin);
+  // The scan without the points flagged in `dynamic` (one flag per points_ entry) on
+  // static_cloud; returns how many were removed.
+  size_t publishStatic(const sensor_msgs::msg::PointCloud2 & msg, const std::vector<uint8_t> & dynamic);
   void publishMarkers(const std_msgs::msg::Header & header);
   void diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
@@ -60,6 +70,8 @@ private:
   std::string map_frame_, cloud_topic_, static_topic_, obstacles_topic_;
   std::string map_topic_, map_updates_topic_, map_source_;
   double min_z_{0.3}, max_z_{6.0}, max_range_{30.0};
+  std::vector<std::string> extra_cloud_topics_;
+  double extra_margin_{0.2};  // [m] around moving objects' boxes in the extra clouds
   bool markers_{true};
   TrackerOptions tracker_options_;
   double max_turn_rate_{0.6}, max_vertical_speed_{0.8};  // steady.*: above, scans do not vote
@@ -81,6 +93,12 @@ private:
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
   std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  struct CloudInput
+  {
+    std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> sub;
+    std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> filter;
+  };
+  std::vector<CloudInput> extra_clouds_;
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   bool active_{false};
@@ -88,6 +106,8 @@ private:
   // diagnostics
   size_t scans_{0}, diag_scans_{0}, removed_points_{0}, diag_points_{0}, unsteady_scans_{0};
   double diag_ms_{0.0};
+  size_t extra_scans_{0}, diag_extra_scans_{0}, extra_removed_{0};
+  double diag_extra_ms_{0.0};
   std::optional<rclcpp::Time> last_scan_time_;
 };
 

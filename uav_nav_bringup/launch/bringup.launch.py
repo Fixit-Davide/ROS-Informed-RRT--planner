@@ -10,6 +10,11 @@ restart one server alone.
 perception:=true (default) runs the perception node: the map server maps its static_points
 (the lidar scan without the moving objects) instead of the raw scan, and the moving objects go
 to the planner, controller and behavior server. perception:=false maps the raw scan.
+
+depth_camera:=true (default) adds the front depth camera's cloud (mapping.launch.py makes it
+from the depth image): the perception removes the moving objects from it as well and passes it
+on in static_points, so the map server maps both sensors (with perception:=false, the map
+server takes it directly).
 """
 import os
 
@@ -48,6 +53,16 @@ def launch_servers(context, params, use_sim_time):
     perception = is_true(context, 'perception')
     servers = [s for s in SERVERS if perception or s[3] != 'perception']
     server_params = [params, {'use_sim_time': use_sim_time}]
+    depth_cloud = LaunchConfiguration('depth_cloud_topic').perform(context)
+    depth = is_true(context, 'depth_camera')
+
+    def own_params(name):
+        # topics.extra_clouds is not in nav.yaml: a node's own section there would beat these.
+        if depth and name == 'perception':
+            return [{'topics.extra_clouds': [depth_cloud]}]
+        if depth and not perception and name == 'map_server':
+            return [{'topics.extra_clouds': [depth_cloud]}]
+        return []
     log_args = ['--ros-args', '--log-level', LaunchConfiguration('log_level')]
 
     def remappings(name):
@@ -68,7 +83,8 @@ def launch_servers(context, params, use_sim_time):
             arguments=['--executor-type', 'single-threaded', '--isolated'] + log_args,
             output='screen',
             composable_node_descriptions=[
-                ComposableNode(package=pkg, plugin=plugin, name=name, parameters=server_params,
+                ComposableNode(package=pkg, plugin=plugin, name=name,
+                               parameters=server_params + own_params(name),
                                remappings=remappings(name),
                                extra_arguments=[{'use_intra_process_comms': True}])
                 for pkg, plugin, _, name in servers
@@ -79,7 +95,7 @@ def launch_servers(context, params, use_sim_time):
         # (voxel_map_updates) instead of receiving the whole map with every scan.
         actions += [
             Node(package=pkg, executable=exe, name=name, output='screen',
-                 parameters=server_params + (
+                 parameters=server_params + own_params(name) + (
                      [{'map_source': 'updates'}] if name in MAP_READERS else []),
                  remappings=remappings(name), arguments=log_args)
             for pkg, _, exe, name in servers
@@ -122,9 +138,13 @@ def generate_launch_description():
         DeclareLaunchArgument('autostart', default_value='true',
                               description='Configure and activate the servers at start-up'),
         DeclareLaunchArgument('mapping', default_value='true',
-                              description='Also start drone_pose and the lidar tf (mapping.launch.py)'),
+                              description='Also start drone_pose, the sensor frames and the '
+                              'depth cloud (mapping.launch.py)'),
         DeclareLaunchArgument('gz_bridge', default_value='false',
-                              description='Bridge the Gazebo lidar cloud and /clock (SITL)'),
+                              description='Bridge the Gazebo lidar, depth camera and /clock (SITL)'),
+        DeclareLaunchArgument('depth_camera', default_value='true',
+                              description='Map and check the front depth camera cloud too'),
+        DeclareLaunchArgument('depth_cloud_topic', default_value='/depth_camera/points'),
         DeclareLaunchArgument('rviz', default_value='false',
                               description='Open RViz2 with the navigation view (config/nav.rviz)'),
         DeclareLaunchArgument('log_level', default_value='info'),
@@ -133,7 +153,9 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(os.path.join(share, 'launch', 'mapping.launch.py')),
             condition=IfCondition(LaunchConfiguration('mapping')),
             launch_arguments={'use_sim_time': LaunchConfiguration('use_sim_time'),
-                              'gz_bridge': LaunchConfiguration('gz_bridge')}.items(),
+                              'gz_bridge': LaunchConfiguration('gz_bridge'),
+                              'depth_camera': LaunchConfiguration('depth_camera'),
+                              'depth_cloud_topic': LaunchConfiguration('depth_cloud_topic')}.items(),
         ),
 
         OpaqueFunction(function=launch_servers, args=[params, use_sim_time]),

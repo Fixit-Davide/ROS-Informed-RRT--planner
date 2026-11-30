@@ -39,7 +39,8 @@ ros2 run rmw_zenoh_cpp rmw_zenohd                         # Zenoh router (PX4 an
 ros2 launch uav_nav_bringup bringup.launch.py             # real drone: pilot selects "UAV Nav" + arms
 ```
 
-Simulation (PX4 SITL + Gazebo, `x500_lidar_3d` = PX4's x500 with a 16-channel 3D lidar):
+Simulation (PX4 SITL + Gazebo, `x500_lidar_3d` = PX4's x500 with a 16-channel 3D lidar and a
+front depth camera):
 
 ```bash
 ros2 run rmw_zenoh_cpp rmw_zenohd
@@ -71,10 +72,12 @@ while `NAV_DLL_ACT > 0`, so the SITL script sets it to 0 (the file has 2, Return
 | `use_composition` | `true` | one component container with intra-process comms (zero-copy map); `false`: one process per server |
 | `perception` | `true` | run the perception node: the map server maps the scan without moving objects (`/static_points`), the others get the moving objects; `false`: the raw scan is mapped |
 | `autostart` | `true` | the lifecycle manager configures and activates the servers |
-| `use_sim_time` | `false` | `true` in SITL (the lidar cloud is stamped with sim time) |
+| `use_sim_time` | `false` | `true` in SITL (the sensor data is stamped with sim time) |
 | `auto_arm` | `false` | the controller selects its PX4 mode ("UAV Nav", or OFFBOARD) and arms (SITL) |
-| `mapping` | `true` | also start `drone_pose` and the `base_link -> lidar_link` tf |
-| `gz_bridge` | `false` | bridge the Gazebo lidar cloud and `/clock` |
+| `mapping` | `true` | also start `drone_pose`, the sensor frames (`robot_state_publisher`, `sim/models/x500_lidar_3d/x500_lidar_3d.urdf.xacro`) and the depth image to cloud conversion |
+| `gz_bridge` | `false` | bridge the Gazebo lidar cloud, depth image, camera info and `/clock` |
+| `depth_camera` | `true` | map and check the front depth camera's cloud too (perception removes the moving objects from it) |
+| `depth_cloud_topic` | `/depth_camera/points` | where `mapping.launch.py` publishes it |
 | `rviz` | `false` | open `config/nav.rviz` |
 | `log_level` | `info` | |
 
@@ -99,8 +102,8 @@ its path and hovers.
 
 | Node | Package | In | Out |
 |-|-|-|-|
-| `map_server` | `uav_map_server` | `/static_points` (`/lidar/points` with `perception:=false`), tf, `dynamic_obstacles` | `voxel_map` (`uav_nav_core::VoxelMap`), `voxel_map_updates` (changes), `~/occupied_voxels`, `~/reset_map`, `~/save_map`, `~/load_map` |
-| `perception` | `uav_perception` | `/lidar/points`, tf, `voxel_map` | `/static_points`, `dynamic_obstacles` (`uav_nav_msgs/DynamicObstacleArray`), `~/markers` |
+| `map_server` | `uav_map_server` | `/static_points` (`/lidar/points` and `/depth_camera/points` with `perception:=false`), tf, `dynamic_obstacles` | `voxel_map` (`uav_nav_core::VoxelMap`), `voxel_map_updates` (changes), `~/occupied_voxels`, `~/reset_map`, `~/save_map`, `~/load_map` |
+| `perception` | `uav_perception` | `/lidar/points`, `/depth_camera/points`, tf, `voxel_map` | `/static_points`, `dynamic_obstacles` (`uav_nav_msgs/DynamicObstacleArray`), `~/markers` |
 | `planner_server` | `uav_planner_server` + `uav_planners` plugins | `voxel_map`, `dynamic_obstacles` | `compute_path` action, `~/global_path`, `~/local_path`, `~/path_markers` |
 | `controller_server` | `uav_controller_server` + `uav_controllers` follower plugin | `voxel_map`, `dynamic_obstacles`, `/fmu/out/vehicle_odometry`, `vehicle_status`, `vehicle_command_ack`, `battery_status`, `vehicle_land_detected`, `vehicle_local_position`, `failsafe_flags` | `/fmu/in/*` setpoints and commands, the "UAV Nav" PX4 mode (helper node `controller_server_px4_mode`), `follow_path` action, `~/get_replan_start`, `~/state`, `~/trajectory` |
 | `behavior_server` | `uav_behavior_server` | `voxel_map`, `dynamic_obstacles`, `/controller_server/state` | `climb`, `back_up`, `wait` actions; flies through `follow_path` |
@@ -161,4 +164,4 @@ for the RMW in use (`rmw_zenoh_cpp` or not).
 PX4 works in NED. The servers work in `map_frame` (z-up). The controller's
 `frame_convention` selects how NED is mapped: `nwu` (default, same as the `drone_pose`
 package that publishes `map -> base_link`) or `enu` (REP-103). It must match the
-`map -> base_link` tf used to place the lidar scans.
+`map -> base_link` tf used to place the sensor data.

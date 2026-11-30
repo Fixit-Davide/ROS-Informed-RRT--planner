@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  PX4 x500 + 16-channel 3D lidar (VLP-16-like) for the UAV navigation servers (uav_map_server builds the map from it).
-  Point cloud: gz topic /lidar/points (gz.msgs.PointCloudPacked), frame_id "lidar_link".
-  The base_link -> lidar_link static tf in mapping.launch.py must match the joint pose below.
+  PX4 x500 + 16-channel 3D lidar (VLP-16-like) + a front depth camera (RealSense D435-like),
+  for the UAV navigation servers.
+  - Lidar: gz topic /lidar/points (gz.msgs.PointCloudPacked), frame_id "lidar_link", 360 deg
+    around, +-15 deg up and down: it does not see the ground or low objects close in front.
+  - Depth camera: gz topics /depth_camera/image (gz.msgs.Image, 32FC1 metres) and
+    /depth_camera/camera_info, frame_id "depth_camera_optical_frame". 87 x 65 deg, 0.3-10 m,
+    320 x 240 at 10 Hz, pitched 20 deg down: it covers the space in front of and below the
+    drone that the lidar misses. mapping.launch.py turns the image into a point cloud.
+  The sensor frames on the ROS side come from x500_lidar_3d.urdf.xacro, next to this file
+  (robot_state_publisher in mapping.launch.py): its joint poses must match the ones below.
 -->
 <sdf version="1.11">
   <model name="x500_lidar_3d">
@@ -61,6 +68,53 @@
     <joint name="lidar_joint" type="fixed">
       <parent>base_link</parent>
       <child>lidar_link</child>
+    </joint>
+
+    <link name="depth_camera_link">
+      <pose relative_to="base_link">0.12 0 0.05 0 0.349 0</pose>
+      <inertial>
+        <mass>0.07</mass>
+        <inertia>
+          <ixx>1e-5</ixx><iyy>1e-5</iyy><izz>1e-5</izz>
+          <ixy>0</ixy><ixz>0</ixz><iyz>0</iyz>
+        </inertia>
+      </inertial>
+      <visual name="depth_camera_visual">
+        <geometry><box><size>0.025 0.09 0.025</size></box></geometry>
+        <material><diffuse>0.15 0.15 0.15 1</diffuse></material>
+      </visual>
+      <!-- Image rows and columns in the optical convention (z forward, x right, y down) of
+           the frame below; the camera itself looks along the link's x axis. -->
+      <sensor name="depth_camera" type="depth_camera">
+        <frame_id>depth_camera_optical_frame</frame_id>
+        <!-- gz puts the camera_info next to the image's topic: depth_camera/camera_info -->
+        <topic>depth_camera/image</topic>
+        <update_rate>10</update_rate>
+        <always_on>true</always_on>
+        <visualize>false</visualize>
+        <camera>
+          <horizontal_fov>1.518</horizontal_fov>
+          <image>
+            <width>320</width>
+            <height>240</height>
+            <format>R_FLOAT32</format>
+          </image>
+          <clip>
+            <near>0.3</near>
+            <far>10.0</far>
+          </clip>
+          <noise>
+            <type>gaussian</type>
+            <mean>0.0</mean>
+            <stddev>0.01</stddev>
+          </noise>
+        </camera>
+      </sensor>
+    </link>
+
+    <joint name="depth_camera_joint" type="fixed">
+      <parent>base_link</parent>
+      <child>depth_camera_link</child>
     </joint>
   </model>
 </sdf>

@@ -28,6 +28,9 @@
   <exec_depend>drone_pose</exec_depend>
   <exec_depend>ros_gz_bridge</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>robot_state_publisher</exec_depend>
+  <exec_depend>xacro</exec_depend>
+  <exec_depend>depth_image_proc</exec_depend>
   <exec_depend>rviz2</exec_depend>
 
   <export>

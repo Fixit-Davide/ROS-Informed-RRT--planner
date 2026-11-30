@@ -20,6 +20,9 @@ PerceptionNode::PerceptionNode(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::string>("topics.cloud", "/lidar/points");
   declare_parameter<std::string>("topics.static_cloud", "static_points");
+  // More clouds (the front depth camera's): moving objects removed, the rest to static_cloud.
+  declare_parameter<std::vector<std::string>>("topics.extra_clouds", std::vector<std::string>{});
+  declare_parameter<double>("extra_clouds_margin", 0.2);  // [m] around moving objects' boxes
   declare_parameter<std::string>("topics.obstacles", "dynamic_obstacles");
   declare_parameter<std::string>("topics.map", "voxel_map");
   declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
@@ -64,6 +67,12 @@ PerceptionNode::CallbackReturn PerceptionNode::on_configure(const rclcpp_lifecyc
   map_frame_ = get_parameter("map_frame").as_string();
   cloud_topic_ = get_parameter("topics.cloud").as_string();
   static_topic_ = get_parameter("topics.static_cloud").as_string();
+  extra_cloud_topics_.clear();
+  const auto extra_topics = get_parameter("topics.extra_clouds").as_string_array();
+  for (const auto & topic : extra_topics) {
+    if (!topic.empty()) {extra_cloud_topics_.push_back(topic);}
+  }
+  extra_margin_ = get_parameter("extra_clouds_margin").as_double();
   obstacles_topic_ = get_parameter("topics.obstacles").as_string();
   map_topic_ = get_parameter("topics.map").as_string();
   map_updates_topic_ = get_parameter("topics.map_updates").as_string();
@@ -121,9 +130,12 @@ PerceptionNode::CallbackReturn PerceptionNode::on_configure(const rclcpp_lifecyc
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("none");
   diagnostics_->add("perception", this, &PerceptionNode::diagnose);
+  std::string extra;
+  for (const auto & topic : extra_cloud_topics_) {extra += ", " + topic;}
   RCLCPP_INFO(
-    get_logger(), "Configured: %s -> %s (static) + %s (moving objects), map from %s",
-    cloud_topic_.c_str(), static_topic_.c_str(), obstacles_topic_.c_str(), map_source_.c_str());
+    get_logger(), "Configured: %s -> %s (static) + %s (moving objects), map from %s%s%s",
+    cloud_topic_.c_str(), static_topic_.c_str(), obstacles_topic_.c_str(), map_source_.c_str(),
+    extra.empty() ? "" : "; moving objects removed from", extra.empty() ? "" : extra.substr(1).c_str());
   return CallbackReturn::SUCCESS;
 }
 
@@ -142,12 +154,25 @@ PerceptionNode::CallbackReturn PerceptionNode::on_activate(const rclcpp_lifecycl
     *cloud_sub_, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
     get_node_clock_interface(), 1s);
   cloud_filter_->registerCallback(&PerceptionNode::cloudCallback, this);
+  extra_clouds_.clear();
+  for (const auto & topic : extra_cloud_topics_) {
+    CloudInput in;
+    in.sub = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
+    in.sub->subscribe(this, topic, rclcpp::SensorDataQoS());
+    in.filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+      *in.sub, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
+      get_node_clock_interface(), 1s);
+    in.filter->registerCallback(&PerceptionNode::extraCloudCallback, this);
+    extra_clouds_.push_back(std::move(in));
+  }
   return CallbackReturn::SUCCESS;
 }
 
 PerceptionNode::CallbackReturn PerceptionNode::on_deactivate(const rclcpp_lifecycle::State &)
 {
   active_ = false;
+  for (auto & in : extra_clouds_) {in.filter.reset();}
+  extra_clouds_.clear();
   cloud_filter_.reset();
   cloud_sub_.reset();
   map_sub_.reset();
@@ -177,29 +202,28 @@ PerceptionNode::CallbackReturn PerceptionNode::on_shutdown(const rclcpp_lifecycl
   return on_cleanup(state);
 }
 
-void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
+bool PerceptionNode::loadScan(
+  const sensor_msgs::msg::PointCloud2 & msg, Eigen::Matrix3d & rot, Eigen::Vector3d & origin)
 {
-  if (!active_ || !tracker_) {return;}
   geometry_msgs::msg::TransformStamped tf;
   try {
-    tf = tf_buffer_->lookupTransform(map_frame_, msg->header.frame_id, msg->header.stamp);
+    tf = tf_buffer_->lookupTransform(map_frame_, msg.header.frame_id, msg.header.stamp);
   } catch (const tf2::TransformException & e) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Dropping scan: %s", e.what());
-    return;
+    return false;
   }
-  const auto t0 = std::chrono::steady_clock::now();
   const auto & tr = tf.transform.translation;
   const auto & q = tf.transform.rotation;
-  const Eigen::Matrix3d rot = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
-  const Eigen::Vector3d origin(tr.x, tr.y, tr.z);
+  rot = Eigen::Quaterniond(q.w, q.x, q.y, q.z).toRotationMatrix();
+  origin = Eigen::Vector3d(tr.x, tr.y, tr.z);
 
   // The points that can be objects: finite, within range, between min_z and max_z.
-  const size_t n = static_cast<size_t>(msg->width) * msg->height;
+  const size_t n = static_cast<size_t>(msg.width) * msg.height;
   points_.clear();
   index_.clear();
   points_.reserve(n);
   index_.reserve(n);
-  sensor_msgs::PointCloud2ConstIterator<float> x(*msg, "x"), y(*msg, "y"), z(*msg, "z");
+  sensor_msgs::PointCloud2ConstIterator<float> x(msg, "x"), y(msg, "y"), z(msg, "z");
   const double max_r2 = max_range_ * max_range_;
   for (size_t i = 0; x != x.end(); ++x, ++y, ++z, ++i) {
     if (!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z)) {continue;}
@@ -210,6 +234,31 @@ void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSha
     points_.push_back(p);
     index_.push_back(i);
   }
+  return true;
+}
+
+void PerceptionNode::extraCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
+{
+  if (!active_ || !tracker_) {return;}
+  const auto t0 = std::chrono::steady_clock::now();
+  Eigen::Matrix3d rot;
+  Eigen::Vector3d origin;
+  if (!loadScan(*msg, rot, origin)) {return;}
+  const double t = rclcpp::Time(msg->header.stamp).seconds();
+  extra_removed_ += publishStatic(
+    *msg, tracker_->inMovingObjects(points_, t, extra_margin_, coast_growth_));
+  ++extra_scans_;
+  ++diag_extra_scans_;
+  diag_extra_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
+{
+  if (!active_ || !tracker_) {return;}
+  const auto t0 = std::chrono::steady_clock::now();
+  Eigen::Matrix3d rot;
+  Eigen::Vector3d origin;
+  if (!loadScan(*msg, rot, origin)) {return;}
   const double t = rclcpp::Time(msg->header.stamp).seconds();
   // Is the sensor pose steady? Fast turns and climbs are when it is least certain.
   bool steady = true;
@@ -258,7 +307,22 @@ void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSha
   }
   obstacles_pub_->publish(std::move(out));
 
-  // The static scan: every point except those of moving objects, bytes as they came.
+  const size_t removed = publishStatic(*msg, dynamic);
+  if (markers_) {publishMarkers(msg->header);}
+
+  ++scans_;
+  ++diag_scans_;
+  removed_points_ += removed;
+  diag_points_ += removed;
+  diag_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  last_scan_time_ = now();
+}
+
+size_t PerceptionNode::publishStatic(
+  const sensor_msgs::msg::PointCloud2 & msg, const std::vector<uint8_t> & dynamic)
+{
+  // The scan without the points of moving objects, bytes as they came.
+  const size_t n = static_cast<size_t>(msg.width) * msg.height;
   std::vector<uint8_t> drop(n, 0);
   size_t removed = 0;
   for (size_t k = 0; k < dynamic.size(); ++k) {
@@ -268,40 +332,33 @@ void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSha
     }
   }
   auto cloud = std::make_unique<sensor_msgs::msg::PointCloud2>();
-  cloud->header = msg->header;
-  cloud->fields = msg->fields;
-  cloud->is_bigendian = msg->is_bigendian;
-  cloud->point_step = msg->point_step;
-  cloud->is_dense = msg->is_dense;
+  cloud->header = msg.header;
+  cloud->fields = msg.fields;
+  cloud->is_bigendian = msg.is_bigendian;
+  cloud->point_step = msg.point_step;
+  cloud->is_dense = msg.is_dense;
   if (removed == 0) {
-    cloud->height = msg->height;
-    cloud->width = msg->width;
-    cloud->row_step = msg->row_step;
-    cloud->data = msg->data;
+    cloud->height = msg.height;
+    cloud->width = msg.width;
+    cloud->row_step = msg.row_step;
+    cloud->data = msg.data;
   } else {
     cloud->height = 1;
     cloud->width = static_cast<uint32_t>(n - removed);
     cloud->row_step = cloud->width * cloud->point_step;
     cloud->data.resize(static_cast<size_t>(cloud->row_step));
     // Organised clouds are read row by row; unorganised ones are one row.
-    const size_t step = msg->point_step;
+    const size_t step = msg.point_step;
     uint8_t * dst = cloud->data.data();
     for (size_t i = 0; i < n; ++i) {
       if (drop[i]) {continue;}
-      const size_t row = msg->width ? i / msg->width : 0, col = msg->width ? i % msg->width : 0;
-      std::memcpy(dst, msg->data.data() + row * msg->row_step + col * step, step);
+      const size_t row = msg.width ? i / msg.width : 0, col = msg.width ? i % msg.width : 0;
+      std::memcpy(dst, msg.data.data() + row * msg.row_step + col * step, step);
       dst += step;
     }
   }
   static_pub_->publish(std::move(cloud));
-  if (markers_) {publishMarkers(msg->header);}
-
-  ++scans_;
-  ++diag_scans_;
-  removed_points_ += removed;
-  diag_points_ += removed;
-  diag_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  last_scan_time_ = now();
+  return removed;
 }
 
 void PerceptionNode::publishMarkers(const std_msgs::msg::Header & header)
@@ -385,8 +442,14 @@ void PerceptionNode::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat
   stat.addf("processing [ms/scan]", "%.2f", diag_scans_ ? diag_ms_ / diag_scans_ : 0.0);
   stat.addf("unsteady scans (total, not voting)", "%zu", unsteady_scans_);
   stat.addf("last scan age [s]", "%.2f", age);
-  diag_scans_ = diag_points_ = 0;
-  diag_ms_ = 0.0;
+  if (!extra_cloud_topics_.empty()) {
+    stat.addf("extra cloud scans (total)", "%zu", extra_scans_);
+    stat.addf("extra cloud points removed (total)", "%zu", extra_removed_);
+    stat.addf("extra cloud processing [ms/scan]", "%.2f",
+      diag_extra_scans_ ? diag_extra_ms_ / diag_extra_scans_ : 0.0);
+  }
+  diag_scans_ = diag_points_ = diag_extra_scans_ = 0;
+  diag_ms_ = diag_extra_ms_ = 0.0;
 }
 
 }  // namespace uav_perception
