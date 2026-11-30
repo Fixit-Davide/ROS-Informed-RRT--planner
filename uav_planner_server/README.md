@@ -1,0 +1,100 @@
+# uav_planner_server
+
+Serves `compute_path`: a coarse global route to the goal, then the flyable local path along
+it, each through a plugin. Part of [uav_nav](../README.md); the default plugins (A\* and
+Informed-RRT\*) are in [uav_planners](../uav_planners/README.md).
+
+![Gazebo and RViz in the pillar field](../docs/images/obstacle_course_forest.jpg)
+*Pillar field. Left Gazebo, right RViz: A\* route in cyan, local Informed-RRT\* path in green,
+flown track in orange, mapped obstacles as voxels.*
+
+| | |
+|-|-|
+| In | `voxel_map`, `dynamic_obstacles` |
+| Out | `compute_path` action (`uav_nav_msgs/ComputePath`), `~/global_path`, `~/local_path` (`nav_msgs/Path`, transient local), `~/path_markers` |
+| Parameters | `planner_server:` in [`nav.yaml`](../uav_nav_bringup/config/nav.yaml) |
+
+## Requests
+
+The `compute_path` action is served on a worker thread. The newest request wins: a solve
+still running for an older one stops early and is reported as `CANCELED`, so stale paths are
+never handed out. It plans in the 3D position space (R³) inside the box
+`bounds.min`–`bounds.max`, by default 40 × 40 m and 0.5–4 m in altitude. Yaw is not part of
+the search: the drone yaws along the path.
+
+Each request has two levels, and each level is a [pluginlib](https://github.com/ros/pluginlib)
+plugin of the `uav_nav_core::GlobalPlanner` / `LocalPlanner` interfaces, picked by
+`global_planner.plugin` and `local_planner.plugin` like Nav2's planner plugins:
+
+1. **Global route** (`uav_planners::AStarPlanner`): A\* over the whole volume, shortcut to a
+   few straight segments, and reused while still free.
+2. **Local path** (`uav_planners::InformedRRTStar`): to the point `local.horizon` (10 m)
+   along the route, the straight line when it is free, otherwise Informed-RRT\* within a
+   window around the route, with the A\* route as fallback.
+
+`use_global: false` turns the global level off. Informed-RRT\* then plans all the way to the
+goal over the whole volume.
+
+**The top of the volume can be raised** for one request: `ComputePath.max_altitude`, up to
+`bounds.ceiling` (6.5 m). The navigator's tree sets it after a climb recovery (the plans of
+that goal may then fly over what blocked them), and for a goal set above `bounds.max` z. A
+route cached for one volume is not reused in another. Keep the ceiling below the map
+server's `max_z` (8 m) minus the robot box, or the drone flies where nothing is mapped.
+
+**Long detours are flown over** (`route.raise_on_detour`, 1.5): when the route below
+`bounds.max` z is longer than 1.5 times the straight line (+ 2 m), the server also plans it up
+to `bounds.ceiling` and flies the cheaper of the two, counting the climb cost ("Route over: …
+instead of … around"). A\* treats unmapped space as free, so in front of a wall wider than
+what the lidar has seen it would otherwise explore along it for its end. The raised route is
+reused for the rest of the goal like any other, and a request whose start is already above
+the volume plans up to the ceiling. 0 keeps every route below `bounds.max` z unless a
+recovery or the goal raises it.
+
+**Moving objects:** the planning world includes them (each as its swept box), so routes and
+paths go around where they are heading; a request logs "Planning around N moving objects".
+
+**Common to both levels:**
+
+- **Invalid starts or goals:** a start or goal inside an inflated obstacle, for example when
+  the drone hovers close to a wall, is moved to the nearest valid state within 1.2 m.
+- **Post-processing:** the solution is shortcut, smoothed with a B-spline (kept only if still
+  collision-free), and every local path is re-sampled every `waypoint_spacing` (1 m).
+- **Retries:** the navigator's tree retries a failed plan (3 attempts in the default tree),
+  each with twice the previous solve time (0.5, 1, then 2 s, at most `max_solve_time`).
+
+## Measured
+
+Compared with Informed-RRT\* to the goal (1 s solves), three SITL walls tours gave:
+
+| | RRT\* to the goal | global A\* + local RRT\* |
+|---|---|---|
+| Open 10 m legs | 10.5 s (1 s solve before moving) | 10.0 s (straight line, about 15 ms) |
+| Legs through the walls | 26.1 s mean, 22.8–33.1 s, up to 42 m flown | 24.5 s mean, 22.7–27.1 s, 26–27 m |
+| Time spent in RRT\* | 20 s over 20 solves | 9 s over 18 solves |
+| Replans because the path was blocked | 8 | 6 |
+
+**Obstacle course.** The `obstacle_course` world has a closed maze of 5 m walls, a field of
+36 pillars, a wall with a window and a low wall. A four-goal mission reached every goal,
+before and after the routes could be raised over a detour:
+
+| Leg | Routes below `bounds.max` z | With perception, recoveries and raised routes |
+|---|---|---|
+| Into the maze | 45.8 s | 45.2 s (over the maze walls) |
+| Through the pillar field | 53.9 s | 33.0 s (over the pillars) |
+| Through the window | 25.0 s | 33.3 s |
+| Over the low wall | 17.0 s | 16.9 s |
+
+A typical run below `bounds.max` z replanned 12 times on blocked paths, with no failed plan
+and no route fallback. The maze leg varies most between runs (45.8–56.7 s): A\* treats
+unmapped space as free, so how far the drone goes round the outside of the closed maze
+depends on when its walls get mapped. With `route.raise_on_detour: 0` the drone stays below
+`bounds.max` z (4 m), unless a recovery or the goal raises it.
+
+![Gazebo and RViz in the maze](../docs/images/obstacle_course_maze.jpg)
+*Inside the maze; the track shows the first detour round the outside.*
+
+## Health
+
+`planner_server: planner` on `/diagnostics` turns WARN with no map for `map_timeout` (3 s),
+or when the last plan failed. It reports the plugins, whether it is busy, plans succeeded /
+failed / superseded, and the last route and local planning time.
