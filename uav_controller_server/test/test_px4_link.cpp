@@ -102,3 +102,35 @@ TEST(Readiness, BatteryAndEstimator)
   h.v_z_valid = false;
   EXPECT_EQ(*uav_controller_server::cannotNavigate(h), "no valid velocity estimate");
 }
+
+TEST(Engage, TakesOverAVehicleAlreadyFlyingInAnotherMode)
+{
+  using uav_controller_server::EngageState;
+  using uav_controller_server::mayEngage;
+  EngageState s;
+  // Not before the external mode is registered.
+  EXPECT_FALSE(mayEngage(s));
+  s.registered = true;
+  // On the ground, disarmed: select the mode, then arm.
+  EXPECT_TRUE(mayEngage(s));
+  // Armed on the ground in another mode: the pilot is in charge.
+  s.armed = true;
+  EXPECT_FALSE(mayEngage(s));
+  // PX4's Takeoff mode is flying (the mode's own executor, or a takeoff from the shell).
+  s.airborne = true;
+  s.taking_off = true;
+  EXPECT_FALSE(mayEngage(s));
+  // Hovering in Hold after that takeoff: take over in the air.
+  s.taking_off = false;
+  EXPECT_TRUE(mayEngage(s));
+  // Never while PX4's failsafe flies the vehicle.
+  s.failsafe = true;
+  EXPECT_FALSE(mayEngage(s));
+  // OFFBOARD: once PX4 has had a setpoint stream for a while, armed or not.
+  EngageState o;
+  o.external_mode = false;
+  o.setpoints_streamed = 9;
+  EXPECT_FALSE(mayEngage(o));
+  o.setpoints_streamed = 10;
+  EXPECT_TRUE(mayEngage(o));
+}
