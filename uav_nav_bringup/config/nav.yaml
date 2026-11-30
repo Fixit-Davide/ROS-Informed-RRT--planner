@@ -204,6 +204,8 @@ controller_server:
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
       max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
       max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
+      corner_deviation: 0.15          # [m] corners slow enough to stay within this of the corner
+                                      # point (PX4 overshoots: 0.6 m/s at 90 deg); 0: off
       max_yaw_rate: 1.0               # [rad/s] yaw follows the path direction
       heading_tolerance: 0.35         # [rad] full speed with the nose within this of the path
                                       # direction, a stop at twice it: the drone turns toward

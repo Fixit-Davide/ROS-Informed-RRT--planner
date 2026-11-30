@@ -40,6 +40,7 @@ std::string validate(const FollowerParams & p)
   {
     return "max_speed, max_accel, max_lateral_accel, max_jerk and max_yaw_rate must be > 0";
   }
+  if (!(l.corner_deviation >= 0.0)) {return "corner_deviation must be >= 0";}
   if (!(p.lag_soft >= 0.0) || !(p.lag_max > p.lag_soft)) {
     return "tracking_lag_max must be > tracking_lag_soft >= 0";
   }
@@ -78,6 +79,9 @@ void JerkLimitedFollower::configure(
   l.max_lateral_accel = declareOrGet(
     *node, name + ".max_lateral_accel", 1.0, "[m/s^2] sets the corner speeds");
   l.max_jerk = declareOrGet(*node, name + ".max_jerk", 2.0, "[m/s^3]");
+  l.corner_deviation = declareOrGet(
+    *node, name + ".corner_deviation", 0.15,
+    "[m] corners are flown slowly enough to stay within this of the corner point; 0: off");
   params_.max_yaw_rate = declareOrGet(
     *node, name + ".max_yaw_rate", 1.0, "[rad/s] yaw follows the path direction");
   params_.heading_tolerance = declareOrGet(
@@ -99,8 +103,8 @@ void JerkLimitedFollower::configure(
   post_set_handle_ = node->add_post_set_parameters_callback(
     [this](const std::vector<rclcpp::Parameter> & p) {applyChange(p);});
   RCLCPP_INFO(
-    logger_, "Jerk-limited follower: %.2f m/s, %.2f m/s^2 (lateral %.2f), %.2f m/s^3",
-    l.max_speed, l.max_accel, l.max_lateral_accel, l.max_jerk);
+    logger_, "Jerk-limited follower: %.2f m/s, %.2f m/s^2 (lateral %.2f), %.2f m/s^3, corners within %.2f m",
+    l.max_speed, l.max_accel, l.max_lateral_accel, l.max_jerk, l.corner_deviation);
 }
 
 void JerkLimitedFollower::cleanup()
@@ -124,6 +128,7 @@ bool JerkLimitedFollower::assign(
       key == "max_accel" ? &p.limits.max_accel :
       key == "max_lateral_accel" ? &p.limits.max_lateral_accel :
       key == "max_jerk" ? &p.limits.max_jerk :
+      key == "corner_deviation" ? &p.limits.corner_deviation :
       key == "max_yaw_rate" ? &p.max_yaw_rate :
       key == "heading_tolerance" ? &p.heading_tolerance :
       key == "yaw_lookahead" ? &p.yaw_lookahead :

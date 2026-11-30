@@ -10,6 +10,7 @@
 // Parameters (under "<name>."), all of them can be changed at runtime with `ros2 param set`;
 // the new limits apply from the next control tick, the current path included:
 //   max_speed [m/s], max_accel [m/s^2], max_lateral_accel [m/s^2], max_jerk [m/s^3],
+//   corner_deviation [m],
 //   max_yaw_rate [rad/s], heading_tolerance [rad], yaw_lookahead [s], tracking_lag_soft [m],
 //   tracking_lag_max [m]
 #ifndef UAV_CONTROLLERS__JERK_LIMITED_FOLLOWER_HPP_

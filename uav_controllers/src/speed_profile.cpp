@@ -15,6 +15,9 @@ SpeedProfile::SpeedProfile(
   if (!(limits.max_speed > 0.0) || !(limits.max_accel > 0.0) || !(limits.max_lateral_accel > 0.0)) {
     throw std::invalid_argument("speed profile limits must be positive");
   }
+  if (!(limits.corner_deviation >= 0.0)) {
+    throw std::invalid_argument("corner_deviation must be >= 0");
+  }
   if (empty()) {return;}
   const auto & pts = path_->points();
   const std::size_t n = pts.size();
@@ -29,6 +32,18 @@ SpeedProfile::SpeedProfile(
     if (angle < 1e-6) {continue;}
     const double kappa = angle / (0.5 * (d0.norm() + d1.norm()));
     vmax_[i] = std::min(limits.max_speed, std::sqrt(limits.max_lateral_accel / kappa));
+    if (limits.corner_deviation > 0.0) {
+      // The turn across a window around the vertex: a corner the planner cut into several
+      // small bends close together is one corner for the vehicle.
+      const double s_i = path_->vertexArcLength(i);
+      const Eigen::Vector3d t_in = path_->tangent(std::max(0.0, s_i - kCornerWindow));
+      const Eigen::Vector3d t_out = path_->tangent(std::min(path_->length(), s_i + kCornerWindow));
+      const double turn = std::acos(std::clamp(t_in.dot(t_out), -1.0, 1.0));
+      const double k = 1.0 / std::cos(0.5 * std::max(turn, angle)) - 1.0;  // inf at a U-turn
+      if (k > 0.0) {
+        vmax_[i] = std::min(vmax_[i], std::sqrt(limits.max_lateral_accel * limits.corner_deviation / k));
+      }
+    }
   }
   vmax_.back() = 0.0;
 
