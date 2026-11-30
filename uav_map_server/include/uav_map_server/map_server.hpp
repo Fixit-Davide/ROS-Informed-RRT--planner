@@ -76,6 +76,7 @@ private:
 
   // parameters
   std::string map_frame_, cloud_topic_, map_topic_, updates_topic_;
+  std::vector<std::string> extra_cloud_topics_;
   std::string map_file_;          // loaded at configure, restored by reset_map
   double keyframe_period_{5.0};   // [s] whole map on the updates topic
   uav_nav_core::MapOptions map_options_;
@@ -104,8 +105,13 @@ private:
   rclcpp::Subscription<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_sub_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
-  std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
-  std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  // topics.cloud and topics.extra_clouds, each held back until its tf is known.
+  struct CloudInput
+  {
+    std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> sub;
+    std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> filter;
+  };
+  std::vector<CloudInput> clouds_;
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
 
   bool active_{false};

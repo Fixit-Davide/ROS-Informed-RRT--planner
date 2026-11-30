@@ -19,6 +19,8 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
 {
   declare_parameter<std::string>("map_frame", "map");
   declare_parameter<std::string>("topics.cloud", "/lidar/points");
+  // More clouds mapped the same way (the front depth camera's), any frame with a tf.
+  declare_parameter<std::vector<std::string>>("topics.extra_clouds", std::vector<std::string>{});
   declare_parameter<std::string>("topics.map", "voxel_map");
   declare_parameter<std::string>("topics.map_updates", "voxel_map_updates");
   declare_parameter<double>("updates.keyframe_period", 5.0);
@@ -49,6 +51,11 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
 {
   map_frame_ = get_parameter("map_frame").as_string();
   cloud_topic_ = get_parameter("topics.cloud").as_string();
+  extra_cloud_topics_.clear();
+  const auto extra_topics = get_parameter("topics.extra_clouds").as_string_array();
+  for (const auto & topic : extra_topics) {
+    if (!topic.empty()) {extra_cloud_topics_.push_back(topic);}
+  }
   map_topic_ = get_parameter("topics.map").as_string();
   updates_topic_ = get_parameter("topics.map_updates").as_string();
   keyframe_period_ = get_parameter("updates.keyframe_period").as_double();
@@ -124,7 +131,9 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   RCLCPP_INFO(
     get_logger(), "Configured: %.2f m voxels, %s rays, cloud %s -> %s, forget beyond %s, "
     "moving objects cleared from %s", map_options_.resolution,
-    map_options_.exact_rays ? "exact" : "approximate", cloud_topic_.c_str(), map_topic_.c_str(),
+    map_options_.exact_rays ? "exact" : "approximate",
+    (cloud_topic_ + (extra_cloud_topics_.empty() ? std::string() : " + " + std::to_string(extra_cloud_topics_.size()) + " more")).c_str(),
+    map_topic_.c_str(),
     forget, obstacles_topic_.empty() ? "(off)" : obstacles_topic_.c_str());
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
   diagnostics_->setHardwareID("none");
@@ -138,14 +147,21 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
   updates_pub_->on_activate();
   active_ = true;
   // Scans are held back until map_frame -> cloud frame is known at their stamp.
-  cloud_sub_ = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
-  cloud_sub_->subscribe(this, cloud_topic_, rclcpp::SensorDataQoS());
-  cloud_sub_->registerCallback(
-    [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr &) {++diag_received_;});
-  cloud_filter_ = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
-    *cloud_sub_, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
-    get_node_clock_interface(), 1s);
-  cloud_filter_->registerCallback(&MapServer::cloudCallback, this);
+  clouds_.clear();
+  std::vector<std::string> topics{cloud_topic_};
+  topics.insert(topics.end(), extra_cloud_topics_.begin(), extra_cloud_topics_.end());
+  for (const auto & topic : topics) {
+    CloudInput in;
+    in.sub = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
+    in.sub->subscribe(this, topic, rclcpp::SensorDataQoS());
+    in.sub->registerCallback(
+      [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr &) {++diag_received_;});
+    in.filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+      *in.sub, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
+      get_node_clock_interface(), 1s);
+    in.filter->registerCallback(&MapServer::cloudCallback, this);
+    clouds_.push_back(std::move(in));
+  }
   if (republish_period_ > 0.0) {
     // Without scans (lidar off, map just reset) subscribers still get a map regularly.
     republish_timer_ = create_wall_timer(
@@ -179,8 +195,8 @@ MapServer::CallbackReturn MapServer::on_deactivate(const rclcpp_lifecycle::State
   keyframe_timer_.reset();
   forget_timer_.reset();
   obstacles_sub_.reset();
-  cloud_filter_.reset();
-  cloud_sub_.reset();
+  for (auto & in : clouds_) {in.filter.reset();}
+  clouds_.clear();
   marker_pub_->on_deactivate();
   updates_pub_->on_deactivate();
   return CallbackReturn::SUCCESS;
@@ -491,6 +507,7 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   }
 
   stat.add("cloud topic", cloud_topic_);
+  for (const auto & topic : extra_cloud_topics_) {stat.add("extra cloud topic", topic);}
   if (!map_file_.empty()) {stat.add("map file", map_file_);}
   if (updates_pub_) {stat.addf("update subscribers", "%zu", updates_pub_->get_subscription_count());}
   stat.addf("scan rate [Hz]", "%.1f", period > 0.0 ? diag_inserted_ / period : 0.0);
