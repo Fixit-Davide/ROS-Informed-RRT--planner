@@ -147,6 +147,13 @@ public:
 
   const std::vector<Track> & tracks() const {return tracks_;}
   std::vector<Track> moving() const;
+  // One flag per point of another sensor's scan at t (the front depth camera's): true if it
+  // lies in a moving object's box where that object is predicted at t, grown by margin per
+  // side, and horizontally by coast_growth * speed * the time since it was last seen. Such
+  // points are not mapped; the tracker itself only follows the main scan.
+  std::vector<uint8_t> inMovingObjects(
+    const std::vector<Eigen::Vector3d> & points, double t, double margin,
+    double coast_growth = 0.0) const;
   const std::vector<Cluster> & clusters() const {return clusters_;}
   const TrackerOptions & options() const {return options_;}
   void reset();

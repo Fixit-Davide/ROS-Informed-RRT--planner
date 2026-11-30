@@ -285,6 +285,32 @@ std::vector<uint8_t> ObstacleTracker::update(
   return dynamic;
 }
 
+std::vector<uint8_t> ObstacleTracker::inMovingObjects(
+  const std::vector<Eigen::Vector3d> & points, double t, double margin, double coast_growth) const
+{
+  std::vector<uint8_t> flags(points.size(), 0);
+  std::vector<Eigen::AlignedBox3d> boxes;
+  for (const auto & tr : tracks_) {
+    if (!tr.moving) {continue;}
+    const double unsure =
+      coast_growth * tr.velocity.head<2>().norm() * std::max(0.0, t - tr.last_time);
+    const Eigen::Vector3d half = 0.5 * tr.size + Eigen::Vector3d(
+      margin + unsure, margin + unsure, std::max(margin, 0.0));
+    const Eigen::Vector3d c = tr.predicted(t);
+    boxes.emplace_back(c - half, c + half);
+  }
+  if (boxes.empty()) {return flags;}
+  for (size_t i = 0; i < points.size(); ++i) {
+    for (const auto & b : boxes) {
+      if (b.contains(points[i])) {
+        flags[i] = 1;
+        break;
+      }
+    }
+  }
+  return flags;
+}
+
 std::vector<Track> ObstacleTracker::moving() const
 {
   std::vector<Track> out;
