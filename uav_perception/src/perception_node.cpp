@@ -146,7 +146,11 @@ PerceptionNode::CallbackReturn PerceptionNode::on_activate(const rclcpp_lifecycl
   marker_pub_->on_activate();
   map_sub_ = std::make_unique<uav_nav_core::MapSubscription>(
     *this, map_source_, map_topic_, map_updates_topic_,
-    [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {if (m) {map_ = m->snapshot;}});
+    [this](std::shared_ptr<const uav_nav_core::VoxelMap> m) {
+      if (!m) {return;}
+      std::lock_guard<std::mutex> lock(scan_mutex_);
+      map_ = m->snapshot;
+    });
   active_ = true;
   cloud_sub_ = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
   cloud_sub_->subscribe(this, cloud_topic_, rclcpp::SensorDataQoS());
@@ -179,6 +183,7 @@ PerceptionNode::CallbackReturn PerceptionNode::on_deactivate(const rclcpp_lifecy
   static_pub_->on_deactivate();
   obstacles_pub_->on_deactivate();
   marker_pub_->on_deactivate();
+  std::lock_guard<std::mutex> lock(scan_mutex_);
   if (tracker_) {tracker_->reset();}
   return CallbackReturn::SUCCESS;
 }
@@ -191,6 +196,7 @@ PerceptionNode::CallbackReturn PerceptionNode::on_cleanup(const rclcpp_lifecycle
   static_pub_.reset();
   obstacles_pub_.reset();
   marker_pub_.reset();
+  std::lock_guard<std::mutex> lock(scan_mutex_);
   tracker_.reset();
   map_.reset();
   return CallbackReturn::SUCCESS;
@@ -239,6 +245,7 @@ bool PerceptionNode::loadScan(
 
 void PerceptionNode::extraCloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
 {
+  std::lock_guard<std::mutex> lock(scan_mutex_);
   if (!active_ || !tracker_) {return;}
   const auto t0 = std::chrono::steady_clock::now();
   Eigen::Matrix3d rot;
@@ -254,6 +261,7 @@ void PerceptionNode::extraCloudCallback(const sensor_msgs::msg::PointCloud2::Con
 
 void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
 {
+  std::lock_guard<std::mutex> lock(scan_mutex_);
   if (!active_ || !tracker_) {return;}
   const auto t0 = std::chrono::steady_clock::now();
   Eigen::Matrix3d rot;
@@ -415,6 +423,7 @@ void PerceptionNode::publishMarkers(const std_msgs::msg::Header & header)
 void PerceptionNode::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
 {
   using diagnostic_msgs::msg::DiagnosticStatus;
+  std::lock_guard<std::mutex> lock(scan_mutex_);
   const double age = last_scan_time_ ? (now() - *last_scan_time_).seconds() : -1.0;
   size_t moving = 0, tracked = 0;
   if (tracker_) {
