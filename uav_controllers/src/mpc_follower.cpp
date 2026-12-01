@@ -217,13 +217,31 @@ std::vector<uav_nav_core::Reference> MpcFollower::ahead(
   return out;
 }
 
+PointState MpcFollower::seedState(const uav_nav_core::Reference & ref) const
+{
+  // The reference's acceleration, within what the MPC can take back: the jerk-limited
+  // reference may stop within a tick (a stop point that jumps close: its acceleration is
+  // then the speed lost over dt), the MPC only at max_jerk. A plan started with such an
+  // acceleration would keep it for |c| / max_jerk seconds and fly backwards. Along the path
+  // it is kept within the reference's own range [-2 max_accel, max_accel], and braking
+  // within sqrt(2 max_jerk v): what can be ramped out before the speed reaches zero.
+  PointState x = nominalState(ref);
+  const double a = nominal_.params().limits.max_accel;
+  double along = std::clamp(ref.a, -2.0 * a, a);
+  if (along < 0.0) {
+    along = std::max(along, -std::sqrt(2.0 * mpc_->params().max_jerk * std::max(ref.v, 0.0)));
+  }
+  x.a = x.c = along * path_->tangent(ref.s);
+  return x;
+}
+
 void MpcFollower::seed(const std::vector<uav_nav_core::Reference> & refs)
 {
   planned_.clear();
   const double h = refs.size() > 1 ? dead_time_ / static_cast<double>(refs.size() - 1) : 0.0;
-  PointState x = nominalState(refs.front());
+  PointState x = seedState(refs.front());
   for (size_t i = 1; i < refs.size(); ++i) {
-    const PointState next = nominalState(refs[i]);
+    const PointState next = seedState(refs[i]);
     planned_.push_back({now_ + (i - 1) * h, x, (next.c - x.c) / h});
     x = next;
   }

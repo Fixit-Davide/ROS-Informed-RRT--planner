@@ -8,6 +8,8 @@
 #include <utility>
 #include <memory>
 #include <random>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 #include <pluginlib/class_loader.hpp>
@@ -430,6 +432,84 @@ TEST(MpcFollowerDeadTime, ASplicedPathContinuesWithoutAJump)
   EXPECT_LT((sp.position - last.position).norm(), last.velocity.norm() * kDt + 0.01);
   EXPECT_LT((sp.velocity - last.velocity).norm(), 0.1);
   EXPECT_LT((sp.acceleration - last.acceleration).norm(), 0.2);
+}
+
+TEST(MpcFollowerDeadTime, AfterAHoverANewPathStartsAtRestFromTheHoldPoint)
+{
+  // The server stops following (it hovers at the last setpoint, without calling the
+  // follower), then sends a new path from that point at rest. The old plan, stopped only
+  // up to the reference's deviation and dead_time ahead, must not carry over.
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
+    "mpc_follower_hover_test", rclcpp::NodeOptions().parameter_overrides(
+      {{"path_follower.mpc.dead_time", 0.2}, {"path_follower.mpc.accel_lag", 0.05}}));
+  pluginlib::ClassLoader<PathFollower> loader{"uav_nav_core", "uav_nav_core::PathFollower"};
+  auto f = loader.createSharedInstance("uav_controllers::MpcFollower");
+  f->configure(node, "path_follower");
+  const auto path = polyline({{0.0, 0.0, 2.0}, {20.0, 0.0, 2.0}});
+  f->setPath(path);
+  Reference ref;
+  Setpoint sp;
+  for (int i = 0; i < 80; ++i) {sp = f->update(ref, path->length(), sp.position, kDt);}
+  ASSERT_GT(ref.v, 1.0);
+  // Blocked ahead: brakes to a stop point; hovers once the reference is there.
+  const double s_stop = ref.s + f->stoppingDistance(ref);
+  while (ref.s < s_stop - 1e-6) {sp = f->update(ref, s_stop, sp.position, kDt);}
+  const Vector3d hold = sp.position;
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  // From hover: a new path from the hold point, at rest, back the way it came.
+  const auto back = polyline({hold, hold - Vector3d(10.0, 0.0, 0.0)});
+  f->setPath(back);
+  Reference r2;
+  r2.yaw = sp.yaw;
+  const Setpoint first = f->update(r2, back->length(), hold, kDt);
+  EXPECT_LT((first.position - hold).norm(), 0.01);
+  EXPECT_LT(first.velocity.norm(), 0.05);
+  EXPECT_LT(first.acceleration.norm(), 0.3);
+  double top = 0.0;
+  sp = first;
+  for (int i = 0; i < 200; ++i) {
+    sp = f->update(r2, back->length(), sp.position, kDt);
+    top = std::max(top, sp.velocity.norm());
+  }
+  EXPECT_LE(top, 1.5 + 0.05);
+}
+
+TEST(MpcFollowerDeadTime, AHardBrakeAheadDoesNotStartThePlanBackwards)
+{
+  // A path entered at speed with its stop point just ahead (a block found right in front).
+  // With a dead time the plan starts dead_time ahead, where the jerk-limited reference is
+  // braking at its speed lost per tick: far beyond what the MPC can take back under its
+  // jerk limit. A plan started with that acceleration flew backwards (in SITL: 2 m/s the
+  // wrong way). The setpoints must come to rest near the stop point.
+  uav_controllers::MpcParams mp;
+  mp.accel_lag = 0.05;
+  uav_controllers::MpcFollower f(uav_controllers::FollowerParams{}, mp, {}, 0.8, 0.4, 0.2);
+  const auto path = polyline({{0.0, 0.0, 2.0}, {0.0, -10.0, 2.0}});
+  double worst_back = 0.0, worst_past = 0.0;
+  for (double entry : {0.6, 0.95, 1.2, 1.5}) {
+    for (double stop : {0.0, 0.2, 0.4}) {
+      f.setPath(path);  // far from the last plan: starts on the reference
+      Reference ref;
+      ref.v = entry;
+      Vector3d vehicle = path->position(0.0);
+      for (int i = 0; i < 80; ++i) {
+        const auto sp = f.update(ref, stop, vehicle, kDt);
+        vehicle = sp.position;
+        worst_back = std::max(worst_back, sp.velocity.y());  // the path goes -y
+        worst_past = std::max(worst_past, -sp.position.y() - stop);
+      }
+      EXPECT_LT((vehicle - path->position(stop)).norm(), 0.02);
+      // Away again, so the next case starts a new plan.
+      f.setPath(polyline({{50.0, 50.0, 2.0}, {51.0, 50.0, 2.0}}));
+      Reference far;
+      f.update(far, 1.0, {50.0, 50.0, 2.0}, kDt);
+    }
+  }
+  std::printf("entries 0.6-1.5 m/s, stops 0-0.4 m ahead: at most %.2f m/s backwards, %.2f m "
+    "past the stop\n", worst_back, worst_past);
+  EXPECT_LT(worst_back, 0.15);
+  EXPECT_LT(worst_past, 0.15);
+  EXPECT_EQ(f.fallbacks(), 0u);
 }
 
 TEST_F(MpcFollowerTest, ANewPathFarAwayStartsFromItsReference)

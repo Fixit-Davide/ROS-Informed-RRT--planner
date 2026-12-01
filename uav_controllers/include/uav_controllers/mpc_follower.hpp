@@ -106,6 +106,8 @@ private:
   // The jerk-limited reference over the horizon, from `ref` (not moved).
   std::vector<PointState> rollout(const uav_nav_core::Reference & ref, double s_stop);
   PointState nominalState(const uav_nav_core::Reference & ref) const;
+  // nominalState with an acceleration the MPC can start from (see the source).
+  PointState seedState(const uav_nav_core::Reference & ref) const;
   // `ref` moved dead_time ahead along the jerk-limited reference, in steps of at most
   // mpc.step; each step's reference, `ref` first and the end last.
   std::vector<uav_nav_core::Reference> ahead(
