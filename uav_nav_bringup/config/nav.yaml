@@ -272,6 +272,8 @@ controller_server:
     # without stopping. Its limits can be changed in flight, e.g.
     #   ros2 param set /controller_server path_follower.max_speed 1.0
     path_follower:
+      # uav_controllers::MpcFollower: the same reference smoothed in 3D by a point-mass MPC
+      # (needs CasADi, see the uav_controllers README; its settings are under mpc: below).
       plugin: uav_controllers::JerkLimitedFollower
       max_speed: 1.5                  # [m/s]
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
@@ -292,6 +294,20 @@ controller_server:
       yaw_lookahead: 0.5              # [s] the yaw aims at the path direction this far ahead
       tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
       tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
+      # MpcFollower only (read at configure): a point mass that tracks the reference above
+      # over horizon_steps * step seconds within max_deviation of it.
+      mpc:
+        horizon_steps: 20
+        step: 0.1                     # [s]
+        weight_position: 20.0
+        weight_velocity: 2.0
+        weight_accel: 0.2
+        weight_jerk: 0.02
+        terminal_weight: 5.0
+        max_deviation: 0.15           # [m] corner cut allowed: at most robot.planning_margin
+        max_tilt: 0.35                # [rad] horizontal acceleration <= g tan(max_tilt)
+        max_vertical_accel: 2.0       # [m/s^2]
+        max_jerk: 4.0                 # [m/s^3] per axis
     # A moving object predicted to reach the vehicle within horizon (braking does not help
     # then: it comes at the vehicle) lifts the commanded position over it, through free
     # space and below bounds.ceiling; back down once nothing has come for hold_time.

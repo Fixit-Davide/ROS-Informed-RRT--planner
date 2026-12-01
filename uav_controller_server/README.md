@@ -29,7 +29,8 @@ along the path is a plugin, the way Nav2's controller server loads its controlle
 measured along the path (where the reference is, where it must stop, splicing, the block
 check, the replan start, the feedback). Each tick (`rate_hz`, 20 Hz) the plugin moves the
 reference and returns the setpoint, so an MPC or a trajectory optimiser can replace the
-follower without touching any of that.
+follower without touching any of that: `uav_controllers::MpcFollower` does
+([uav_controllers](../uav_controllers/README.md#mpc-follower)).
 
 - **Splicing:** a new `follow_path` goal replaces the running one without stopping
   (`REPLACED`). The new path is joined onto the current reference, so position and speed

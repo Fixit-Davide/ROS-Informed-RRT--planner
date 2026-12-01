@@ -377,7 +377,8 @@ reports WARN `inactive`.
   the rest; `climb_lead` on steep climbs), `map_server.unsee_below_new` / `unsee_max_range` (the space under a new obstacle
   up close counts as unseen).
 - **Path follower:** `controller_server.path_follower.plugin` (default
-  `uav_controllers::JerkLimitedFollower`).
+  `uav_controllers::JerkLimitedFollower`; `uav_controllers::MpcFollower` smooths that
+  reference with a point-mass MPC, see [uav_controllers](../uav_controllers/README.md#mpc-follower)).
 - **Planners:** `planner_server.global_planner.plugin`, `local_planner.plugin`.
 - **Known area:** `ros2 service call /map_server/save_map uav_nav_msgs/srv/SaveMap "{filename: /tmp/area.bonxai}"`,
   then start with `map_server.map_file: /tmp/area.bonxai` (reset on takeoff goes back to it).

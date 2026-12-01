@@ -103,6 +103,20 @@ lateral acceleration, a corner cut of 0.03 m, and the same arrival time. PX4 sti
 every loop (position, velocity, attitude): this is the stage before an MPC that commands
 attitude and thrust itself.
 
+**In SITL** (walls world, goals (0, -8), (10, -4), (0, 0) at 2 m, 2 tours per follower, the
+new SITL velocity gains):
+
+| | MpcFollower | JerkLimitedFollower |
+|-|-|-|
+| top speed per leg (cruise 1.5 m/s) | 1.54-1.65 m/s | 1.61-1.78 m/s |
+| closest pass of the drone to a wall | 0.78-1.03 m | 0.65-0.92 m |
+| tour time | 65.8, 66.5 s | 72.7 (one leg replanned), 66.7 s |
+| solver failures | 0 | - |
+
+The overshoot on leaving a corner (1.77-1.78 m/s with the jerk-limited reference) is mostly
+gone, and the drone keeps more room from the walls in the corners. Two tours each: the
+spread between runs is of the same order as some of these differences.
+
 **If the solver fails,** that tick sends the jerk-limited setpoint, the MPC restarts from it,
 and a warning counts the failures. A new path that does not continue the current motion
 (more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
