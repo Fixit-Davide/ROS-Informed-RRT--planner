@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -5,6 +6,8 @@
 #include <gtest/gtest.h>
 
 #include "uav_controllers/speed_profile.hpp"
+#include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/polyline.hpp"
 
 using uav_controllers::Limits;
 using uav_controllers::SpeedProfile;
@@ -110,6 +113,27 @@ TEST(SpeedProfile, ACornerCutIntoSmallBendsIsOneCorner)
   double v_min = 10.0;
   for (double s = 4.0; s < 7.0; s += 0.01) {v_min = std::min(v_min, prof.speedLimit(s));}
   EXPECT_LT(v_min, 0.75);  // ~0.6 m/s for a 90 deg corner within 0.15 m
+}
+
+TEST(SpeedProfile, ARoundedCornerIsTakenFaster)
+{
+  // 10 m legs, 90 deg, the follower's defaults (1.5 m/s, 1 m/s^2 lateral, 0.15 m deviation).
+  Limits l;
+  const std::vector<Vector3d> sharp{{-10, 0, 2}, {0, 0, 2}, {0, 10, 2}};
+  uav_nav_core::CornerRounding o;
+  o.max_radius = 1.5;
+  const uav_nav_core::CollisionWorld open(nullptr, {1.2, 1.2, 0.9});
+  const auto rounded = uav_nav_core::roundCorners(open, sharp, o);
+  const auto minSpeed = [&](const std::vector<Vector3d> & pts) {
+      auto path = std::make_shared<const ArcLengthPath>(uav_nav_core::densify(pts, 1.0));
+      const SpeedProfile p(path, l);
+      double v = 1e9;
+      for (double s = 3.0; s < path->length() - 3.0; s += 0.05) {v = std::min(v, p.speedLimit(s));}
+      return v;
+    };
+  const double v_sharp = minSpeed(sharp), v_round = minSpeed(rounded);
+  EXPECT_LT(v_sharp, 0.75);                          // the corner_deviation limit (~0.6-0.7)
+  EXPECT_NEAR(v_round, std::sqrt(1.0 * 1.5), 0.06);  // sqrt(a_lat r) = 1.22 m/s
 }
 
 TEST(SpeedProfile, RejectsNonPositiveLimitsAndHandlesEmptyPaths)
