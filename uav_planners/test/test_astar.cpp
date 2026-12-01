@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <vector>
 
 #include "uav_nav_core/collision_world.hpp"
@@ -145,6 +146,62 @@ TEST(AStar, ClimbWeightTradesGoingOverForGoingAround)
   for (size_t i = 1; i < around.path.size(); ++i) {
     EXPECT_TRUE(world.isSegmentFree(around.path[i - 1], around.path[i], 0.05));
   }
+}
+
+// Space seen only in a 1.6 m tube along a detour (0,-4) -> (4,-4) -> (4,4) -> (0,4) at 2 m:
+// rays without a return from points along it. Nothing is occupied.
+std::shared_ptr<const OccupancySnapshot> seenDetourMap()
+{
+  OccupancyMap map(MapOptions{});
+  std::vector<Eigen::Vector3d> sphere;
+  for (double el = -1.4; el <= 1.41; el += 0.2) {
+    for (double az = -M_PI; az < M_PI; az += 0.1) {
+      sphere.emplace_back(std::cos(el) * std::cos(az), std::cos(el) * std::sin(az), std::sin(el));
+    }
+  }
+  const std::vector<Eigen::Vector3d> corners{{0, -4, 2}, {4, -4, 2}, {4, 4, 2}, {0, 4, 2}};
+  for (size_t k = 1; k < corners.size(); ++k) {
+    const Eigen::Vector3d a = corners[k - 1], b = corners[k];
+    for (double t = 0.0; t <= 1.0; t += 0.25 / (b - a).norm()) {
+      const Eigen::Vector3d o = a + (b - a) * t;
+      std::vector<Eigen::Vector3d> ends;
+      for (const auto & d : sphere) {ends.push_back(o + 1.6 * d);}
+      map.insert({}, o, ends);
+    }
+  }
+  return map.snapshot();
+}
+
+TEST(AStar, UnseenWeightPrefersSeenSpace)
+{
+  CollisionWorld world(seenDetourMap(), kBox);
+  const Eigen::Vector3d s(0.0, -4.0, 2.0), g(0.0, 4.0, 2.0);
+  const auto maxX = [](const std::vector<Eigen::Vector3d> & path) {
+      double m = -1e9;
+      for (const auto & p : path) {m = std::max(m, p.x());}
+      return m;
+    };
+  // Unseen space is free: straight across.
+  const auto straight = AStar(AStarOptions{}).plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(straight.success);
+  EXPECT_EQ(straight.path.size(), 2u);
+  // Unseen space costs 4x: along the seen detour, and the shortcuts keep to it.
+  AStarOptions o;
+  o.unseen_weight = 3.0;
+  const AStar weighted(o);
+  const auto detour = weighted.plan(world, kMin, kMax, s, g);
+  ASSERT_TRUE(detour.success);
+  EXPECT_GT(maxX(detour.path), 3.0);
+  EXPECT_GT(detour.length, 11.0);  // straight: 8 m; corners cut inside the tube
+  EXPECT_LT(detour.length, 18.0);
+  double cost = 0.0;
+  for (size_t i = 1; i < detour.path.size(); ++i) {
+    cost += weighted.segmentCost(world, detour.path[i - 1], detour.path[i]);
+  }
+  EXPECT_LT(cost, weighted.segmentCost(world, s, g));
+  // A map with nothing seen at all (null map: no seen layer) changes nothing.
+  CollisionWorld empty(nullptr, kBox);
+  EXPECT_EQ(weighted.plan(empty, kMin, kMax, s, g).path.size(), 2u);
 }
 
 TEST(AStar, GoalInAnObstacleBoxIsMovedUpRatherThanDown)

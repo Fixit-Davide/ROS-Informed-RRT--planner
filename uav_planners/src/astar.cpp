@@ -32,6 +32,16 @@ public:
     valid_.assign(size(), kUnknown);
   }
 
+  // 1 - the fraction of the robot box at the node that has been seen (cached).
+  float unseen(int32_t idx)
+  {
+    if (unseen_.empty()) {unseen_.assign(size(), -1.0f);}
+    if (unseen_[idx] < 0.0f) {
+      unseen_[idx] = static_cast<float>(1.0 - world_.seenFraction(position(cell(idx))));
+    }
+    return unseen_[idx];
+  }
+
   size_t size() const {return static_cast<size_t>(n_[0]) * n_[1] * n_[2];}
   bool inside(const Eigen::Vector3i & c) const
   {
@@ -96,9 +106,55 @@ private:
   double res_;
   std::array<int, 3> n_{};
   std::vector<uint8_t> valid_;
+  std::vector<float> unseen_;
 };
 
 }  // namespace
+
+double AStar::segmentCost(
+  const CollisionWorld & world, const Eigen::Vector3d & a, const Eigen::Vector3d & b) const
+{
+  const Eigen::Vector3d d = b - a;
+  const double len = d.norm();
+  double cost = len + (d.z() > 0.0 ? options_.climb_weight * d.z() : -options_.descent_weight * d.z());
+  if (options_.unseen_weight > 0.0 && len > 0.0) {
+    // Mean unseen fraction at points every lattice step along it, its end included.
+    const int n = std::max(1, static_cast<int>(std::ceil(len / options_.resolution)));
+    double unseen = 0.0;
+    for (int i = 1; i <= n; ++i) {
+      unseen += 1.0 - world.seenFraction(a + d * (static_cast<double>(i) / n));
+    }
+    cost *= 1.0 + options_.unseen_weight * unseen / n;
+  }
+  return cost;
+}
+
+std::vector<Eigen::Vector3d> AStar::shortcutByCost(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & chain) const
+{
+  if (chain.size() < 3) {return chain;}
+  // cost_to[k]: cost along the chain from its start to point k.
+  std::vector<double> cost_to(chain.size(), 0.0);
+  for (size_t k = 1; k < chain.size(); ++k) {
+    cost_to[k] = cost_to[k - 1] + segmentCost(world, chain[k - 1], chain[k]);
+  }
+  std::vector<Eigen::Vector3d> out{chain.front()};
+  size_t i = 0;
+  while (i + 1 < chain.size()) {
+    size_t next = i + 1;
+    for (size_t j = chain.size() - 1; j > i + 1; --j) {
+      if (segmentCost(world, chain[i], chain[j]) <= cost_to[j] - cost_to[i] + 1e-6 &&
+        world.isSegmentFree(chain[i], chain[j], options_.shortcut_step))
+      {
+        next = j;
+        break;
+      }
+    }
+    out.push_back(chain[next]);
+    i = next;
+  }
+  return out;
+}
 
 AStarResult AStar::plan(
   const CollisionWorld & world, const Eigen::Vector3d & bounds_min,
@@ -182,7 +238,8 @@ AStarResult AStar::plan(
         if (!lat.inside(cc) || !lat.valid(lat.index(cc))) {swept_free = false; break;}
       }
       if (!swept_free) {continue;}
-      const float ng = g[idx] + m.cost;
+      const float ng = g[idx] + (options_.unseen_weight > 0.0 ?
+        m.cost * (1.0f + static_cast<float>(options_.unseen_weight) * lat.unseen(nidx)) : m.cost);
       if (ng < g[nidx]) {
         g[nidx] = ng;
         parent[nidx] = idx;
@@ -200,8 +257,10 @@ AStarResult AStar::plan(
   if ((chain.front() - start).norm() > 1e-9) {chain.insert(chain.begin(), start);}
   if (world.isFree(goal) && (chain.back() - goal).norm() > 1e-9) {chain.push_back(goal);}
 
-  // Line-of-sight shortcutting: from each kept point jump to the farthest visible one.
-  out.path = uav_nav_core::shortcut(world, chain, options_.shortcut_step);
+  // Line-of-sight shortcutting: from each kept point jump to the farthest visible one (and,
+  // with unseen_weight, not costlier than the chain it replaces).
+  out.path = options_.unseen_weight > 0.0 ? shortcutByCost(world, chain) :
+    uav_nav_core::shortcut(world, chain, options_.shortcut_step);
   out.length = uav_nav_core::polylineLength(out.path);
   out.success = true;
   return out;

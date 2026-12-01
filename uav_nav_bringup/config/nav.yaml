@@ -198,6 +198,9 @@ planner_server:
       # as much as two metres level, so going around wins unless it is that much longer.
       climb_weight: 1.0
       descent_weight: 0.2
+      # Moves into space the sensors have not seen cost up to (1 + this) times as much:
+      # routes keep to mapped space when the detour is short. 0: unseen space is like seen.
+      unseen_weight: 1.0
     local_planner:
       plugin: uav_planners::OmplLocalPlanner
       # ait_star (AIT*: a reverse search from the goal gives every edge an obstacle-aware

@@ -40,6 +40,15 @@ plugin.
   metres level: going around wins unless it is that much longer. In the unit test a low wall
   is flown over with length alone, and around with `climb_weight` 3. Shortcutting never
   raises the cost (it is a norm). With both weights at 0 only the length counts.
+- **Unseen space costs extra** (`unseen_weight` 1.0): unseen space is free for the
+  planner, so a route used to cut through the unmapped side of a wall as readily as
+  through mapped corridors, and was blocked again as soon as that side was seen. A move
+  into a node whose robot box is seen to fraction f now costs (1 + `unseen_weight` ·
+  (1 − f)) times as much (up to twice with 1.0); the heuristic is unchanged, so it stays
+  admissible. Shortcuts are then taken only when their cost, sampled every lattice step
+  along them, is not higher than the chain they replace. In the unit test, with only a
+  detour seen, the route takes the detour with weight 3 and goes straight with 0. A map
+  without a seen layer changes nothing; 0 turns it off.
 
 ## Local path: AIT\* or ABIT\*
 
