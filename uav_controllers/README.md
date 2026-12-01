@@ -143,6 +143,31 @@ The overshoot on leaving a corner (1.77-1.78 m/s with the jerk-limited reference
 gone, and the drone keeps more room from the walls in the corners. Two tours each: the
 spread between runs is of the same order as some of these differences.
 
+**PX4's lag** (`mpc.accel_lag`, 0.17 s in `nav.yaml`) was fitted on two SITL tours of the
+MPC before this model: the acceleration the drone had (its odometry velocity,
+differentiated) against the acceleration it was sent. A first-order lag of 0.15-0.18 s fits
+best (rms error 0.34-0.39 m/s^2, against 0.41-0.49 with no lag). A dead time of 0.17-0.20 s
+plus a 0.01-0.06 s lag fits better still (0.30-0.35), which a first-order lag only
+approximates.
+
+**Thrust, drag and lag in SITL** (same tours as above, with the SITL velocity gains). The
+MPC before this model, the model without the lag, and the full model:
+
+| | before | thrust + drag, lag 0 | thrust + drag + lag 0.17 s |
+|-|-|-|-|
+| top speed per tour (cruise 1.5 m/s) | 1.77, 1.80 | 2.02, 1.68 | 1.55, 1.60, 1.60 |
+| drone to the position sent, rms | 0.085, 0.100 m | 0.132, 0.061 m | 0.044, 0.064, 0.044 m |
+| drone to the velocity sent, rms | 0.17, 0.19 m/s | 0.29, 0.13 m/s | 0.08, 0.11, 0.06 m/s |
+| closest pass to a wall | 0.67, 0.89 m | 0.67, 0.70 m | 0.65, 0.68, 0.73 m |
+| tour time | 65.8, 66.3 s | 67.7, 67.5 s | 96.3 (a leg replanned 6 times), 66.5, 66.4 s |
+| solver | one tour on the fallback (the bug fixed since) | no failure | 2 restarts, 1 tick fell back |
+
+With the lag modelled, the drone stays within 0.1 m/s of the 1.5 m/s cruise and follows
+the setpoint about twice as closely, in the same tour time. The thrust limits and the
+drag feed-forward alone do not do that. The closest passes are about the same; the
+planner sets them. With 2-3 tours per column the spread between tours is large: the
+earlier MPC tours in the table above peaked at 1.54-1.65 m/s, these at 1.77-1.80.
+
 **If the solver fails,** a new qpOASES instance solves the tick again from cold (qpOASES
 otherwise refuses every later problem after one failure: it hot-starts from the last one it
 solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
