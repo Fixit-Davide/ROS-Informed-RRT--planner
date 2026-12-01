@@ -310,6 +310,14 @@ ControllerServer::CallbackReturn ControllerServer::on_activate(const rclcpp_life
     "~/get_replan_start",
     [this](const std::shared_ptr<uav_nav_msgs::srv::GetReplanStart::Request> req,
     std::shared_ptr<uav_nav_msgs::srv::GetReplanStart::Response> res) {replanStart(req, res);});
+  land_srv_ = create_service<std_srvs::srv::Trigger>(
+    "~/land",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> res) {land(res);});
+  takeoff_srv_ = create_service<std_srvs::srv::Trigger>(
+    "~/takeoff",
+    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+    std::shared_ptr<std_srvs::srv::Trigger::Response> res) {takeoff(res);});
 
   control_timer_ = create_wall_timer(
     std::chrono::duration<double>(1.0 / control_rate_), [this]() {controlLoop();});
@@ -325,6 +333,8 @@ ControllerServer::CallbackReturn ControllerServer::on_deactivate(const rclcpp_li
   control_timer_.reset();
   block_timer_.reset();
   replan_srv_.reset();
+  land_srv_.reset();
+  takeoff_srv_.reset();
   action_server_.reset();
   map_sub_.reset();
   obstacles_sub_.reset();
@@ -559,7 +569,8 @@ void ControllerServer::controlLoop()
   last_tick_ = t_now;
 
   // The pilot (mode switch, disarm) or PX4's failsafe took over: stop commanding the path.
-  if (status_received_ && state_ != State::WAIT_FOR_ODOM &&
+  if (state_ == State::LANDING) {updateLanding(t_now);}
+  if (status_received_ && state_ != State::WAIT_FOR_ODOM && state_ != State::LANDING &&
     state_ != State::PRE_OFFBOARD && (!inControlMode() || !isArmed()))
   {
     if (health_.failsafe) {
@@ -630,7 +641,9 @@ void ControllerServer::controlLoop()
       engage.taking_off = nav_state_ == VehicleStatus::NAVIGATION_STATE_AUTO_TAKEOFF;
       engage.failsafe = health_.failsafe;
       const bool can_engage = mayEngage(engage);
-      if (auto_arm_ && !pilot_override_ && status_received_ && can_engage) {
+      // Armed by the pilot after a landing through ~/land: flying again, as asked.
+      if (status_received_ && isArmed()) {on_ground_hold_ = false;}
+      if (auto_arm_ && !pilot_override_ && !on_ground_hold_ && status_received_ && can_engage) {
         if (not_ready_ && !isArmed()) {
           RCLCPP_WARN_THROTTLE(
             get_logger(), *get_clock(), 5000, "Not arming: %s", not_ready_->c_str());
@@ -638,7 +651,10 @@ void ControllerServer::controlLoop()
           engageModeAndArm();
         }
       }
-      if (!auto_arm_ || pilot_override_) {
+      if (on_ground_hold_ && auto_arm_ && !pilot_override_) {
+        RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 30000, "Landed: on the ground until a takeoff is asked for");
+      } else if (!auto_arm_ || pilot_override_) {
         RCLCPP_INFO_THROTTLE(
           get_logger(), *get_clock(), 5000,
           "Streaming setpoints: switch to %s and arm from the RC/GCS (or set auto_arm)",
@@ -646,10 +662,11 @@ void ControllerServer::controlLoop()
       }
       // Armed on the ground: forget what the lidar saw there (both interfaces; in the
       // external mode PX4's Takeoff mode flies before the controller's mode is back).
-      if (status_received_ && isArmed() && !was_armed_ && !airborneByLandDetector() &&
-        reset_map_on_takeoff_)
-      {
-        requestMapReset();
+      if (status_received_ && isArmed() && !was_armed_ && !airborneByLandDetector()) {
+        // Home: where it first armed on the ground (where a low battery brings it back to);
+        // a takeoff after landing at a goal does not move it.
+        if (!home_) {home_ = position_;}
+        if (reset_map_on_takeoff_) {requestMapReset();}
       }
       was_armed_ = status_received_ && isArmed();
       if (status_received_ && inControlMode() && isArmed()) {
@@ -681,6 +698,11 @@ void ControllerServer::controlLoop()
     case State::HOVER:
       escapeIfOccupied();
       publishSetpoint(hold_position_, hold_yaw_);
+      break;
+
+    case State::LANDING:
+      // Until PX4 is in its Land mode, hold here (updateLanding asks for it again).
+      if (inControlMode()) {publishSetpoint(hold_position_, hold_yaw_);}
       break;
 
     case State::FOLLOW_PATH:
@@ -916,6 +938,16 @@ void ControllerServer::publishState(bool force)
   msg.hold_position.x = hold_position_.x();
   msg.hold_position.y = hold_position_.y();
   msg.hold_position.z = hold_position_.z();
+  msg.home_set = home_.has_value();
+  if (home_) {
+    msg.home.x = home_->x();
+    msg.home.y = home_->y();
+    msg.home.z = home_->z();
+  }
+  msg.on_ground_hold = on_ground_hold_;
+  msg.battery_valid = health_.battery_received && health_.battery_remaining >= 0.f;
+  msg.battery_remaining = msg.battery_valid ? health_.battery_remaining : 0.f;
+  msg.battery_warning = health_.battery_received ? health_.battery_warning : 0;
   state_pub_->publish(msg);
 }
 
@@ -949,7 +981,8 @@ void ControllerServer::requestMapReset()
 void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
 {
   using diagnostic_msgs::msg::DiagnosticStatus;
-  static const char * kStates[] = {"WAIT_FOR_ODOM", "PRE_OFFBOARD", "TAKEOFF", "HOVER", "FOLLOW_PATH"};
+  static const char * kStates[] = {
+    "WAIT_FOR_ODOM", "PRE_OFFBOARD", "TAKEOFF", "HOVER", "FOLLOW_PATH", "LANDING"};
   const rclcpp::Time t = now();
   const auto age = [&t](const std::optional<rclcpp::Time> & s) {
       return s ? (t - *s).seconds() : -1.0;
@@ -959,7 +992,7 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
   const bool airborne =
     state_ == State::TAKEOFF || state_ == State::HOVER || state_ == State::FOLLOW_PATH;
   const bool active = get_current_state().id() == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-  const std::string state = state_ < 5 ? kStates[state_] : std::to_string(state_);
+  const std::string state = state_ < 6 ? kStates[state_] : std::to_string(state_);
 
   if (!active) {
     stat.summary(DiagnosticStatus::WARN, "inactive: no setpoints, PX4 fails over");
@@ -1278,11 +1311,18 @@ void ControllerServer::publishSetpoint(
   setpoint_pub_->publish(msg);
 }
 
-void ControllerServer::publishVehicleCommand(uint32_t command, float p1, float p2)
+void ControllerServer::publishVehicleCommand(uint32_t command, float p1, float p2, bool unset_rest)
 {
   VehicleCommand msg{};
   msg.param1 = p1;
   msg.param2 = p2;
+  if (unset_rest) {
+    // NaN: "unchanged" (yaw) / "here" (position) for the navigation commands.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    msg.param3 = msg.param4 = nan;
+    msg.param5 = msg.param6 = static_cast<double>(nan);
+    msg.param7 = nan;
+  }
   msg.command = command;
   msg.target_system = static_cast<uint8_t>(target_system_);
   msg.target_component = static_cast<uint8_t>(target_component_);
@@ -1291,6 +1331,85 @@ void ControllerServer::publishVehicleCommand(uint32_t command, float p1, float p
   msg.from_external = true;
   msg.timestamp = px4Timestamp();
   command_pub_->publish(msg);
+}
+
+void ControllerServer::land(std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+{
+  if (state_ == State::LANDING) {
+    res->success = true;
+    res->message = "already landing";
+    return;
+  }
+  if (state_ != State::HOVER || goal_) {
+    res->success = false;
+    res->message = state_ == State::FOLLOW_PATH || goal_ ?
+      "following a path: cancel it first" : "not flying in " + modeLabel();
+    return;
+  }
+  // PX4's Land mode: it descends straight down, detects the ground and disarms.
+  RCLCPP_INFO(get_logger(), "Landing (PX4's Land mode)");
+  land_requested_at_.reset();
+  hold_position_ = position_;
+  state_ = State::LANDING;
+  updateLanding(now());
+  publishState(true);
+  res->success = true;
+  res->message = "landing";
+}
+
+void ControllerServer::updateLanding(const rclcpp::Time & t)
+{
+  if (status_received_ && !isArmed()) {
+    RCLCPP_INFO(get_logger(), "Landed: on the ground until a takeoff is asked for");
+    land_requested_at_.reset();
+    on_ground_hold_ = true;
+    hold_position_ = position_;
+    hold_yaw_ = yaw_;
+    offboard_counter_ = 0;
+    state_ = State::PRE_OFFBOARD;
+    publishState(true);
+    return;
+  }
+  const bool in_land = nav_state_ == VehicleStatus::NAVIGATION_STATE_AUTO_LAND;
+  if (in_land) {return;}
+  if (!inControlMode() && land_requested_at_ && (t - *land_requested_at_).seconds() > 1.0) {
+    // Neither in Land nor in the controller's mode: the pilot (or a failsafe) took over.
+    RCLCPP_WARN(get_logger(), "Landing interrupted: the vehicle left PX4's Land mode");
+    land_requested_at_.reset();
+    hold_position_ = position_;
+    hold_yaw_ = yaw_;
+    offboard_counter_ = 0;
+    pilot_override_ = isArmed();
+    state_ = State::PRE_OFFBOARD;
+    publishState(true);
+    return;
+  }
+  const uint32_t cmd = VehicleCommand::VEHICLE_CMD_NAV_LAND;
+  if (inControlMode() && commands_.due(cmd, t.seconds())) {
+    publishVehicleCommand(cmd, 0.f, 0.f, true);
+    commands_.sent(cmd, t.seconds());
+    if (!land_requested_at_) {land_requested_at_ = t;}
+  }
+}
+
+void ControllerServer::takeoff(std::shared_ptr<std_srvs::srv::Trigger::Response> res)
+{
+  if (state_ == State::HOVER || state_ == State::FOLLOW_PATH || state_ == State::TAKEOFF) {
+    res->success = true;
+    res->message = "already flying";
+    return;
+  }
+  if (state_ != State::PRE_OFFBOARD) {
+    res->success = false;
+    res->message = state_ == State::LANDING ? "landing" : "no vehicle odometry yet";
+    return;
+  }
+  if (on_ground_hold_) {RCLCPP_INFO(get_logger(), "Takeoff asked for");}
+  on_ground_hold_ = false;
+  publishState(true);
+  res->success = auto_arm_;
+  res->message = auto_arm_ ? "taking off" :
+    "auto_arm is off: arm and select " + modeLabel() + " from the RC/GCS";
 }
 
 void ControllerServer::engageModeAndArm()

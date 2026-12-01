@@ -31,6 +31,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <std_srvs/srv/empty.hpp>
+#include <std_srvs/srv/trigger.hpp>
 
 #include <px4_msgs/msg/battery_status.hpp>
 #include <px4_msgs/msg/failsafe_flags.hpp>
@@ -119,11 +120,15 @@ private:
   // it, too big to be tracked as moving, like a turning bar): move the hold point out the
   // shortest way, up or to the side, through free space.
   void escapeIfOccupied();
+  void land(std::shared_ptr<std_srvs::srv::Trigger::Response> res);
+  void takeoff(std::shared_ptr<std_srvs::srv::Trigger::Response> res);
+  void updateLanding(const rclcpp::Time & t);
   void publishSetpoint(
     const Eigen::Vector3d & pos_world, double yaw_world,
     const std::optional<Eigen::Vector3d> & vel_world = std::nullopt,
     const std::optional<Eigen::Vector3d> & acc_world = std::nullopt);
-  void publishVehicleCommand(uint32_t command, float p1 = 0.f, float p2 = 0.f);
+  // unset_rest: param3..7 NaN ("unchanged", "here"), for the navigation commands.
+  void publishVehicleCommand(uint32_t command, float p1 = 0.f, float p2 = 0.f, bool unset_rest = false);
   // Select the controller's PX4 mode and arm, each command when its retry is due.
   void engageModeAndArm();
   bool externalMode() const {return px4_mode_ != nullptr;}
@@ -200,6 +205,7 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr traj_pub_;
   rclcpp_action::Server<FollowPath>::SharedPtr action_server_;
   rclcpp::Service<uav_nav_msgs::srv::GetReplanStart>::SharedPtr replan_srv_;
+  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr land_srv_, takeoff_srv_;
   rclcpp::Client<std_srvs::srv::Empty>::SharedPtr reset_client_;
   rclcpp::TimerBase::SharedPtr control_timer_, block_timer_;
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;
@@ -237,6 +243,11 @@ private:
   double hold_yaw_{0.0};
   int offboard_counter_{0};
   bool pilot_override_{false};
+  // ~/land: PX4's Land mode was asked for (LANDING), and after it the vehicle stays on the
+  // ground (no automatic arming) until ~/takeoff.
+  bool on_ground_hold_{false};
+  std::optional<rclcpp::Time> land_requested_at_;
+  std::optional<Eigen::Vector3d> home_;  // where it first armed on the ground
   bool was_armed_{false};
   std::optional<rclcpp::Time> last_tick_, last_state_publish_;
   uint8_t last_published_state_{255};
