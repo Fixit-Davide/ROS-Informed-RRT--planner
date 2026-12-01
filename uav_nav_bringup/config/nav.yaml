@@ -159,6 +159,10 @@ planner_server:
     # flown over. 0: stay below bounds.max z unless a recovery or the goal raises it.
     route:
       raise_on_detour: 1.5
+      # ... only over a wall whose top has been seen: at least this fraction of the robot box
+      # seen where the route crosses over it. Over a tall wall the lidar sees only part of,
+      # the route was blocked again with every scan that mapped it higher. 0: off.
+      over_seen_fraction: 0.6
     route_reuse:                      # keep the last A* route while it is still free
       enabled: true                   # and the goal is the same: no A* on every segment
       max_deviation: 2.0              # [m] ... and the start is at most this far from it

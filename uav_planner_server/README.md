@@ -50,6 +50,16 @@ reused for the rest of the goal like any other, and a request whose start is alr
 the volume plans up to the ceiling. 0 keeps every route below `bounds.max` z unless a
 recovery or the goal raises it.
 
+**Only over a wall whose top has been seen** (`route.over_seen_fraction`, 0.6): where the
+raised part of a route crosses over an obstacle (anything occupied under the robot box down
+to `bounds.min` z), at least that fraction of the box must have been seen. The lidar sees a
+tall wall's face only up to a height; a route over its unseen top was blocked again with
+every scan that mapped the wall higher, and replanned over it again ("Route over" 3 times,
+then blocked 4 more times from up there in one wall-end leg). Such a route is not taken ("Not
+flying over the wall at [x, y]: its top is not seen up to z m"), and a request whose start is
+already above the volume (after a climb) then plans no higher than the vehicle is. 0 turns
+it off.
+
 **Moving objects:** the planning world includes them (each as its swept box), so routes and
 paths go around where they are heading; a request logs "Planning around N moving objects".
 
