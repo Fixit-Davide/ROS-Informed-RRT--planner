@@ -146,8 +146,10 @@ PerceptionNode::CallbackReturn PerceptionNode::on_configure(const rclcpp_lifecyc
   static_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(static_topic_, rclcpp::SensorDataQoS());
   obstacles_pub_ = create_publisher<uav_nav_msgs::msg::DynamicObstacleArray>(obstacles_topic_, rclcpp::QoS(5));
   marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/markers", rclcpp::QoS(1));
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-  tf_buffer_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(
+  // Its waitForTransform (the message filters') cannot throw when the buffer is cleared
+  // by a jump back in sim time.
+  tf_buffer_ = std::make_shared<uav_nav_core::TfBuffer>(
+    get_clock(), std::make_shared<tf2_ros::CreateTimerROS>(
       get_node_base_interface(), get_node_timers_interface()));
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
   diagnostics_ = std::make_unique<diagnostic_updater::Updater>(this);
@@ -178,7 +180,7 @@ PerceptionNode::CallbackReturn PerceptionNode::on_activate(const rclcpp_lifecycl
   active_ = true;
   cloud_sub_ = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
   cloud_sub_->subscribe(this, cloud_topic_, rclcpp::SensorDataQoS());
-  cloud_filter_ = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+  cloud_filter_ = std::make_shared<CloudFilter>(
     *cloud_sub_, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
     get_node_clock_interface(), 1s);
   cloud_filter_->registerCallback(&PerceptionNode::cloudCallback, this);
@@ -187,7 +189,7 @@ PerceptionNode::CallbackReturn PerceptionNode::on_activate(const rclcpp_lifecycl
     CloudInput in;
     in.sub = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
     in.sub->subscribe(this, topic, rclcpp::SensorDataQoS());
-    in.filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+    in.filter = std::make_shared<CloudFilter>(
       *in.sub, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
       get_node_clock_interface(), 1s);
     in.filter->registerCallback(&PerceptionNode::extraCloudCallback, this);

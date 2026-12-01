@@ -30,6 +30,7 @@
 
 #include "uav_map_server/no_return.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
+#include "uav_nav_core/tf_buffer.hpp"
 #include "uav_nav_msgs/msg/dynamic_obstacle_array.hpp"
 #include "uav_nav_core/voxel_map.hpp"
 #include "uav_nav_core/voxel_map_update.hpp"
@@ -43,6 +44,8 @@ class MapServer : public rclcpp_lifecycle::LifecycleNode
 {
 public:
   using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
+  using CloudFilter =
+    tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2, uav_nav_core::TfBuffer>;
 
   explicit MapServer(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
   ~MapServer() override;
@@ -114,13 +117,13 @@ private:
   rclcpp::Service<uav_nav_msgs::srv::LoadMap>::SharedPtr load_srv_;
   rclcpp::TimerBase::SharedPtr republish_timer_, keyframe_timer_, forget_timer_;
   rclcpp::Subscription<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_sub_;
-  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<uav_nav_core::TfBuffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   // topics.cloud and topics.extra_clouds, each held back until its tf is known.
   struct CloudInput
   {
     std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> sub;
-    std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> filter;
+    std::shared_ptr<CloudFilter> filter;
   };
   std::vector<CloudInput> clouds_;
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;

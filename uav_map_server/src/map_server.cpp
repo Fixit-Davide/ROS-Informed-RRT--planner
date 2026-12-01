@@ -140,8 +140,10 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
     [this](const std::shared_ptr<std_srvs::srv::Empty::Request>,
     std::shared_ptr<std_srvs::srv::Empty::Response>) {resetMap();});
 
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-  tf_buffer_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(
+  // Its waitForTransform (the message filters') cannot throw when the buffer is cleared
+  // by a jump back in sim time.
+  tf_buffer_ = std::make_shared<uav_nav_core::TfBuffer>(
+    get_clock(), std::make_shared<tf2_ros::CreateTimerROS>(
       get_node_base_interface(), get_node_timers_interface()));
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
@@ -178,7 +180,7 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
     in.sub->subscribe(this, topic, rclcpp::SensorDataQoS());
     in.sub->registerCallback(
       [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr &) {++diag_received_;});
-    in.filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+    in.filter = std::make_shared<CloudFilter>(
       *in.sub, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
       get_node_clock_interface(), 1s);
     in.filter->registerCallback(

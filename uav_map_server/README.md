@@ -77,7 +77,8 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   each moving object's box and recent trail from the map (`dynamic_obstacles.topic`): what
   was mapped of it before it was recognised as moving. Cleared voxels become unseen, not
   free; the next hit maps them again.
-- **Threads:** the scans come through tf message filters, which call back from the
+- **Threads:** the scans come through tf message filters (on a `uav_nav_core::TfBuffer`,
+  whose lookups cannot throw when a jump back in sim time clears the buffer), which call back from the
   executor's thread or the tf listener's own; one lock keeps the two sensors' scans, the
   clearing of moving objects, forgetting, publishing, the services and the diagnostics from
   touching the map at the same time.
