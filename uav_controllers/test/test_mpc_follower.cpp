@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <deque>
+#include <utility>
 #include <memory>
 #include <random>
 #include <vector>
@@ -119,11 +121,21 @@ TEST(VehicleParams, AThrustRangeWithoutHoverIsRejected)
   EXPECT_THROW(uav_controllers::MpcFollower(f, m, v, 0.8, 0.4), std::invalid_argument);
 }
 
+TEST(MpcFollowerDeadTime, AnUnusableDeadTimeIsRejected)
+{
+  uav_controllers::FollowerParams f;
+  uav_controllers::MpcParams m;
+  EXPECT_NO_THROW(uav_controllers::MpcFollower(f, m, {}, 0.8, 0.4, 0.2));
+  EXPECT_THROW(uav_controllers::MpcFollower(f, m, {}, 0.8, 0.4, -0.1), std::invalid_argument);
+  EXPECT_THROW(uav_controllers::MpcFollower(f, m, {}, 0.8, 0.4, 1.5), std::invalid_argument);
+}
+
 TEST_F(MpcFollowerTest, DeclaresItsParameters)
 {
   EXPECT_EQ(node_->get_parameter("path_follower.mpc.horizon_steps").as_int(), 20);
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.max_deviation").as_double(), 0.15);
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.accel_lag").as_double(), 0.0);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.dead_time").as_double(), 0.0);
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.max_thrust_ratio").as_double(), 0.8);
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.vehicle.mass").as_double(), 2.1843);
   EXPECT_EQ(node_->get_parameter("path_follower.vehicle.rotors").as_int(), 4);
@@ -219,12 +231,114 @@ TEST(MpcFollowerLag, WithALagTheAccelerationSentLeadsTheMotion)
   EXPECT_EQ(dynamic_cast<const uav_controllers::MpcFollower &>(*f).fallbacks(), 0u);
 }
 
-TEST(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
+namespace
+{
+
+uav_controllers::VehicleParams noDrag()
+{
+  uav_controllers::VehicleParams v;
+  v.rotor_drag_coefficient = 0.0;
+  return v;
+}
+
+// The vehicle in closed loop with a PX4-like position controller: the acceleration it asks
+// for is the one sent plus position and velocity feedback (PX4's SITL gains); the vehicle
+// reaches it after a dead time of 0.2 s, then with a lag of 0.05 s (as fitted on SITL).
+// Returns the rms distance between the vehicle and the position sent, and its top speed.
+std::pair<double, double> flyDelayedVehicle(uav_controllers::MpcFollower & f)
+{
+  constexpr double kDead = 0.2, kLag = 0.05, kSub = 0.005;
+  constexpr double kPosP = 0.95, kVelP = 1.8;
+  const auto path = corner();
+  f.setPath(path);
+  Reference ref;
+  Vector3d p = path->position(0.0), v = Vector3d::Zero(), a = Vector3d::Zero();
+  std::deque<Vector3d> pipe(static_cast<size_t>(std::lround(kDead / kSub)), Vector3d::Zero());
+  double sum = 0.0, top = 0.0;
+  int n = 0;
+  for (int tick = 0; tick < 400; ++tick) {
+    const Setpoint sp = f.update(ref, path->length(), p, kDt);
+    for (int k = 0; k < static_cast<int>(std::lround(kDt / kSub)); ++k) {
+      pipe.push_back(sp.acceleration + kVelP * (sp.velocity + kPosP * (sp.position - p) - v));
+      const Vector3d asked = pipe.front();
+      pipe.pop_front();
+      a += (asked - a) * (1.0 - std::exp(-kSub / kLag));
+      p += v * kSub + 0.5 * a * kSub * kSub;
+      v += a * kSub;
+    }
+    sum += (p - sp.position).squaredNorm();
+    top = std::max(top, v.norm());
+    ++n;
+  }
+  return {std::sqrt(sum / n), top};
+}
+
+}  // namespace
+
+TEST(MpcFollowerDeadTime, TheAccelerationSentLeadsTheMotionByTheDeadTime)
+{
+  // No lag: the acceleration sent now is the one the setpoints have dead_time later.
+  constexpr double kDead = 0.2;
+  constexpr int kLead = 4;  // ticks
+  uav_controllers::MpcFollower f(
+    uav_controllers::FollowerParams{}, uav_controllers::MpcParams{}, noDrag(), 0.8, 0.4, kDead);
+  const auto path = corner();
+  f.setPath(path);
+  Reference ref;
+  const Flight m = fly(f, *path, ref, path->length());
+  double at_lead = 0.0, at_now = 0.0;
+  for (size_t i = 1; i + kLead + 1 < m.sp.size(); ++i) {
+    // The motion's acceleration at setpoint k, from the velocities sent around it.
+    auto motion = [&](size_t k) {
+        return (m.sp[k + 1].velocity - m.sp[k - 1].velocity) / (2.0 * kDt);
+      };
+    at_lead = std::max(at_lead, (m.sp[i].acceleration - motion(i + kLead)).norm());
+    at_now = std::max(at_now, (m.sp[i].acceleration - motion(i)).norm());
+  }
+  std::printf("dead time 0.2 s: acceleration sent against the motion's %d ticks later %.3f, "
+    "at once %.3f m/s^2; offset %.3f m\n", kLead, at_lead, at_now, m.max_offset);
+  EXPECT_LT(at_lead, 0.15);
+  EXPECT_GT(at_now, 3.0 * at_lead);
+  EXPECT_LE(m.max_offset, 0.15 * 1.083 + 0.01);
+  EXPECT_LT(m.sp.back().acceleration.norm(), 0.01);
+  EXPECT_EQ(f.fallbacks(), 0u);
+}
+
+TEST(MpcFollowerDeadTime, ModellingTheDeadTimeTracksADelayedVehicleCloser)
+{
+  // The corner flown by a vehicle that reaches the acceleration it is asked for 0.2 s late
+  // (then with 0.05 s of lag): the model with the dead time against the first-order lag
+  // alone (0.17 s, the fit before) and against no model.
+  uav_controllers::MpcParams lag_only, dead;
+  lag_only.accel_lag = 0.17;
+  dead.accel_lag = 0.05;
+  uav_controllers::MpcFollower none_f(
+    uav_controllers::FollowerParams{}, uav_controllers::MpcParams{}, noDrag());
+  uav_controllers::MpcFollower lag_f(uav_controllers::FollowerParams{}, lag_only, noDrag());
+  uav_controllers::MpcFollower dead_f(
+    uav_controllers::FollowerParams{}, dead, noDrag(), 0.8, 0.4, 0.2);
+  const auto none = flyDelayedVehicle(none_f);
+  const auto lag = flyDelayedVehicle(lag_f);
+  const auto with = flyDelayedVehicle(dead_f);
+  std::printf("vehicle to the position sent, rms (top speed): no model %.3f m (%.2f m/s), "
+    "lag 0.17 s %.3f m (%.2f), dead time 0.2 s + lag 0.05 s %.3f m (%.2f)\n", none.first,
+    none.second, lag.first, lag.second, with.first, with.second);
+  EXPECT_LT(with.first, 0.7 * lag.first);
+  EXPECT_LT(lag.first, none.first);
+  EXPECT_LT(with.second, 1.5 * 1.03);
+  EXPECT_EQ(dead_f.fallbacks(), 0u);
+}
+
+class MpcFollowerSolver : public ::testing::TestWithParam<double> {};
+
+TEST_P(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
 {
   // 60 random paths spliced one after the other (climbs, stops short, uneven ticks): the
   // QP solver fails now and then (qpOASES, a degenerate active set). It used to refuse every
   // problem after its first failure; it is now restarted, and at most a few ticks fall back.
-  uav_controllers::MpcFollower f(uav_controllers::FollowerParams{}, uav_controllers::MpcParams{});
+  // Without and with a dead time (the plan ahead of the setpoints, restarted on splices).
+  uav_controllers::MpcFollower f(
+    uav_controllers::FollowerParams{}, uav_controllers::MpcParams{}, {}, 0.8, 0.4, GetParam());
   std::mt19937 rng(1);
   std::uniform_real_distribution<double> u(-1.0, 1.0);
   Vector3d vehicle(0.0, 0.0, 2.0);
@@ -244,7 +358,10 @@ TEST(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
     for (int t = 0; t < ticks; ++t) {
       double dt = 0.05 + 0.02 * u(rng);
       if (u(rng) > 0.97) {dt = 0.15;}
-      vehicle = f.update(ref, std::min(stop, path->length()), vehicle, dt).position;
+      const auto sp = f.update(ref, std::min(stop, path->length()), vehicle, dt);
+      ASSERT_TRUE(sp.position.allFinite() && sp.velocity.allFinite() &&
+        sp.acceleration.allFinite());
+      vehicle = sp.position;
     }
   }
   std::printf("%zu solves, %zu solver restarts, %zu fallbacks, worst %.1f ms\n", f.solves(),
@@ -253,6 +370,8 @@ TEST(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
   EXPECT_LE(f.fallbacks(), 5u);
   EXPECT_LT(f.maxSolveSeconds(), 0.05);  // within a 20 Hz tick, restarts included
 }
+
+INSTANTIATE_TEST_SUITE_P(DeadTime, MpcFollowerSolver, ::testing::Values(0.0, 0.2));
 
 TEST_F(MpcFollowerTest, StopsAtTheStopPoint)
 {
@@ -286,6 +405,31 @@ TEST_F(MpcFollowerTest, ASplicedPathContinuesWithoutAJump)
   const auto sp = mpc_->update(ref, next->length(), vehicle, kDt);
   EXPECT_LT((sp.position - last.position).norm(), last.velocity.norm() * kDt + 0.01);
   EXPECT_LT((sp.velocity - last.velocity).norm(), 0.1);
+}
+
+TEST(MpcFollowerDeadTime, ASplicedPathContinuesWithoutAJump)
+{
+  uav_controllers::MpcFollower f(
+    uav_controllers::FollowerParams{}, uav_controllers::MpcParams{}, {}, 0.8, 0.4, 0.2);
+  const auto path = corner();
+  f.setPath(path);
+  Reference ref;
+  Vector3d vehicle = path->position(0.0);
+  Setpoint last;
+  for (int i = 0; i < 70; ++i) {
+    last = f.update(ref, path->length(), vehicle, kDt);
+    vehicle = last.position;
+  }
+  ASSERT_GT(ref.v, 1.0);
+  auto pts = path->slice(ref.s, 6.0);
+  pts.push_back({6.0, -6.0, 2.0});
+  const auto next = polyline(pts);
+  f.setPath(next);
+  ref.s = 0.0;
+  const auto sp = f.update(ref, next->length(), vehicle, kDt);
+  EXPECT_LT((sp.position - last.position).norm(), last.velocity.norm() * kDt + 0.01);
+  EXPECT_LT((sp.velocity - last.velocity).norm(), 0.1);
+  EXPECT_LT((sp.acceleration - last.acceleration).norm(), 0.2);
 }
 
 TEST_F(MpcFollowerTest, ANewPathFarAwayStartsFromItsReference)

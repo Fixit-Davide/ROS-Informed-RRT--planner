@@ -64,9 +64,9 @@ std::string validate(const VehicleParams & v)
 
 MpcFollower::MpcFollower(
   const FollowerParams & follower, const MpcParams & mpc, const VehicleParams & vehicle,
-  double max_thrust_ratio, double min_thrust_ratio)
+  double max_thrust_ratio, double min_thrust_ratio, double dead_time)
 : nominal_(follower), vehicle_(vehicle), max_thrust_ratio_(max_thrust_ratio),
-  min_thrust_ratio_(min_thrust_ratio)
+  min_thrust_ratio_(min_thrust_ratio), dead_time_(dead_time)
 {
   setup(mpc);
 }
@@ -82,6 +82,9 @@ void MpcFollower::setup(const MpcParams & mpc)
       err = "the thrust range [min_thrust_ratio, max_thrust_ratio] must be within [0, 1] and "
         "around hover (" + std::to_string(hover) + " of the most thrust) by 5 %";
     }
+  }
+  if (err.empty() && !(dead_time_ >= 0.0 && dead_time_ <= 1.0)) {
+    err = "dead_time must be in [0, 1] s";
   }
   if (!err.empty()) {throw std::invalid_argument(err);}
   MpcParams p = mpc;
@@ -119,6 +122,9 @@ void MpcFollower::configure(
   p.accel_lag = declareOrGet(
     *node, m + "accel_lag", p.accel_lag,
     "[s] time constant of the vehicle reaching the acceleration sent; 0: none");
+  dead_time_ = declareOrGet(
+    *node, m + "dead_time", dead_time_,
+    "[s] before the vehicle starts reaching the acceleration sent; 0: none");
   max_thrust_ratio_ = declareOrGet(
     *node, m + "max_thrust_ratio", max_thrust_ratio_, "most of the vehicle's thrust used");
   min_thrust_ratio_ = declareOrGet(
@@ -144,9 +150,11 @@ void MpcFollower::configure(
   }
   RCLCPP_INFO(
     logger_, "MPC follower: %d steps of %.2f s, within %.2f m of the reference, tilt %.2f rad, "
-    "jerk %.1f m/s^3, thrust %.2f-%.2f of %.1f N (hover %.2f), drag %.3f 1/s, lag %.3f s",
+    "jerk %.1f m/s^3, thrust %.2f-%.2f of %.1f N (hover %.2f), drag %.3f 1/s, "
+    "dead time %.3f s, lag %.3f s",
     p.horizon_steps, p.step, p.max_deviation, p.max_tilt, p.max_jerk, min_thrust_ratio_,
-    max_thrust_ratio_, vehicle_.maxThrust(), hoverRatio(vehicle_), vehicle_.drag(), p.accel_lag);
+    max_thrust_ratio_, vehicle_.maxThrust(), hoverRatio(vehicle_), vehicle_.drag(), dead_time_,
+    p.accel_lag);
 }
 
 void MpcFollower::cleanup()
@@ -154,6 +162,7 @@ void MpcFollower::cleanup()
   nominal_.cleanup();
   path_.reset();
   state_.reset();
+  planned_.clear();
   predicted_.clear();
 }
 
@@ -195,6 +204,32 @@ PointState MpcFollower::nominalState(const uav_nav_core::Reference & ref) const
   return x;
 }
 
+std::vector<uav_nav_core::Reference> MpcFollower::ahead(
+  const uav_nav_core::Reference & ref, double s_stop)
+{
+  std::vector<uav_nav_core::Reference> out{ref};
+  const int n = static_cast<int>(std::ceil(dead_time_ / mpc_->params().step - 1e-9));
+  for (int i = 0; i < n; ++i) {
+    uav_nav_core::Reference r = out.back();
+    nominal_.update(r, s_stop, path_->position(r.s), dead_time_ / n);
+    out.push_back(r);
+  }
+  return out;
+}
+
+void MpcFollower::seed(const std::vector<uav_nav_core::Reference> & refs)
+{
+  planned_.clear();
+  const double h = refs.size() > 1 ? dead_time_ / static_cast<double>(refs.size() - 1) : 0.0;
+  PointState x = nominalState(refs.front());
+  for (size_t i = 1; i < refs.size(); ++i) {
+    const PointState next = nominalState(refs[i]);
+    planned_.push_back({now_ + (i - 1) * h, x, (next.c - x.c) / h});
+    x = next;
+  }
+  state_ = x;
+}
+
 std::vector<PointState> MpcFollower::rollout(const uav_nav_core::Reference & ref, double s_stop)
 {
   const auto & p = mpc_->params();
@@ -217,18 +252,19 @@ uav_nav_core::Setpoint MpcFollower::update(
     return nominal_.update(ref, s_stop, vehicle_position, dt);
   }
   const MpcBounds b = bounds();
+  const auto refs = ahead(ref, s_stop);
   // Start from the jerk-limited reference when there is no plan to continue: the first path,
   // a long pause, or a new path that does not continue the old motion.
-  const PointState here = nominalState(ref);
+  const PointState there = nominalState(refs.back());
   if (state_ && (check_continuity_ || dt > 0.5)) {
-    const bool near = (state_->p - here.p).norm() <= 1.5 * b.max_deviation &&
-      (state_->v - here.v).norm() <= 0.5 && dt <= 0.5;
+    const bool near = (state_->p - there.p).norm() <= 1.5 * b.max_deviation &&
+      (state_->v - there.v).norm() <= 0.5 && dt <= 0.5;
     if (!near) {state_.reset();}
   }
   check_continuity_ = false;
-  if (!state_) {state_ = here;}
+  if (!state_) {seed(refs);}
 
-  const auto reference = rollout(ref, s_stop);
+  const auto reference = rollout(refs.back(), s_stop);
   const auto sp_nominal = nominal_.update(ref, s_stop, vehicle_position, dt);
 
   Eigen::Vector3d jerk;
@@ -244,18 +280,28 @@ uav_nav_core::Setpoint MpcFollower::update(
   if (!ok) {
     ++fallbacks_;
     predicted_.clear();
-    state_ = PointState{
-      sp_nominal.position, sp_nominal.velocity, sp_nominal.acceleration, sp_nominal.acceleration};
+    // The next tick starts again from the jerk-limited reference (this setpoint).
+    state_.reset();
+    planned_.clear();
+    now_ += dt;
     RCLCPP_WARN(logger_, "MPC failed (%zu of %zu solves): jerk-limited setpoint", fallbacks_,
       solves_);
     return sp_nominal;
   }
-  state_ = integrate(*state_, jerk, dt, mpc_->params().accel_lag);
-  // Where the vehicle will be, and the acceleration to command now (ahead of it by the lag)
-  // with the rotor drag at this speed: PX4 turns that into thrust.
+  const double lag = mpc_->params().accel_lag;
+  planned_.push_back({now_ + dead_time_, *state_, jerk});
+  state_ = integrate(*state_, jerk, dt, lag);
+  now_ += dt;
+  // The plan as it was dead_time ago gives where the vehicle will be now (at the end of this
+  // tick); the acceleration to command now is the plan's newest, with the rotor drag at its
+  // speed: PX4 turns that into thrust, and the vehicle reaches it dead_time later (ahead of
+  // it also by the lag).
+  while (planned_.size() > 1 && planned_[1].t <= now_ + 1e-9) {planned_.pop_front();}
+  const Planned & from = planned_.front();
+  const PointState now = integrate(from.x, from.jerk, std::max(0.0, now_ - from.t), lag);
   uav_nav_core::Setpoint sp;
-  sp.position = state_->p;
-  sp.velocity = state_->v;
+  sp.position = now.p;
+  sp.velocity = now.v;
   sp.acceleration = state_->c;
   sp.acceleration.head<2>() += mpc_->params().drag * state_->v.head<2>();
   sp.yaw = sp_nominal.yaw;
