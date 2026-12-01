@@ -164,6 +164,37 @@ TEST(OccupancyMap, OnlySomethingNewUpCloseMakesTheSpaceUnderItUnseen)
   }
 }
 
+TEST(OccupancyMap, RaysWithoutAReturnClearAndSeeSpace)
+{
+  OccupancyMap map(MapOptions{});
+  // Nothing within the lidar's range ahead along +x: free ends 8 m out, some above the band.
+  std::vector<Eigen::Vector3d> ends;
+  for (double y = -1.0; y <= 1.0; y += 0.05) {
+    for (double z = 1.0; z <= 3.0; z += 0.05) {ends.emplace_back(8.0, y, z);}
+  }
+  ends.emplace_back(2.0, 0.0, 9.0);  // up through max_z: cleared to the band, not beyond
+  EXPECT_EQ(map.insert({}, kOrigin, ends), 0u);
+  auto snap = map.snapshot();
+  EXPECT_EQ(snap->size(), 0u);  // nothing hit
+  EXPECT_TRUE(snap->isSeen(coordOf({4.0, 0.0, 2.0}, 0.2)));
+  EXPECT_TRUE(snap->isSeen(coordOf({7.9, 0.0, 2.0}, 0.2)));
+  EXPECT_FALSE(snap->isSeen(coordOf({9.0, 0.0, 2.0}, 0.2)));  // beyond the end
+  EXPECT_FALSE(snap->isSeen(coordOf({2.0, 0.0, 6.5}, 0.2)));  // above max_z (6 m)
+
+  // A wall mapped before is lowered by rays that now return nothing through it (it moved
+  // away), and a hit in the same scan wins over a free end in its voxel.
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  ASSERT_TRUE(map.snapshot()->isOccupied(coordOf({5.05, 0.0, 2.0}, 0.2)));
+  map.insert({{5.05, 0.5, 2.0}}, kOrigin, {{5.05, 0.5, 2.0}});
+  EXPECT_TRUE(map.snapshot()->isOccupied(coordOf({5.05, 0.5, 2.0}, 0.2)));
+  for (int i = 0; i < 10; ++i) {map.insert({}, kOrigin, ends);}
+  snap = map.snapshot();
+  EXPECT_FALSE(snap->isOccupied(coordOf({5.05, 0.0, 2.0}, 0.2)));
+  EXPECT_TRUE(snap->isOccupied(coordOf({5.05, 2.5, 2.0}, 0.2)));  // no ray went there
+  // Non-finite ends are ignored.
+  EXPECT_EQ(map.insert({}, kOrigin, {{std::numeric_limits<double>::infinity(), 0.0, 2.0}}), 0u);
+}
+
 TEST(OccupancyMap, ResetEmptiesTheMap)
 {
   OccupancyMap map(MapOptions{});
