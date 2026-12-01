@@ -1,5 +1,5 @@
 // Planner server: serves the compute_path action with a global route plugin (A* by default)
-// and a local path plugin (Informed-RRT* by default) along the first local.horizon metres of
+// and a local path plugin (OMPL AIT* by default) along the first local.horizon metres of
 // the route. The map arrives as zero-copy uav_nav_core::VoxelMap snapshots from the map server.
 // Moving objects from the perception node (dynamic_obstacles.topic) are planned around as
 // boxes swept along their velocity over dynamic_obstacles.prediction_time. A request can raise
@@ -87,6 +87,11 @@ private:
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   // Length plus the global planner's climb / descent weights.
   double routeCost(const std::vector<Eigen::Vector3d> & route) const;
+  // The part of `route` above `top` crosses over a wall whose top has not been seen
+  // (route.over_seen_fraction); logs it and counts it.
+  bool unseenOverWall(
+    const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & route,
+    double top);
   void publishMarkers(const std::vector<Eigen::Vector3d> & pts);
   void stopWorker();
   // Counts the outcome of a request for /diagnostics (worker thread).
@@ -108,6 +113,7 @@ private:
   std::string obstacles_topic_;      // dynamic_obstacles.topic (empty: off)
   double obstacles_timeout_{0.5}, prediction_time_{2.0}, obstacle_margin_{0.1};
   double raise_on_detour_{1.5};      // route.raise_on_detour
+  double over_seen_fraction_{0.6};   // route.over_seen_fraction
   double climb_weight_{0.0}, descent_weight_{0.0};  // of the global planner, for routeCost
   std::string global_type_, local_type_;
 
@@ -135,6 +141,7 @@ private:
     size_t routes_planned{0}, routes_reused{0};
     size_t raised_top{0};          // requests planned above bounds.max z
     size_t raised_for_detour{0};   // routes flown over a detour
+    size_t over_unseen{0};         // routes over a wall refused: its top not seen
     size_t last_obstacles{0};      // moving objects in the last plan
     uint16_t last_error{ComputePath::Result::NONE};
     std::string last_error_msg;

@@ -50,6 +50,9 @@ public:
   // sensors. 1 when the map is null or has no seen layer: nothing is known about unseen
   // space then, so nothing is limited by it. 0 for an unusable position.
   double seenFraction(const Eigen::Vector3d & p) const;
+  // An occupied voxel straight under the box centred at `p`, between z_floor and the box's
+  // bottom: the box is over an obstacle (a wall it flies over).
+  bool isAboveObstacle(const Eigen::Vector3d & p, double z_floor) const;
   // Distance from the box centred at `p` to the closest occupied voxel or obstacle box (0 if
   // overlapping).
   double clearance(const Eigen::Vector3d & p) const;
@@ -70,10 +73,6 @@ private:
   double overhang_reach_;
 };
 
-// The shortest way out of a box that is not free at `p`: up or along one of the 8 horizontal
-// directions (never down: the ground), to the first free position plus `margin` of free space
-// beyond it, within max_distance and with z in [min_z, max_z]. The way may cross what the box
-// is in, not anything behind it. Nothing if no such way (or `p` is free: nothing to do).
 // The first arc length in [s0, s1] (sampled every `step`) where less than min_fraction of
 // the robot box has been seen, or nothing if the box is seen enough all along. The
 // controller keeps its stop point before it, so the vehicle can always stop in space the
@@ -82,6 +81,24 @@ std::optional<double> firstUnseen(
   const CollisionWorld & world, const ArcLengthPath & path, double s0, double s1, double step,
   double min_fraction);
 
+// Line-of-sight shortcutting: from each kept point, straight to the farthest later point the
+// box can fly to (isSegmentFree every `step`). Keeps the first and last point; a polyline
+// that was free stays free and gets no longer.
+std::vector<Eigen::Vector3d> shortcut(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline, double step);
+
+// The first point of the polyline (sampled every `step`) higher than above_z that is over an
+// obstacle (isAboveObstacle down to z_floor) with less than min_fraction of the robot box
+// seen, or nothing (also with min_fraction <= 0). A route over a wall whose top the sensors have not seen is blocked as soon as more
+// of the wall is mapped: the planner flies over a wall only where it has seen over it.
+std::optional<Eigen::Vector3d> firstUnseenOverObstacle(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline, double z_floor,
+  double above_z, double step, double min_fraction);
+
+// The shortest way out of a box that is not free at `p`: up or along one of the 8 horizontal
+// directions (never down: the ground), to the first free position plus `margin` of free space
+// beyond it, within max_distance and with z in [min_z, max_z]. The way may cross what the box
+// is in, not anything behind it. Nothing if no such way (or `p` is free: nothing to do).
 struct WayOut
 {
   Eigen::Vector3d position;

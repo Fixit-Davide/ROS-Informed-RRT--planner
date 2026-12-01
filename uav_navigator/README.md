@@ -14,7 +14,7 @@ sliding doors (blue).*
 |-|-|
 | In | `/goal_pose` (`geometry_msgs/PoseStamped`), `/clicked_point` (`PointStamped`), `/controller_server/state` |
 | Out | `navigate_to_pose` action (`nav2_msgs/NavigateToPose`) |
-| Uses | `compute_path` (planner), `follow_path` and `get_replan_start` (controller), `climb`, `back_up`, `wait` (behaviors) |
+| Uses | `compute_path` (planner), `follow_path`, `get_replan_start`, `land` and `takeoff` (controller), `climb`, `back_up`, `wait` (behaviors) |
 | Parameters | `navigator:` in [`nav.yaml`](../uav_nav_bringup/config/nav.yaml) |
 
 ## The tree
@@ -86,6 +86,23 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
   "{pose: {header: {frame_id: map}, pose: {position: {x: 0.0, y: -8.0, z: 2.0}}}}" --feedback
 ```
 
+## At the goal, and on a low battery
+
+- **Landing:** with `on_goal_reached: land` (the default) the navigator asks the controller
+  to land once the goal is reached (PX4's Land mode); the navigation succeeds then. A goal
+  that comes while the vehicle waits on the ground after that asks the controller to take off
+  again (`~/takeoff`), and the tree waits for it to hover as at the start. `hover` keeps it in
+  the air at the goal.
+- **Return home:** below `return_home.battery_remaining` (25 %) or at PX4's low-battery
+  warning (`return_home.on_battery_warning`, `BAT_LOW_THR` 15 %), while flying, the
+  navigation in progress is aborted ("battery low (N %): returning home") and the navigator
+  flies home: where the vehicle first armed on the ground, at `default_goal_altitude`, with
+  the planner, around obstacles, then lands there. Goals are refused meanwhile, and on the
+  ground while the battery stays below that level. Without a
+  home (the stack started in the air) or if home cannot be reached, it lands where it is.
+  PX4's own battery failsafe (`COM_LOW_BAT_ACT` 3: straight home at the critical level, 7 %)
+  stays behind it as the last resort.
+
 ## Measured
 
 In `mixed_field` (100 m × 100 m, dense and sparse halves, walkers, a flying ball, turning
@@ -111,7 +128,8 @@ The navigator runs its trees against fake planner, controller and behavior serve
 chaining, blocked-path replans, retries, cancel, new goals in flight, the wait-and-retry
 recovery, the recoveries in turn, a climb raising the planning volume, a failed recovery
 handing over, cancel during a recovery, a PX4 failsafe ending the navigation without
-recoveries, paths blocked over and over starting a recovery, and goals with a height.
+recoveries, paths blocked over and over starting a recovery, and goals with a height. The
+landing and the return home were checked in SITL (see the bringup's checks).
 
 ```bash
 colcon test --packages-select uav_navigator && colcon test-result --verbose
@@ -119,3 +137,13 @@ colcon test --packages-select uav_navigator && colcon test-result --verbose
 
 The tests use the ROS graph: stop any running simulation first, or they share its Zenoh
 router.
+
+## Known issues
+
+- **A recovery that times out blocks the next ones:** when `ClimbToLook` gets no result in
+  time, its climb is still running in the behavior server, and the next recoveries are
+  refused ("climb is running"), which aborts the navigation. In `mixed_field`'s flyer
+  scenario (a ball flying across the route) this aborted 2 of 4 runs of this release, after
+  climbs blocked "0.0 m ahead" by the ball; the `main` branch before it passed 2 of 2 without
+  recoveries. This release reaches the ball 2–4 s later, which may be the cause; it is not
+  settled.

@@ -10,7 +10,7 @@ follower is in [uav_controllers](../uav_controllers/README.md).
 |-|-|
 | In | `voxel_map`, `dynamic_obstacles`, `/fmu/out/vehicle_odometry`, `vehicle_status`, `vehicle_command_ack`, `battery_status`, `vehicle_land_detected`, `vehicle_local_position`, `failsafe_flags` |
 | Out | `/fmu/in/trajectory_setpoint`, `vehicle_command` (and `offboard_control_mode` in OFFBOARD), the "UAV Nav" mode registration (px4_ros2), `~/state` (`ControllerState`), `~/trajectory` (`nav_msgs/Path`) |
-| Actions, services | `follow_path` (`uav_nav_msgs/FollowPath`), `~/get_replan_start` (`GetReplanStart`); calls `/map_server/reset_map` on takeoff |
+| Actions, services | `follow_path` (`uav_nav_msgs/FollowPath`), `~/get_replan_start` (`GetReplanStart`), `~/land`, `~/takeoff` (`std_srvs/Trigger`); calls `/map_server/reset_map` on takeoff |
 | Parameters | `controller_server:` in [`nav.yaml`](../uav_nav_bringup/config/nav.yaml) |
 
 | Header | |
@@ -62,7 +62,12 @@ drone able to stop in seen space, whatever its speed. The stop point is always a
 at the speed that can stop within it (about 0.6 m/s), until the sensors see it, and never
 stalls. The front depth camera faces the way of travel, so what is ahead gets seen. The log
 says `Slowing down: unseen space ... ahead` when it brakes for it, and the diagnostics report
-the share of path time it did. `seen_space.enabled: false` turns it off. In SITL it slows the drone mostly where a path climbs
+the share of path time it did. `seen_space.enabled: false` turns it off.
+On a steep climb (the path more than 45° up) the lead is `seen_space.climb_lead` (1 m): the
+lidar cannot see straight up, so every climb goes into unseen space. A climb brakes by
+cutting thrust, without the tilt a horizontal stop needs, and an overhead obstacle wider than
+the lidar's blind cone has been seen at an angle on the way. Climbs then go at about 1 m/s
+instead of 0.6 m/s. In SITL it slows the drone mostly where a path climbs
 over a wall it has not seen the top of, or turns round a wall end; tour times were unchanged
 (walls tour, wall-end corner, obstacle course: within the run-to-run spread).
 
@@ -82,7 +87,21 @@ sliding door) is only in the map, and the path check looks ahead. While hovering
 controller checks its hold point with the robot box grown by `escape.trigger_margin`
 (0.15 m); when something is in it, the hold point moves the shortest way out, up or aside, to
 free space plus `escape.margin` (0.3 m), within `escape.max_distance` (2 m) ("Something came
-into the vehicle's space: moving N m aside out of it").
+into the vehicle's space: moving N m aside out of it"). Only something that *came in*
+counts: the box must have been free at that hold point first. Right after takeoff the map
+around the vehicle is still filling in, and what is there from the start of a hover did not
+come at it (the drone used to step 0.4–0.5 m aside after takeoff with nothing near). Only
+what is in the map counts too, not the planner's "unseen space under an overhang".
+
+## Landing
+
+`~/land` (`std_srvs/Trigger`), while hovering with no path: PX4's Land mode
+(`VEHICLE_CMD_NAV_LAND`) descends straight down, detects the ground and disarms. The state
+is `LANDING` until then, then `PRE_OFFBOARD` with `on_ground_hold`: no automatic arming
+(`auto_arm`) until `~/takeoff` asks for it. The navigator calls both, at the goal and for the
+next one. A pilot who arms it meanwhile flies it as usual. Leaving Land for another mode
+during the descent is a takeover. The controller also publishes `home` (where the vehicle
+first armed on the ground, not moved by a takeoff after a landing) and the battery in `~/state`, for the navigator's return home.
 
 ## Flight state machine
 
@@ -98,6 +117,9 @@ stateDiagram-v2
     FOLLOW_PATH --> HOVER: goal reached / cancelled
     FOLLOW_PATH --> PRE_OFFBOARD: pilot or PX4 failsafe leaves the mode / disarms
     FOLLOW_PATH --> HOVER: no valid position estimate
+    HOVER --> LANDING: ~/land (PX4's Land mode)
+    LANDING --> PRE_OFFBOARD: disarmed on the ground (waits for ~/takeoff)
+    LANDING --> PRE_OFFBOARD: pilot leaves Land
 ```
 
 The state is published on `~/state` (`uav_nav_msgs/ControllerState`, transient local, on

@@ -49,6 +49,7 @@ std::string validate(const FollowerParams & p)
   {
     return "heading_tolerance must be in [0, pi/2), yaw_lookahead >= 0";
   }
+  if (!(p.px4_position_gain >= 0.0)) {return "px4_position_gain must be >= 0";}
   return {};
 }
 
@@ -95,6 +96,10 @@ void JerkLimitedFollower::configure(
     "[m] the reference slows down above this distance from the vehicle");
   params_.lag_max = declareOrGet(
     *node, name + ".tracking_lag_max", 2.0, "[m] ... and waits for the vehicle at this distance");
+  params_.px4_position_gain = declareOrGet(
+    *node, name + ".px4_position_gain", 0.0,
+    "PX4's MPC_XY_P (0.95): the velocity sent is lowered so that PX4's catch-up stays within "
+    "max_speed; 0: off");
   const auto err = validate(params_);
   if (!err.empty()) {throw std::invalid_argument(name + ": " + err);}
 
@@ -103,8 +108,9 @@ void JerkLimitedFollower::configure(
   post_set_handle_ = node->add_post_set_parameters_callback(
     [this](const std::vector<rclcpp::Parameter> & p) {applyChange(p);});
   RCLCPP_INFO(
-    logger_, "Jerk-limited follower: %.2f m/s, %.2f m/s^2 (lateral %.2f), %.2f m/s^3, corners within %.2f m",
-    l.max_speed, l.max_accel, l.max_lateral_accel, l.max_jerk, l.corner_deviation);
+    logger_, "Jerk-limited follower: %.2f m/s, %.2f m/s^2 (lateral %.2f), %.2f m/s^3, corners "
+    "within %.2f m, PX4 position gain %.2f", l.max_speed, l.max_accel, l.max_lateral_accel,
+    l.max_jerk, l.corner_deviation, params_.px4_position_gain);
 }
 
 void JerkLimitedFollower::cleanup()
@@ -133,7 +139,8 @@ bool JerkLimitedFollower::assign(
       key == "heading_tolerance" ? &p.heading_tolerance :
       key == "yaw_lookahead" ? &p.yaw_lookahead :
       key == "tracking_lag_soft" ? &p.lag_soft :
-      key == "tracking_lag_max" ? &p.lag_max : nullptr;
+      key == "tracking_lag_max" ? &p.lag_max :
+      key == "px4_position_gain" ? &p.px4_position_gain : nullptr;
     if (!target) {continue;}
     if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
       throw std::invalid_argument(n + " must be a double");
@@ -261,17 +268,28 @@ uav_nav_core::Setpoint JerkLimitedFollower::update(
     ref.a = 0.0;
   }
 
-  const Eigen::Vector3d t = path_->tangent(ref.s);
   if (steer) {
     const double step = params_.max_yaw_rate * dt;
     ref.yaw = wrapPi(ref.yaw + std::clamp(wrapPi(yaw_target - ref.yaw), -step, step));
   }
-  sp.position = path_->position(ref.s);
   sp.yaw = ref.yaw;
-  if (!stopped) {
-    sp.velocity = ref.v * t;
-    sp.acceleration = ref.a * t;
+  if (stopped) {
+    sp.position = path_->position(ref.s);
+    return sp;
   }
+  const Eigen::Vector3d t = path_->tangent(ref.s);
+  sp.position = path_->position(ref.s);
+  // PX4 flies at the velocity sent plus its position gain times the distance to the position
+  // sent: one that fell behind (it lags while it tilts into an acceleration) would catch up
+  // above max_speed. Along the path, keep that sum within max_speed; across it, PX4 still
+  // pulls the vehicle back onto the path.
+  double v_sent = ref.v;
+  if (params_.px4_position_gain > 0.0) {
+    const double behind = (sp.position - vehicle_position).dot(t);
+    v_sent = std::clamp(l.max_speed - params_.px4_position_gain * behind, 0.0, ref.v);
+  }
+  sp.velocity = v_sent * t;
+  sp.acceleration = ref.a * t;
   return sp;
 }
 

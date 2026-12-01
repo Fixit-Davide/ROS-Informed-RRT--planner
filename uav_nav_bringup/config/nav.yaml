@@ -147,6 +147,14 @@ perception:
     steady:
       max_turn_rate: 0.6              # [rad/s]
       max_vertical_speed: 0.8         # [m/s]
+    # A tracker of its own on the depth camera's cloud (topics.extra_clouds): what is close in
+    # front and below the lidar's view (a person walking up under the drone). Same tracker.*
+    # options; its moving objects go out with the lidar's unless a lidar track covers them.
+    camera_tracking:
+      enabled: true
+      stride: 4                       # every 4th pixel of every 4th row (~4800 of 320x240)
+      fov_down: 0.567                 # [rad] lower edge of the camera's view (65 deg vertical)
+      duplicate_margin: 0.3           # [m] a camera box this close to a lidar box is the same
 
 # Two levels: a global route over the whole planning volume, then the local planner plans the
 # flyable path along its first local.horizon metres, inside a window around that part of it.
@@ -159,6 +167,10 @@ planner_server:
     # flown over. 0: stay below bounds.max z unless a recovery or the goal raises it.
     route:
       raise_on_detour: 1.5
+      # ... only over a wall whose top has been seen: at least this fraction of the robot box
+      # seen where the route crosses over it. Over a tall wall the lidar sees only part of,
+      # the route was blocked again with every scan that mapped it higher. 0: off.
+      over_seen_fraction: 0.6
     route_reuse:                      # keep the last A* route while it is still free
       enabled: true                   # and the goal is the same: no A* on every segment
       max_deviation: 2.0              # [m] ... and the start is at most this far from it
@@ -175,9 +187,15 @@ planner_server:
       climb_weight: 1.0
       descent_weight: 0.2
     local_planner:
-      plugin: uav_planners::InformedRRTStar
-      range: 4.0                      # max edge length [m]
-      k_nearest: false
+      plugin: uav_planners::OmplLocalPlanner
+      # ait_star (AIT*: a reverse search from the goal gives every edge an obstacle-aware
+      # heuristic, so the first path comes early in clutter) or abit_star (ABIT*: informed
+      # batches searched in cost order). AIT* flew the obstacle course in 185-274 s with
+      # 32-60 blocked paths, ABIT* in 235-285 s with 56-58 (2 runs each).
+      planner: ait_star
+      batch_size: 100                 # informed samples per batch
+      range: 4.0                      # max edge length [m] (RRT*, balanced objective only)
+      k_nearest: false                # (RRT*, balanced objective only)
       # path_length | path_length_cost_to_go | threshold | balanced (length + clearance, uses RRT*)
       objective: path_length_cost_to_go
       cost_threshold: 10.0            # used by "threshold"
@@ -185,7 +203,10 @@ planner_server:
       clearance_weight: 1.0           # used by "balanced"
       collision_check_resolution: 0.1 # [m]
       goal_tolerance: 0.3             # [m]
-      smooth: true                    # B-spline smoothing (kept only if collision free)
+      # shortcut: straight from each point to the farthest one in sight (not with the
+      # balanced objective); bspline: OMPL's smoothing (kept only if collision free); none.
+      simplify: shortcut
+      shortcut_clearance: 0.3         # [m] a cut clears obstacles by this more than the planning box
       climb_weight: 1.0               # as for the global planner
       descent_weight: 0.2
     local:
@@ -218,6 +239,10 @@ controller_server:
       min_fraction: 0.6               # of the robot box's voxels seen
       lead: 0.5                       # [m] always allowed ahead of the reference
       check_distance: 6.0             # [m] looked ahead (more than the stopping distance)
+      # [m] the lead on a steep climb (> 45 deg): the lidar cannot see straight up, so every
+      # climb is into unseen space; a climb brakes by cutting thrust, and an overhead obstacle
+      # wider than the lidar's blind cone has been seen at an angle. ~1 m/s instead of 0.6.
+      climb_lead: 1.0
     # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
     # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
     # position + velocity + acceleration feed-forward, so the drone flies through waypoints
@@ -231,6 +256,12 @@ controller_server:
       max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
       corner_deviation: 0.15          # [m] corners slow enough to stay within this of the corner
                                       # point (PX4 overshoots: 0.6 m/s at 90 deg); 0: off
+      # PX4's MPC_XY_P (0.95): PX4 flies at the velocity sent plus this times the distance to
+      # the position sent, so a drone that fell behind while accelerating catches up above
+      # max_speed. Set, the velocity sent is lowered to keep that within max_speed; the drone
+      # then trails the reference by ~0.27 m along the path. In SITL it took the top speed
+      # from 1.71 to 1.66 m/s only, so 0: off.
+      px4_position_gain: 0.0
       max_yaw_rate: 1.0               # [rad/s] yaw follows the path direction
       heading_tolerance: 0.35         # [rad] full speed with the nose within this of the path
                                       # direction, a stop at twice it: the drone turns toward
@@ -307,6 +338,18 @@ navigator:
   ros__parameters:
     default_goal_altitude: 2.0        # [m] goals without a height (RViz 2D goal); settable at runtime
     clicked_point_offset: 1.0         # [m] a /clicked_point goal flies this far above the point
+    # At the goal: land (PX4's Land mode; the next goal takes off again) or hover.
+    on_goal_reached: land
+    # Battery low: abort the navigation, fly home (where it armed, at default_goal_altitude)
+    # around obstacles and land there; goals are refused meanwhile. Below this charge (0..1,
+    # 0: off), or at PX4's low-battery warning (BAT_LOW_THR). PX4's own failsafe (critical:
+    # straight home) stays as the last resort.
+    return_home:
+      battery_remaining: 0.25
+      on_battery_warning: true
+    services:
+      land: /controller_server/land
+      takeoff: /controller_server/takeoff
     topics:
       goal: /goal_pose                # RViz2 "2D Goal Pose"
       clicked_point: /clicked_point   # RViz2 "Publish Point" ("" : off)

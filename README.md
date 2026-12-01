@@ -14,23 +14,26 @@ Gazebo.
 
 ![Flying through the dense half of mixed_field](docs/images/mixed_field_forest.jpg)
 *Left Gazebo, right RViz: the 3D map built in flight (voxels coloured by height), the global
-A\* route (blue), the local Informed-RRT\* path (green) and the track flown (orange).*
+A\* route (blue), the local path (green, Informed-RRT\* then) and the track flown (orange).*
 
 ## Features
 
 - **3D mapping** from a 3D lidar and a front depth camera into a
   [Bonxai](https://github.com/facontidavide/Bonxai) occupancy map, shared zero-copy between
   the servers.
-- **Moving-object tracking:** people, carts and flying objects are found in the scans,
-  tracked with their velocity, left out of the map, and planned around where they are going.
+- **Moving-object tracking:** people, carts and flying objects are found in the lidar scans
+  and the depth camera's cloud, tracked with their velocity, left out of the map, and planned
+  around where they are going.
 - **Two-level planning:** a global A\* route over the whole volume and a local
-  Informed-RRT\* path along it, a few metres at a time; long detours are flown over.
+  AIT\* path along it (OMPL), a few metres at a time; long detours are flown over.
 - **Smooth flight:** paths are flown as jerk-limited trajectories with feed-forward, and new
   paths are spliced on without stopping.
 - **Replanning in flight** when newly mapped obstacles or moving objects block the path, plus
   dodging what comes at the vehicle.
 - **Recoveries** driven by a BehaviorTree.CPP tree: wait for moving objects to pass, climb to
   see over what blocks the way, or back up.
+- **Landing and return home:** the drone lands at the goal (PX4's Land mode) and takes off
+  for the next one; on a low battery it flies home around obstacles and lands there.
 - **A real PX4 flight mode:** "UAV Nav" shows up in QGroundControl and on the RC switch next
   to PX4's own modes; PX4's failsafes and the pilot always take precedence. OFFBOARD works
   too.
@@ -59,7 +62,7 @@ A\* route (blue), the local Informed-RRT\* path (green) and the track flown (ora
     <td><b>Lidar and depth camera.</b> The front depth camera (cyan) covers the ground and
       low objects in front, below the lidar's ±15° view (red rings).</td>
     <td><b>Planning.</b> In the obstacle course's pillar field, the A* route (cyan) and the
-      local Informed-RRT* path (green) weave between the mapped pillars.</td>
+      local path (green, Informed-RRT* then) weave between the mapped pillars.</td>
   </tr>
   <tr>
     <td><img src="docs/images/obstacle_course_maze.jpg"/></td>
@@ -83,7 +86,7 @@ flowchart LR
     subgraph C["nav_container (one process, zero-copy)"]
         PE["perception"]
         MS["map_server"]
-        PS["planner_server<br/>A* + Informed-RRT*"]
+        PS["planner_server<br/>A* + AIT*"]
         CS["controller_server"]
         BS["behavior_server"]
         NV["navigator"]
@@ -114,7 +117,7 @@ and how it was measured:
 | [`uav_map_server`](uav_map_server/README.md) | **Mapping:** lidar and depth camera → Bonxai 3D occupancy map, incremental snapshots, zero-copy transport, save / load |
 | [`uav_perception`](uav_perception/README.md) | **Perception:** moving objects found in the scans, tracked, and removed from what gets mapped |
 | [`uav_planner_server`](uav_planner_server/README.md) | **Path planning:** `compute_path`, a global route and a local path through plugins |
-| [`uav_planners`](uav_planners/README.md) | the planner plugins: A\* (global) and Informed-RRT\* (local) |
+| [`uav_planners`](uav_planners/README.md) | the planner plugins: A\* (global) and AIT\* / ABIT\* (local, OMPL) |
 | [`uav_controller_server`](uav_controller_server/README.md) | **Control:** `follow_path`, the "UAV Nav" PX4 mode, failsafes, blocked-path checks, dodging |
 | [`uav_controllers`](uav_controllers/README.md) | the path follower plugin: jerk-limited reference with feed-forward |
 | [`uav_navigator`](uav_navigator/README.md) | **Navigation:** `navigate_to_pose`, a behavior tree over planning, following and recoveries |
@@ -166,13 +169,13 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
 
 - **Unknown space is free for the planner:** only what the sensors have mapped is planned
   around. The controller keeps the drone able to stop in seen space, so it crawls (about
-  0.6 m/s) where a path leads into space nothing has seen yet.
+  0.6 m/s, 1 m/s on steep climbs) where a path leads into space nothing has seen yet.
 - **Fresh obstacles close in front:** when something appears right in front of the drone (a
   sliding door closing), the space under it now counts as unseen until the sensors see
   through it. The SITL door runs never reproduced the old duck-under, with or without it, so
   the fix is checked by unit tests only.
-- **Below the lidar:** to the sides and behind, a person closer than about 2 m is below the
-  lidar's ±15° view and is followed by prediction only.
+- **Below the lidar:** to the sides and behind (the depth camera covers the front), a person
+  closer than about 2 m is below the lidar's ±15° view and is followed by prediction only.
 - **Flying objects:** a moving object keeps its own height only once the lidar has seen the
   space under it empty on 3 scans in a row; until then its box reaches the ground.
 - **Measured in simulation:** every number in these READMEs comes from PX4 SITL; the depth

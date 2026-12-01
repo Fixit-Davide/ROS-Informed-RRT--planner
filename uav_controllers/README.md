@@ -38,6 +38,17 @@ a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
   (a climb) leave the yaw as it is. `heading_tolerance: 0` turns the waiting off.
 - **What PX4 receives:** a `TrajectorySetpoint` with the reference position, velocity and
   acceleration as feed-forward, plus that yaw.
+- **Speed overshoot** (`px4_position_gain`, off by default): PX4 flies at the velocity it is
+  sent plus its position gain (`MPC_XY_P`, 0.95) times the distance to the position it is
+  sent. The drone lags while it tilts into an acceleration, falls ~0.15 m behind, and then
+  catches up faster than the reference: 1.71 m/s at 1.5 m/s on a straight SITL leg (2 runs).
+  With `px4_position_gain: 0.95` the velocity sent along the path is lowered so that the sum
+  stays within `max_speed`: 1.66 m/s, with the drone trailing the reference by 0.27 m on
+  average (0.5 m at most) along the path. The rest is PX4's own velocity loop: in SITL,
+  `MPC_XY_VEL_P_ACC` 3.0 and `MPC_XY_VEL_I_ACC` 0.1 brought it to 1.58–1.61 m/s with the
+  same setting. Leading the setpoint in time made it worse (1.90–2.01 m/s). The overshoot is
+  for PX4's tuning on the real vehicle; this setting is there for a vehicle that cannot be
+  tuned.
 - **Lag guard:** if the drone falls more than `tracking_lag_soft` (1 m) behind, the
   reference slows down, and it waits at `tracking_lag_max` (2 m).
 - **Limits in flight:** every `path_follower.*` parameter can be changed at runtime:

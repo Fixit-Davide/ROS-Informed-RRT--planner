@@ -1,13 +1,13 @@
 # uav_planners
 
 The default planner plugins of the [planner server](../uav_planner_server/README.md): A\* for
-the global route and OMPL's Informed-RRT\* for the local path. Part of
+the global route and OMPL's AIT\* (or ABIT\*) for the local path. Part of
 [uav_nav](../README.md).
 
 | Plugin | Interface | Parameters |
 |-|-|-|
 | `uav_planners::AStarPlanner` | `uav_nav_core::GlobalPlanner` | `planner_server.global_planner.*` |
-| `uav_planners::InformedRRTStar` | `uav_nav_core::LocalPlanner` | `planner_server.local.*`, `planner_server.local_planner.*` |
+| `uav_planners::OmplLocalPlanner` | `uav_nav_core::LocalPlanner` | `planner_server.local.*`, `planner_server.local_planner.*` |
 
 `astar.hpp` (the search itself) has no ROS dependency; `astar_planner.hpp` wraps it as a
 plugin.
@@ -33,7 +33,7 @@ plugin.
   map blocks it. On the obstacle-course tours it kept the route for 7 of 29 requests, and
   for 11 of 21 when flying on a saved map, where fewer new obstacles appear.
 - **Cost:** in the walls world, A\* takes 2–86 ms (14 ms on average), versus the 1 s that
-  Informed-RRT\* spent on every request before.
+  Informed-RRT\* (the local planner then) spent on every request before.
 - **Height costs extra** (`climb_weight` 1.0, `descent_weight` 0.2): a move costs its length
   plus that much per metre up or down, and the heuristic is the same cost of the straight
   line to the goal, so it stays admissible. With 1.0, a metre of climb costs as much as two
@@ -41,29 +41,54 @@ plugin.
   is flown over with length alone, and around with `climb_weight` 3. Shortcutting never
   raises the cost (it is a norm). With both weights at 0 only the length counts.
 
-## Local path: Informed-RRT\*
+## Local path: AIT\* or ABIT\*
 
 - **Local goal:** the point `local.horizon` (10 m) along the route, or the goal if it is
   closer.
-- **Window:** RRT\* samples only inside that part of the route's bounding box, plus
+- **Window:** the planner samples only inside that part of the route's bounding box, plus
   `local.window_margin` (2 m) on each side and the full altitude band.
 - **Straight lines:** if the straight line from the start to the local goal is free
-  (`local.direct_if_visible`), it is the path. Informed-RRT\* would only converge to it, so
+  (`local.direct_if_visible`), it is the path. The planner would only converge to it, so
   the solve is skipped. On the walls tours that covered 14 of 32 plans.
-- **Planner:** otherwise [OMPL](https://ompl.kavrakilab.org/)'s Informed-RRT\* plans within
-  the window, with the same climb and descent weights as A\* on top of the length (its
-  length-based heuristic and informed sampler stay admissible, since the cost is never below
-  the length). It's an anytime planner: it uses the whole solve time (0.5 s), and once it
-  has a solution it samples only inside the ellipsoid that could still improve on it.
+- **Planner** (`local_planner.planner`): otherwise one of
+  [OMPL](https://ompl.kavrakilab.org/)'s informed-tree planners plans within the window, with
+  the same climb and descent weights as A\* on top of the length (the length stays an
+  admissible heuristic, since the cost is never below it). Both are anytime: they use the
+  whole solve time (0.5 s), sample in batches (`batch_size`, 100) and, once they have a path,
+  only where a shorter one could be.
+  - `ait_star` (AIT\*, the default): a reverse search from the goal over the same samples
+    gives every edge an obstacle-aware estimate of the cost to go, so the first path comes
+    early even between close walls.
+  - `abit_star` (ABIT\*): BIT\*'s batches searched in cost order, with an inflated
+    heuristic for a quick first path.
+
+  On the obstacle course (2 runs each) AIT\* flew the tour in 185 and 274 s with 32 and 60
+  blocked paths, ABIT\* in 235 and 285 s with 56 and 58, and Informed-RRT\* (the planner
+  before) in 174 and 278 s with 32 and 54; the walls corner took 64.5 s (AIT\*) and 63.9 s
+  (ABIT\*). Most of the spread is the maze leg, which takes either about 55 s or about 170 s
+  whatever the planner (the `main` branch too). AIT\* got fewer local solves for the same
+  flight (24 against 39 in the faster run). EIT\*, AIT\*'s successor, needs OMPL 1.7; ROS 2
+  Lyrical ships 1.6.
 - **Next segment:** when less than the navigator tree's `replan_distance` (5 m) of a segment
   is left, the next one is planned from the segment's end, which lies on the route. The drone
   flies the current segment to its end, the two meet roughly in line, and every join on the
   walls tours kept cruise speed (1.35–1.5 m/s). Only the last segment ends at the goal.
-- **Fallback:** if Informed-RRT\* finds no exact path in the window
+- **Fallback:** if the planner finds no exact path in the window
   (`local.fallback_to_route`, on by default), the drone flies the A\* route up to the local
   goal instead. The route is already collision free for the planning box, so this is safe,
-  and it keeps the drone moving in tight spaces such as a maze, where RRT\* can run out of
+  and it keeps the drone moving in tight spaces such as a maze, where the planner can run out of
   time between close walls.
+- **Simplifying** (`local_planner.simplify`): `shortcut` (the default) cuts the tree's path
+  every 0.5 m and goes from each point straight to the farthest one the robot box can fly
+  to, as A\* does with its route: fewer, straighter legs, so fewer turns to slow down and yaw
+  for. A cut must clear obstacles by `shortcut_clearance` (0.3 m) more than the planning
+  box; elsewhere the tree's path stays. Cuts that only cleared the planning box grazed the
+  walls, and every newly mapped voxel on a wall face blocked them again: in the
+  obstacle course's maze that meant 50 blocked paths (172 s) instead of 32 (157 s), with
+  Informed-RRT\*. Not with the `balanced` objective, whose detours away from obstacles are
+  wanted.
+  `bspline` is OMPL's vertex reduction and B-spline smoothing (kept only if collision free),
+  which added many small bends; `none` keeps the tree's path.
 - **Objective** (`local_planner.objective`):
   - `path_length`: shortest path.
   - `path_length_cost_to_go`: shortest path, with a cost-to-go heuristic. This is the default.
@@ -82,13 +107,13 @@ colcon test --packages-select uav_planners && colcon test-result --verbose
 
 - **OMPL 1.6 GNAT bug:** OMPL 1.6's default nearest-neighbor structure,
   `NearestNeighborsGNAT`, returns duplicate tree nodes after a start state has been moved out
-  of an obstacle, and RRT\* then frees a node twice and segfaults. Both planners therefore use
-  `NearestNeighborsSqrtApprox`.
-- **NaN samples on open legs:** when the straight line to the goal is free, Informed-RRT\*
-  finds an almost optimal path at once, its informed ellipsoid collapses, and OMPL samples
-  NaN states for the rest of the solve time. They are rejected before the collision check
-  and counted in a warning; the path found is unaffected.
+  of an obstacle, and RRT\* then frees a node twice and segfaults. RRT\* (the `balanced`
+  objective) therefore uses `NearestNeighborsSqrtApprox`; AIT\* and ABIT\* keep their own.
+- **NaN samples:** when an informed planner finds an almost straight path at once, its
+  informed ellipsoid collapses and OMPL can sample NaN states. They are rejected before the
+  collision check and counted in a warning; the path found is unaffected.
 - **Unknown space is free:** A\* routes through space nothing has seen. Raised routes over a
-  detour fly over walls into space the lidar has not seen behind them; the controller slows
+  detour fly over walls (whose top has been seen: `route.over_seen_fraction`) into space the
+  lidar has not seen behind them; the controller slows
   down to stop within seen space there, and its path check and the replans handle what
   appears.

@@ -1,4 +1,6 @@
-#include "uav_planners/informed_rrt_star.hpp"
+#include "uav_planners/ompl_local_planner.hpp"
+
+#include "uav_nav_core/polyline.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -13,7 +15,8 @@
 #include <ompl/datastructures/NearestNeighborsSqrtApprox.h>
 #include <ompl/geometric/PathGeometric.h>
 #include <ompl/geometric/PathSimplifier.h>
-#include <ompl/geometric/planners/rrt/InformedRRTstar.h>
+#include <ompl/geometric/planners/informedtrees/ABITstar.h>
+#include <ompl/geometric/planners/informedtrees/AITstar.h>
 #include <ompl/geometric/planners/rrt/RRTstar.h>
 #include <ompl/util/Console.h>
 #include <rclcpp/rclcpp.hpp>
@@ -79,11 +82,11 @@ private:
 
 }  // namespace
 
-void InformedRRTStar::configure(
+void OmplLocalPlanner::configure(
   const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, const std::string & name)
 {
   auto node = parent.lock();
-  if (!node) {throw std::runtime_error("InformedRRTStar: the parent node is gone");}
+  if (!node) {throw std::runtime_error("OmplLocalPlanner: the parent node is gone");}
   logger_ = node->get_logger().get_child(name);
   range_ = declareOrGet<double>(*node, name + ".range", 4.0);
   k_nearest_ = declareOrGet<bool>(*node, name + ".k_nearest", false);
@@ -98,19 +101,35 @@ void InformedRRTStar::configure(
   }
   check_resolution_ = declareOrGet<double>(*node, name + ".collision_check_resolution", 0.1);
   goal_tolerance_ = declareOrGet<double>(*node, name + ".goal_tolerance", 0.3);
-  smooth_ = declareOrGet<bool>(*node, name + ".smooth", true);
+  simplify_ = declareOrGet<std::string>(*node, name + ".simplify", "shortcut");
+  if (simplify_ != "shortcut" && simplify_ != "bspline" && simplify_ != "none") {
+    throw std::invalid_argument(
+      "unknown " + name + ".simplify '" + simplify_ + "' (shortcut, bspline or none)");
+  }
+  shortcut_clearance_ = declareOrGet<double>(*node, name + ".shortcut_clearance", 0.3);
+  if (!(shortcut_clearance_ >= 0.0)) {
+    throw std::invalid_argument(name + ".shortcut_clearance must be >= 0");
+  }
   if (objective_ != "path_length" && objective_ != "path_length_cost_to_go" &&
     objective_ != "threshold" && objective_ != "balanced")
   {
     throw std::invalid_argument("unknown " + name + ".objective '" + objective_ + "'");
   }
+  planner_ = declareOrGet<std::string>(*node, name + ".planner", "ait_star");
+  if (planner_ != "abit_star" && planner_ != "ait_star") {
+    throw std::invalid_argument(
+      "unknown " + name + ".planner '" + planner_ + "' (abit_star or ait_star)");
+  }
+  batch_size_ = declareOrGet<int>(*node, name + ".batch_size", 100);
+  if (batch_size_ < 1) {throw std::invalid_argument(name + ".batch_size must be >= 1");}
   ompl::msg::setLogLevel(ompl::msg::LOG_WARN);
   RCLCPP_INFO(
-    logger_, "%s, objective %s, range %.1f m", objective_ == "balanced" ? "RRT*" : "Informed-RRT*",
-    objective_.c_str(), range_);
+    logger_, "%s, objective %s, %d samples per batch",
+    objective_ == "balanced" ? "RRT*" : planner_ == "abit_star" ? "ABIT*" : "AIT*",
+    objective_.c_str(), batch_size_);
 }
 
-std::vector<Eigen::Vector3d> InformedRRTStar::plan(
+std::vector<Eigen::Vector3d> OmplLocalPlanner::plan(
   const std::shared_ptr<const uav_nav_core::CollisionWorld> & w,
   const uav_nav_core::Bounds & window, const Eigen::Vector3d & start_pos,
   const Eigen::Vector3d & goal_pos, double solve_time, const std::function<bool()> & cancelled)
@@ -133,7 +152,12 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
       if (!p.allFinite()) {++*non_finite; return false;}
       return si_raw->satisfiesBounds(s) && w->isFree(p);
     });
-  si->setStateValidityCheckingResolution(check_resolution_ / space->getMaximumExtent());
+  // Half the resolution the path is checked at downstream: OMPL samples a motion at other
+  // points than CollisionWorld::isSegmentFree does, and a long edge (ABIT* and AIT* have no
+  // range limit) can graze a voxel corner between one set of samples and not the other. The
+  // controller checks the robot box, planning_margin smaller per side, so a graze of the
+  // planning box is not a collision there.
+  si->setStateValidityCheckingResolution(0.5 * check_resolution_ / space->getMaximumExtent());
   si->setup();
 
   ob::ScopedState<ob::RealVectorStateSpace> start(space), goal(space);
@@ -173,20 +197,27 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
   pdef->setOptimizationObjective(obj);
 
   ob::PlannerPtr planner;
-  if (informed) {
-    auto p = std::make_shared<og::InformedRRTstar>(si);
+  if (informed && planner_ == "ait_star") {
+    // AIT*: a reverse search from the goal over the same samples gives every forward edge an
+    // obstacle-aware heuristic, so the first path comes early even in clutter.
+    auto p = std::make_shared<og::AITstar>(si);
+    p->setBatchSize(static_cast<unsigned>(batch_size_));
+    planner = p;
+  } else if (informed) {
+    // ABIT*: batches of informed samples searched in order of their cost (BIT*), with an
+    // inflated heuristic for a quick first path that is then improved.
+    auto p = std::make_shared<og::ABITstar>(si);
+    p->setSamplesPerBatch(static_cast<unsigned>(batch_size_));
+    planner = p;
+  } else {
+    // The clearance objective has no admissible length heuristic: plain RRT*.
+    auto p = std::make_shared<og::RRTstar>(si);
     p->setRange(range_);
     p->setKNearest(k_nearest_);
     // OMPL 1.6's default NearestNeighborsGNAT returns duplicate motions from list() after
     // the start state is moved by fixInvalidInputStates(); RRTstar::freeMemory then frees
     // the same motion twice and segfaults. SqrtApprox has no such bug.
     p->setNearestNeighbors<ompl::NearestNeighborsSqrtApprox>();
-    planner = p;
-  } else {
-    auto p = std::make_shared<og::RRTstar>(si);
-    p->setRange(range_);
-    p->setKNearest(k_nearest_);
-    p->setNearestNeighbors<ompl::NearestNeighborsSqrtApprox>();  // see InformedRRTstar above
     planner = p;
   }
   planner->setProblemDefinition(pdef);
@@ -210,7 +241,7 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
   }
 
   auto path = *pdef->getSolutionPath()->as<og::PathGeometric>();
-  if (smooth_) {
+  if (simplify_ == "bspline") {
     og::PathSimplifier simplifier(si);
     og::PathGeometric smoothed = path;
     simplifier.reduceVertices(smoothed);
@@ -219,8 +250,23 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
   }
   std::vector<Eigen::Vector3d> out;
   for (std::size_t i = 0; i < path.getStateCount(); ++i) {out.push_back(toVec(path.getState(i)));}
+  const double raw_length = uav_nav_core::polylineLength(out);
+  if (simplify_ == "shortcut" && objective_ != "balanced") {
+    // The tree's vertices are random: from each kept point straight to the farthest one in
+    // sight (over the path cut every kShortcutSpacing, so the cuts can land between
+    // vertices). Fewer, straighter legs: fewer turns to slow down and yaw for. A cut must
+    // clear obstacles by shortcut_clearance more than the planning box: cuts that graze a
+    // wall were blocked again by every new voxel on its face (a maze took 50 blocked paths
+    // instead of 32). Where no cut is that clear the tree's own path stays. Not with the
+    // clearance objective, whose detours away from obstacles are wanted.
+    constexpr double kShortcutSpacing = 0.5;  // [m]
+    const uav_nav_core::CollisionWorld clear(
+      w->map(), w->boxSize() + Eigen::Vector3d::Constant(2.0 * shortcut_clearance_), w->obstacles());
+    out = uav_nav_core::shortcut(clear, uav_nav_core::densify(out, kShortcutSpacing), check_resolution_);
+  }
   RCLCPP_INFO(
-    logger_, "Found local path: %zu vertices, %.2f m, %.0f ms", out.size(), path.length(),
+    logger_, "Found local path: %zu vertices, %.2f m (%.2f m from the tree), %.0f ms", out.size(),
+    uav_nav_core::polylineLength(out), raw_length,
     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   return out;
 }
@@ -228,4 +274,4 @@ std::vector<Eigen::Vector3d> InformedRRTStar::plan(
 }  // namespace uav_planners
 
 #include <pluginlib/class_list_macros.hpp>
-PLUGINLIB_EXPORT_CLASS(uav_planners::InformedRRTStar, uav_nav_core::LocalPlanner)
+PLUGINLIB_EXPORT_CLASS(uav_planners::OmplLocalPlanner, uav_nav_core::LocalPlanner)

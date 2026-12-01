@@ -2,11 +2,11 @@
 
 Serves `compute_path`: a coarse global route to the goal, then the flyable local path along
 it, each through a plugin. Part of [uav_nav](../README.md); the default plugins (A\* and
-Informed-RRT\*) are in [uav_planners](../uav_planners/README.md).
+AIT\*) are in [uav_planners](../uav_planners/README.md).
 
 ![Gazebo and RViz in the pillar field](../docs/images/obstacle_course_forest.jpg)
-*Pillar field. Left Gazebo, right RViz: A\* route in cyan, local Informed-RRT\* path in green,
-flown track in orange, mapped obstacles as voxels.*
+*Pillar field. Left Gazebo, right RViz: A\* route in cyan, local path (then Informed-RRT\*) in
+green, flown track in orange, mapped obstacles as voxels.*
 
 | | |
 |-|-|
@@ -28,11 +28,11 @@ plugin of the `uav_nav_core::GlobalPlanner` / `LocalPlanner` interfaces, picked 
 
 1. **Global route** (`uav_planners::AStarPlanner`): A\* over the whole volume, shortcut to a
    few straight segments, and reused while still free.
-2. **Local path** (`uav_planners::InformedRRTStar`): to the point `local.horizon` (10 m)
-   along the route, the straight line when it is free, otherwise Informed-RRT\* within a
+2. **Local path** (`uav_planners::OmplLocalPlanner`): to the point `local.horizon` (10 m)
+   along the route, the straight line when it is free, otherwise AIT\* (or ABIT\*) within a
    window around the route, with the A\* route as fallback.
 
-`use_global: false` turns the global level off. Informed-RRT\* then plans all the way to the
+`use_global: false` turns the global level off. The local planner then plans all the way to the
 goal over the whole volume.
 
 **The top of the volume can be raised** for one request: `ComputePath.max_altitude`, up to
@@ -50,6 +50,16 @@ reused for the rest of the goal like any other, and a request whose start is alr
 the volume plans up to the ceiling. 0 keeps every route below `bounds.max` z unless a
 recovery or the goal raises it.
 
+**Only over a wall whose top has been seen** (`route.over_seen_fraction`, 0.6): where the
+raised part of a route crosses over an obstacle (anything occupied under the robot box down
+to `bounds.min` z), at least that fraction of the box must have been seen. The lidar sees a
+tall wall's face only up to a height; a route over its unseen top was blocked again with
+every scan that mapped the wall higher, and replanned over it again ("Route over" 3 times,
+then blocked 4 more times from up there in one wall-end leg). Such a route is not taken ("Not
+flying over the wall at [x, y]: its top is not seen up to z m"), and a request whose start is
+already above the volume (after a climb) then plans no higher than the vehicle is. 0 turns
+it off.
+
 **Moving objects:** the planning world includes them (each as its swept box), so routes and
 paths go around where they are heading; a request logs "Planning around N moving objects".
 
@@ -57,14 +67,17 @@ paths go around where they are heading; a request logs "Planning around N moving
 
 - **Invalid starts or goals:** a start or goal inside an inflated obstacle, for example when
   the drone hovers close to a wall, is moved to the nearest valid state within 1.2 m.
-- **Post-processing:** the solution is shortcut, smoothed with a B-spline (kept only if still
-  collision-free), and every local path is re-sampled every `waypoint_spacing` (1 m).
+- **Post-processing:** A\* routes and local paths are shortcut by line of sight
+  (`uav_nav_core::shortcut`: from each point straight to the farthest one the robot box can
+  fly to; for local paths over the path cut every 0.5 m, so the cuts land between the tree's
+  random vertices, and only where they clear obstacles by `shortcut_clearance` more), and every local path is re-sampled every `waypoint_spacing` (1 m).
 - **Retries:** the navigator's tree retries a failed plan (3 attempts in the default tree),
   each with twice the previous solve time (0.5, 1, then 2 s, at most `max_solve_time`).
 
 ## Measured
 
-Compared with Informed-RRT\* to the goal (1 s solves), three SITL walls tours gave:
+Compared with Informed-RRT\* to the goal (1 s solves), three SITL walls tours gave (the
+local planner was Informed-RRT\* then):
 
 | | RRT\* to the goal | global A\* + local RRT\* |
 |---|---|---|

@@ -72,8 +72,10 @@ def generate_launch_description():
                               description='Bridge the Gazebo lidar, depth camera and /clock'),
 
         Node(
-            package='ros_gz_bridge',
-            executable='parameter_bridge',
+            # Not ros_gz_bridge's parameter_bridge: it aborts at shutdown in about half the
+            # runs (it publishes after ROS has shut down). Same argument syntax.
+            package='uav_nav_bringup',
+            executable='gz_sensor_bridge',
             name='gz_bridge',
             output='screen',
             condition=IfCondition(LaunchConfiguration('gz_bridge')),

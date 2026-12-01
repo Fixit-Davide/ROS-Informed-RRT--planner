@@ -45,13 +45,17 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   // also planned up to bounds.ceiling, and the cheaper one (length + climb cost) is flown: a
   // wall too long to go around is flown over. 0: never.
   declare_parameter<double>("route.raise_on_detour", 1.5);
+  // Fly over a wall only where at least this fraction of the robot box has been seen above
+  // it: over a wall whose top is not seen yet, the route is blocked again as soon as more of
+  // the wall is mapped (a tall wall: once per scan). 0: off.
+  declare_parameter<double>("route.over_seen_fraction", 0.6);
   declare_parameter<std::string>("dynamic_obstacles.topic", "");  // e.g. dynamic_obstacles
   declare_parameter<double>("dynamic_obstacles.timeout", 0.5);
   declare_parameter<double>("dynamic_obstacles.prediction_time", 2.0);
   declare_parameter<double>("dynamic_obstacles.margin", 0.1);
   declare_parameter<bool>("use_global", true);
   declare_parameter<std::string>("global_planner.plugin", "uav_planners::AStarPlanner");
-  declare_parameter<std::string>("local_planner.plugin", "uav_planners::InformedRRTStar");
+  declare_parameter<std::string>("local_planner.plugin", "uav_planners::OmplLocalPlanner");
   // Keep flying the last A* route while it stays free and the goal is the same.
   declare_parameter<bool>("route_reuse.enabled", true);
   declare_parameter<double>("route_reuse.max_deviation", 2.0);
@@ -93,6 +97,7 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     prediction_time_ = get_parameter("dynamic_obstacles.prediction_time").as_double();
     obstacle_margin_ = get_parameter("dynamic_obstacles.margin").as_double();
     raise_on_detour_ = get_parameter("route.raise_on_detour").as_double();
+    over_seen_fraction_ = get_parameter("route.over_seen_fraction").as_double();
     use_global_ = get_parameter("use_global").as_bool();
     horizon_ = get_parameter("local.horizon").as_double();
     reuse_route_ = get_parameter("route_reuse.enabled").as_bool();
@@ -435,12 +440,28 @@ void PlannerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   stat.addf("routes planned / reused", "%zu / %zu", st.routes_planned, st.routes_reused);
   stat.addf("plans above bounds.max z", "%zu", st.raised_top);
   stat.addf("routes raised over a detour", "%zu", st.raised_for_detour);
+  stat.addf("routes over a wall refused (top not seen)", "%zu", st.over_unseen);
   if (obstacles_sub_ && obstacles_sub_->enabled()) {
     stat.addf("moving objects in the last plan", "%zu", st.last_obstacles);
     stat.addf("moving-object messages", "%zu", obstacles_sub_->received());
   }
   stat.addf("last route time [s]", "%.3f", st.last_route_time);
   stat.addf("last local time [s]", "%.3f", st.last_local_time);
+}
+
+bool PlannerServer::unseenOverWall(
+  const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & route,
+  double top)
+{
+  const auto p = uav_nav_core::firstUnseenOverObstacle(
+    world, route, bounds_.min.z(), top, check_resolution_, over_seen_fraction_);
+  if (!p) {return false;}
+  RCLCPP_INFO(
+    get_logger(), "Not flying over the wall at [%.1f, %.1f]: its top is not seen up to %.1f m",
+    p->x(), p->y(), p->z());
+  std::lock_guard<std::mutex> lk(stats_mutex_);
+  ++stats_.over_unseen;
+  return true;
 }
 
 double PlannerServer::routeCost(const std::vector<Eigen::Vector3d> & r) const
@@ -465,7 +486,12 @@ PlannerServer::Plan PlannerServer::plan(
   }
   // Already above the volume (flying a route raised over a detour, after a climb): plan up to
   // the ceiling from where it is, rather than from a start clamped down into the volume.
-  if (start_in.z() > top + 1e-6 && ceiling_ > top) {top = ceiling_;}
+  const double requested_top = top;
+  bool raised_for_start = false;
+  if (start_in.z() > top + 1e-6 && ceiling_ > top) {
+    top = ceiling_;
+    raised_for_start = true;
+  }
   uav_nav_core::Bounds bounds = bounds_;
   bounds.max.z() = top;
   if (top > bounds_.max.z() + 1e-9) {
@@ -510,6 +536,12 @@ PlannerServer::Plan PlannerServer::plan(
       uav_nav_core::polylineLength(out.route), 1e3 * secondsSince(t0));
   } else {
     out.route = global_->plan(*w, bounds, start, goal);
+    if (raised_for_start && !out.route.empty() && unseenOverWall(*w, out.route, requested_top)) {
+      // Not over a wall whose top is not seen: no higher than the vehicle is now.
+      top = std::max(requested_top, std::min(start_in.z(), ceiling_));
+      bounds.max.z() = top;
+      out.route = global_->plan(*w, bounds, start, goal);
+    }
     cached_raised_ = false;
     // A long detour (along a wall that is not mapped to its end yet, round a closed area):
     // see whether going over it, up to the ceiling, costs less.
@@ -520,7 +552,9 @@ PlannerServer::Plan PlannerServer::plan(
       uav_nav_core::Bounds high = bounds;
       high.max.z() = ceiling_;
       auto over = global_->plan(*w, high, start, goal);
-      if (!over.empty() && routeCost(over) < routeCost(out.route)) {
+      if (!over.empty() && routeCost(over) < routeCost(out.route) &&
+        !unseenOverWall(*w, over, top))
+      {
         RCLCPP_INFO(
           get_logger(), "Route over: %.1f m up to %.1f m instead of %.1f m around",
           uav_nav_core::polylineLength(over), ceiling_, uav_nav_core::polylineLength(out.route));
@@ -567,7 +601,7 @@ PlannerServer::Plan PlannerServer::plan(
   if (direct_if_visible_ && w->isFree(start) &&
     w->isSegmentFree(start, local_goal, check_resolution_))
   {
-    // Nothing between here and the local goal: the straight line is what Informed-RRT* would
+    // Nothing between here and the local goal: the straight line is what the local planner would
     // converge to, so skip the solve.
     path = {start, local_goal};
     RCLCPP_INFO(
