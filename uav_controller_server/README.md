@@ -207,6 +207,7 @@ file to the SD card as `/etc/extras.txt`; `run_px4_sitl.sh` applies it in SITL.
 | `COM_LOW_BAT_ACT` | return at critical, land at emergency | the battery failsafe the controller hands over to |
 | `GF_MAX_HOR_DIST`, `GF_MAX_VER_DIST`, `GF_ACTION` | 40 m, 10 m, Hold | a fence just outside `bounds` and `bounds.ceiling` |
 | `MPC_XY_VEL_MAX`, `MPC_Z_VEL_MAX_UP`, `MPC_Z_VEL_MAX_DN` | 5, 2, 1.5 m/s | PX4 clips velocity setpoints to them: above the path follower (1.5 m/s) and the dodge (1 m/s up), a cap on a runaway setpoint |
+| `MPC_XY_VEL_P_ACC`, `MPC_XY_VEL_I_ACC` | 3.0, 0.1 (SITL only, set by `run_px4_sitl.sh`) | the simulated x500's velocity loop: peak speed 1.61–1.62 m/s at a 1.5 m/s cruise instead of 1.70–1.73 with PX4's 1.8 and 0.4. Not in the parameter file: a real airframe needs its own tuning |
 
 Review the return altitude (`RTL_RETURN_ALT`) and RC-loss behaviour (`COM_RCL_EXCEPT`) for
 the site; the file explains both.

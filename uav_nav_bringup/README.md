@@ -76,6 +76,11 @@ connected. `run_px4_sitl.sh` therefore sets `NAV_DLL_ACT` 0 in SITL (the paramet
 2, Return, for real flights); with QGroundControl connected, `PX4_PARAM_NAV_DLL_ACT=2` keeps
 it.
 
+**Velocity loop in SITL:** `run_px4_sitl.sh` also sets `MPC_XY_VEL_P_ACC` 3.0 and
+`MPC_XY_VEL_I_ACC` 0.1 (PX4's defaults 1.8 and 0.4): the simulated x500 then peaks at
+1.61–1.62 m/s at the 1.5 m/s cruise speed instead of 1.70–1.73. Pass
+`PX4_PARAM_MPC_XY_VEL_P_ACC=1.8 PX4_PARAM_MPC_XY_VEL_I_ACC=0.4` to fly with the defaults.
+
 ### Worlds
 
 | World | What is in it |

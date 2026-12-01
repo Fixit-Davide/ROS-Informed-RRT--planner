@@ -43,6 +43,12 @@ done
 PARAMS=${PX4_PARAMS-$HERE/../config/px4/uav_nav_params.txt}
 # SITL only: headless there is no ground station to lose (unless set by hand).
 export PX4_PARAM_NAV_DLL_ACT="${PX4_PARAM_NAV_DLL_ACT:-0}"
+# SITL only: horizontal velocity loop of the simulated x500 (PX4 defaults 1.8 and 0.4). With
+# the defaults it lags while tilting into an acceleration and then overshoots the path
+# follower's 1.5 m/s cruise speed (1.71 m/s); these bring it to about 1.6. A real airframe
+# needs its own tuning (README of uav_controllers); set them to the defaults to compare.
+export PX4_PARAM_MPC_XY_VEL_P_ACC="${PX4_PARAM_MPC_XY_VEL_P_ACC:-3.0}"
+export PX4_PARAM_MPC_XY_VEL_I_ACC="${PX4_PARAM_MPC_XY_VEL_I_ACC:-0.1}"
 if [ -n "$PARAMS" ]; then
   while read -r cmd sub name value _; do
     [ "$cmd" = param ] && [ "$sub" = set-default ] || continue
