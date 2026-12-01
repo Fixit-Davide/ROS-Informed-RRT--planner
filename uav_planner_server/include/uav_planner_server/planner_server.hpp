@@ -84,6 +84,9 @@ private:
   std::vector<Eigen::Vector3d> reuseRoute(
     const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
     const Eigen::Vector3d & goal) const;
+  // The path handed out: corners rounded (smoothing.*), then densified (waypoint_spacing).
+  std::vector<Eigen::Vector3d> finish(
+    const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path) const;
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   // Length plus the global planner's climb / descent weights.
   double routeCost(const std::vector<Eigen::Vector3d> & route) const;
@@ -106,6 +109,7 @@ private:
   bool use_global_{true}, direct_if_visible_{true}, fallback_to_route_{true};
   double horizon_{10.0}, window_margin_{2.0}, waypoint_spacing_{1.0}, solve_time_{0.5};
   double check_resolution_{0.1};
+  uav_nav_core::CornerRounding rounding_;  // smoothing.*
   double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
   bool reuse_route_{true};
   double route_max_deviation_{2.0};  // [m] route_reuse.max_deviation

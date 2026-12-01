@@ -65,6 +65,9 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<bool>("local.fallback_to_route", true);
   declare_parameter<double>("local.solve_time", 0.5);
   declare_parameter<double>("waypoint_spacing", 1.0);
+  declare_parameter<double>("smoothing.max_radius", 0.0);  // 0: off
+  declare_parameter<double>("smoothing.min_radius", 0.3);
+  declare_parameter<double>("smoothing.step", 0.2);
   declare_parameter<double>("collision_check_resolution", 0.1);
   declare_parameter<double>("diagnostics.map_timeout", 3.0);
 }
@@ -108,6 +111,13 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     solve_time_ = get_parameter("local.solve_time").as_double();
     waypoint_spacing_ = get_parameter("waypoint_spacing").as_double();
     check_resolution_ = get_parameter("collision_check_resolution").as_double();
+    rounding_.max_radius = std::max(0.0, get_parameter("smoothing.max_radius").as_double());
+    rounding_.min_radius = get_parameter("smoothing.min_radius").as_double();
+    rounding_.step = get_parameter("smoothing.step").as_double();
+    rounding_.check_step = check_resolution_;
+    if (rounding_.max_radius > 0.0 && (!(rounding_.min_radius > 0.0) || !(rounding_.step > 0.0))) {
+      throw std::invalid_argument("smoothing.min_radius and smoothing.step must be > 0");
+    }
     map_timeout_ = get_parameter("diagnostics.map_timeout").as_double();
     global_type_ = use_global_ ? get_parameter("global_planner.plugin").as_string() : "";
     local_type_ = get_parameter("local_planner.plugin").as_string();
@@ -507,8 +517,7 @@ PlannerServer::Plan PlannerServer::plan(
 
   if (!use_global_) {
     const auto t0 = std::chrono::steady_clock::now();
-    out.path = uav_nav_core::densify(
-      local_->plan(w, bounds, start, goal, solve_time, cancelled), waypoint_spacing_);
+    out.path = finish(*w, local_->plan(w, bounds, start, goal, solve_time, cancelled));
     t_local(t0);
     if (out.path.empty()) {
       out.error = cancelled() ? ComputePath::Result::CANCELED : ComputePath::Result::NO_LOCAL_PATH;
@@ -623,8 +632,18 @@ PlannerServer::Plan PlannerServer::plan(
     out.error_msg = "local planner found no path along the route";
     return out;
   }
-  out.path = uav_nav_core::densify(path, waypoint_spacing_);
+  out.path = finish(*w, path);
   return out;
+}
+
+std::vector<Eigen::Vector3d> PlannerServer::finish(
+  const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path) const
+{
+  // Arcs at the corners first: densifying first would leave them only half a waypoint
+  // spacing of room.
+  return uav_nav_core::densify(
+    rounding_.max_radius > 0.0 ? uav_nav_core::roundCorners(world, path, rounding_) : path,
+    waypoint_spacing_);
 }
 
 nav_msgs::msg::Path PlannerServer::toPath(const std::vector<Eigen::Vector3d> & pts) const

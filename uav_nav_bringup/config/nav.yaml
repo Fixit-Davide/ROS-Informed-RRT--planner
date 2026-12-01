@@ -187,6 +187,14 @@ planner_server:
       enabled: true                   # and the goal is the same: no A* on every segment
       max_deviation: 2.0              # [m] ... and the start is at most this far from it
     waypoint_spacing: 1.0             # [m] local paths are re-sampled to this spacing (0 = off)
+    # Corners of the local path become arcs of up to max_radius [m] that the planning box can
+    # fly (halved until they fit, kept sharp below min_radius), sampled every step [m]: the
+    # follower takes an arc of radius r at sqrt(max_lateral_accel * r) instead of slowing to
+    # ~0.6 m/s for a sharp 90 deg corner. 0: off.
+    smoothing:
+      max_radius: 2.0
+      min_radius: 0.3
+      step: 0.2
     global_planner:
       plugin: uav_planners::AStarPlanner
       resolution: 0.4                 # [m] A* lattice step; keep it <= the robot box size
