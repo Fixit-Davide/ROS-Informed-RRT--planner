@@ -14,6 +14,12 @@ namespace
 
 constexpr double kGravity = 9.81;
 
+// Thrust to hover over the most thrust.
+double hoverRatio(const VehicleParams & v)
+{
+  return v.mass * kGravity / v.maxThrust();
+}
+
 template<typename T>
 T declareOrGet(
   rclcpp_lifecycle::LifecycleNode & node, const std::string & name, T def,
@@ -30,9 +36,59 @@ T declareOrGet(
 
 }  // namespace
 
-MpcFollower::MpcFollower(const FollowerParams & follower, const MpcParams & mpc)
-: nominal_(follower), mpc_(std::make_unique<PointMassMpc>(mpc))
+double VehicleParams::maxThrust() const
 {
+  return rotors * motor_constant * max_rotor_speed * max_rotor_speed;
+}
+
+double VehicleParams::hoverRotorSpeed() const
+{
+  return std::sqrt(mass * kGravity / (rotors * motor_constant));
+}
+
+double VehicleParams::drag() const
+{
+  return rotors * rotor_drag_coefficient * hoverRotorSpeed() / mass;
+}
+
+std::string validate(const VehicleParams & v)
+{
+  if (!(v.mass > 0.0) || v.rotors < 1 || !(v.motor_constant > 0.0) || !(v.max_rotor_speed > 0.0) ||
+    !(v.rotor_drag_coefficient >= 0.0))
+  {
+    return "mass, rotors, motor_constant and max_rotor_speed must be > 0, "
+           "rotor_drag_coefficient >= 0";
+  }
+  return {};
+}
+
+MpcFollower::MpcFollower(
+  const FollowerParams & follower, const MpcParams & mpc, const VehicleParams & vehicle,
+  double max_thrust_ratio, double min_thrust_ratio)
+: nominal_(follower), vehicle_(vehicle), max_thrust_ratio_(max_thrust_ratio),
+  min_thrust_ratio_(min_thrust_ratio)
+{
+  setup(mpc);
+}
+
+void MpcFollower::setup(const MpcParams & mpc)
+{
+  auto err = validate(vehicle_);
+  if (err.empty()) {
+    const double hover = hoverRatio(vehicle_);
+    if (!(max_thrust_ratio_ <= 1.0) || !(min_thrust_ratio_ >= 0.0) ||
+      !(max_thrust_ratio_ > 1.05 * hover) || !(min_thrust_ratio_ < 0.95 * hover))
+    {
+      err = "the thrust range [min_thrust_ratio, max_thrust_ratio] must be within [0, 1] and "
+        "around hover (" + std::to_string(hover) + " of the most thrust) by 5 %";
+    }
+  }
+  if (!err.empty()) {throw std::invalid_argument(err);}
+  MpcParams p = mpc;
+  p.drag = vehicle_.drag();
+  mpc_ = std::make_unique<PointMassMpc>(p);
+  solves_ = fallbacks_ = restarts_ = 0;
+  max_solve_s_ = 0.0;
 }
 
 void MpcFollower::configure(
@@ -58,19 +114,39 @@ void MpcFollower::configure(
     *node, m + "terminal_weight", p.terminal_weight, "last step's tracking weights times this");
   p.max_deviation = declareOrGet(
     *node, m + "max_deviation", p.max_deviation, "[m] from the jerk-limited reference");
-  p.max_tilt = declareOrGet(
-    *node, m + "max_tilt", p.max_tilt, "[rad] horizontal acceleration <= g tan(max_tilt)");
-  p.max_vertical_accel = declareOrGet(
-    *node, m + "max_vertical_accel", p.max_vertical_accel, "[m/s^2]");
+  p.max_tilt = declareOrGet(*node, m + "max_tilt", p.max_tilt, "[rad] of the thrust from vertical");
   p.max_jerk = declareOrGet(*node, m + "max_jerk", p.max_jerk, "[m/s^3] per axis");
+  p.accel_lag = declareOrGet(
+    *node, m + "accel_lag", p.accel_lag,
+    "[s] time constant of the vehicle reaching the acceleration sent; 0: none");
+  max_thrust_ratio_ = declareOrGet(
+    *node, m + "max_thrust_ratio", max_thrust_ratio_, "most of the vehicle's thrust used");
+  min_thrust_ratio_ = declareOrGet(
+    *node, m + "min_thrust_ratio", min_thrust_ratio_, "least of the vehicle's thrust used");
+  const std::string v = name + ".vehicle.";
+  vehicle_.mass = declareOrGet(*node, v + "mass", vehicle_.mass, "[kg]");
+  vehicle_.rotors = static_cast<int>(declareOrGet<int64_t>(
+      *node, v + "rotors", vehicle_.rotors, "number of rotors"));
+  vehicle_.motor_constant = declareOrGet(
+    *node, v + "motor_constant", vehicle_.motor_constant,
+    "[N s^2] rotor thrust = motor_constant * omega^2");
+  vehicle_.max_rotor_speed = declareOrGet(
+    *node, v + "max_rotor_speed", vehicle_.max_rotor_speed, "[rad/s]");
+  vehicle_.rotor_drag_coefficient = declareOrGet(
+    *node, v + "rotor_drag_coefficient", vehicle_.rotor_drag_coefficient,
+    "rotor drag = rotor_drag_coefficient * omega * horizontal speed [N]");
   const auto err = validate(p);
   if (!err.empty()) {throw std::invalid_argument(name + ".mpc: " + err);}
-  mpc_ = std::make_unique<PointMassMpc>(p);
-  solves_ = fallbacks_ = restarts_ = 0;
-  max_solve_s_ = 0.0;
+  try {
+    setup(p);
+  } catch (const std::invalid_argument & e) {
+    throw std::invalid_argument(name + ": " + e.what());
+  }
   RCLCPP_INFO(
     logger_, "MPC follower: %d steps of %.2f s, within %.2f m of the reference, tilt %.2f rad, "
-    "jerk %.1f m/s^3", p.horizon_steps, p.step, p.max_deviation, p.max_tilt, p.max_jerk);
+    "jerk %.1f m/s^3, thrust %.2f-%.2f of %.1f N (hover %.2f), drag %.3f 1/s, lag %.3f s",
+    p.horizon_steps, p.step, p.max_deviation, p.max_tilt, p.max_jerk, min_thrust_ratio_,
+    max_thrust_ratio_, vehicle_.maxThrust(), hoverRatio(vehicle_), vehicle_.drag(), p.accel_lag);
 }
 
 void MpcFollower::cleanup()
@@ -100,8 +176,9 @@ MpcBounds MpcFollower::bounds() const
   const auto & p = mpc_->params();
   MpcBounds b;
   b.max_speed = nominal_.params().limits.max_speed;
-  b.max_horizontal_accel = kGravity * std::tan(p.max_tilt);
-  b.max_vertical_accel = p.max_vertical_accel;
+  const double most = vehicle_.maxThrust() / vehicle_.mass;
+  b.max_thrust_accel = max_thrust_ratio_ * most;
+  b.min_thrust_accel = min_thrust_ratio_ * most;
   b.max_jerk = p.max_jerk;
   b.max_deviation = p.max_deviation;
   return b;
@@ -114,6 +191,7 @@ PointState MpcFollower::nominalState(const uav_nav_core::Reference & ref) const
   const Eigen::Vector3d t = path_->tangent(ref.s);
   x.v = ref.v * t;
   x.a = ref.a * t;
+  x.c = x.a;
   return x;
 }
 
@@ -166,16 +244,20 @@ uav_nav_core::Setpoint MpcFollower::update(
   if (!ok) {
     ++fallbacks_;
     predicted_.clear();
-    state_ = PointState{sp_nominal.position, sp_nominal.velocity, sp_nominal.acceleration};
+    state_ = PointState{
+      sp_nominal.position, sp_nominal.velocity, sp_nominal.acceleration, sp_nominal.acceleration};
     RCLCPP_WARN(logger_, "MPC failed (%zu of %zu solves): jerk-limited setpoint", fallbacks_,
       solves_);
     return sp_nominal;
   }
-  state_ = integrate(*state_, jerk, dt);
+  state_ = integrate(*state_, jerk, dt, mpc_->params().accel_lag);
+  // Where the vehicle will be, and the acceleration to command now (ahead of it by the lag)
+  // with the rotor drag at this speed: PX4 turns that into thrust.
   uav_nav_core::Setpoint sp;
   sp.position = state_->p;
   sp.velocity = state_->v;
-  sp.acceleration = state_->a;
+  sp.acceleration = state_->c;
+  sp.acceleration.head<2>() += mpc_->params().drag * state_->v.head<2>();
   sp.yaw = sp_nominal.yaw;
   return sp;
 }

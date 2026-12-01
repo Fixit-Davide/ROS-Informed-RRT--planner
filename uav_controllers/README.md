@@ -80,19 +80,45 @@ and block checks. What PX4 receives changes. Each tick:
 
 1. The reference's motion over the next `mpc.horizon_steps` x `mpc.step` (20 x 0.1 s = 2 s)
    is rolled out.
-2. A model predictive controller plans the motion of a point mass (position, velocity,
-   acceleration per axis; jerk as the input) that tracks it, solved as a quadratic program:
+2. A model predictive controller plans the motion of a point mass that tracks it, solved
+   as a quadratic program. The jerk is the input and drives the acceleration commanded; the
+   vehicle's acceleration follows it with PX4's lag (`mpc.accel_lag`, a first-order time
+   constant), and integrates into velocity and position. The limits:
    - speed within `max_speed` (horizontal and vertical);
-   - horizontal acceleration within g tan(`mpc.max_tilt`) (0.35 rad: 3.6 m/s^2), vertical
-     within `mpc.max_vertical_accel` (2 m/s^2);
+   - the thrust the vehicle needs per unit mass, f = commanded acceleration + rotor drag
+     (`drag` x horizontal velocity) + gravity, tilted at most `mpc.max_tilt` (0.35 rad)
+     from vertical, its size within `mpc.max_thrust_ratio` (0.8) of the most the rotors give
+     and its vertical part above `mpc.min_thrust_ratio` (0.4) of it;
    - jerk within `mpc.max_jerk` (4 m/s^3) per axis;
    - the position within `mpc.max_deviation` (0.15 m, the planner's `planning_margin`) of
      the reference.
    The state limits are soft (heavily penalised slacks), so the problem always has a
-   solution. Horizontal norms are polygons: 16 sides for the speed (at most 2 % over the
-   limit), 8 for the acceleration and the deviation (at most 8 %).
-3. The first jerk is applied for the tick. PX4 gets that motion's position, velocity and
-   acceleration, with the reference's yaw.
+   solution. Norms are polygons: 16 sides for the horizontal speed (at most 2 % over the
+   limit), 8 for the tilt cone and the deviation (at most 8 %), 17 planes over the tilt cone
+   for the thrust (a few %).
+3. The first jerk is applied for the tick. PX4 gets the position and velocity the vehicle
+   will have, the acceleration to command now (ahead of the motion by the lag) plus the rotor
+   drag at that velocity, and the reference's yaw.
+
+**The vehicle's numbers** (`vehicle.*`) are those of its Gazebo model: mass, number of
+rotors, `motor_constant` (rotor thrust = k omega^2), `max_rotor_speed` and
+`rotor_drag_coefficient` (drag = c_d omega v, per rotor). For the simulated x500 with our
+lidar and camera:
+
+| | value | from |
+|-|-|-|
+| mass | 2.184 kg | x500_base 2.0 + 4 rotors x 0.016 + lidar 0.05 + camera 0.07 |
+| most thrust | 34.2 N | 4 x 8.549e-6 x 1000^2 |
+| hover | 0.63 of it, 792 rad/s | sqrt(m g / 4k) |
+| thrust range used | 6.3-12.5 m/s^2 | 0.4-0.8: 3.5 m/s^2 down, 2.7 up at most |
+| rotor drag | 0.117 1/s | 4 c_d omega_hover / m: 0.18 m/s^2 at 1.5 m/s |
+
+The limits are then the motors': a climb leaves less thrust to tilt with, and descending
+leaves more tilt room than a fixed horizontal limit would. The drag feed-forward is what
+PX4's velocity integrator otherwise has to build up at every change of speed (and its gain
+is low in SITL, 0.1, to stop overshoot). On another airframe, set its own values: mass
+weighed, `motor_constant` from a thrust stand (or from the hover throttle), the drag from a
+flight at constant speed.
 
 **What it adds:** the jerk-limited reference changes direction at a waypoint from one tick
 to the next, with only the acceleration along the path as feed-forward. The MPC sees the
@@ -122,11 +148,11 @@ otherwise refuses every later problem after one failure: it hot-starts from the 
 solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
 it, and a warning counts the failures. On 60 random spliced paths (3563 solves, unit test)
 qpOASES failed twice (a degenerate active set) and one tick fell back; a cold solve takes up
-to ~15 ms. A new path that does not continue the current motion
+to ~30 ms. A new path that does not continue the current motion
 (more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
 
-**Cost:** about 0.6 ms per solve on a desktop CPU (63 variables, 760 constraints, qpOASES
-hot-started), at most ~10 ms for the first one. CPU only.
+**Cost:** about 1 ms per solve on a desktop CPU (63 variables, 1080 constraints, qpOASES
+hot-started), at most ~15 ms for the first one. CPU only.
 
 The `mpc.*` parameters are read at configure; the shared limits (`max_speed` and the rest)
 can still be changed at runtime. The QP's matrices do not depend on the state or the
@@ -155,9 +181,11 @@ an rpath (no `LD_LIBRARY_PATH` needed). Without CasADi the package still builds,
 
 The speed profile (corner speeds, a corner cut into small bends) and the follower with its
 runtime limits, turning toward a path behind it before moving, and facing the way through a
-corner. With CasADi, also the MPC alone (limits, a sharp corner, solve time) and the MPC
-follower against the jerk-limited one (straight leg, corner, stop point, spliced path), and
-solving on after the QP solver fails:
+corner. With CasADi, also the MPC alone (the lag model against a fine integration, the
+speed, tilt and thrust limits on a climb and a descent, a vehicle that lags, a sharp corner,
+solve time), the x500's numbers from its Gazebo model, and the MPC follower against the
+jerk-limited one (straight leg, corner, drag feed-forward, the lead of the acceleration sent
+with a lag, stop point, spliced path), and solving on after the QP solver fails:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose

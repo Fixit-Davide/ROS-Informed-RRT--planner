@@ -99,10 +99,34 @@ protected:
   PathFollower::Ptr mpc_, jerk_;
 };
 
+TEST(VehicleParams, X500NumbersFromItsGazeboModel)
+{
+  const uav_controllers::VehicleParams v;
+  EXPECT_NEAR(v.maxThrust(), 34.19, 0.01);       // 4 x 8.54858e-6 x 1000^2 N
+  EXPECT_NEAR(v.hoverRotorSpeed(), 791.6, 0.5);  // sqrt(m g / (4 k))
+  EXPECT_NEAR(v.drag(), 0.117, 0.001);           // 4 x 8.06428e-5 x 791.6 / m
+  EXPECT_NEAR(v.mass * 9.81 / v.maxThrust(), 0.627, 0.001);
+}
+
+TEST(VehicleParams, AThrustRangeWithoutHoverIsRejected)
+{
+  uav_controllers::FollowerParams f;
+  uav_controllers::MpcParams m;
+  uav_controllers::VehicleParams v;
+  EXPECT_NO_THROW(uav_controllers::MpcFollower(f, m, v, 0.8, 0.4));
+  EXPECT_THROW(uav_controllers::MpcFollower(f, m, v, 0.6, 0.4), std::invalid_argument);
+  v.mass = 4.0;  // more than the rotors lift
+  EXPECT_THROW(uav_controllers::MpcFollower(f, m, v, 0.8, 0.4), std::invalid_argument);
+}
+
 TEST_F(MpcFollowerTest, DeclaresItsParameters)
 {
   EXPECT_EQ(node_->get_parameter("path_follower.mpc.horizon_steps").as_int(), 20);
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.max_deviation").as_double(), 0.15);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.accel_lag").as_double(), 0.0);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.mpc.max_thrust_ratio").as_double(), 0.8);
+  EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.vehicle.mass").as_double(), 2.1843);
+  EXPECT_EQ(node_->get_parameter("path_follower.vehicle.rotors").as_int(), 4);
   // The jerk-limited follower's own limits are shared.
   EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.max_speed").as_double(), 1.5);
 }
@@ -147,6 +171,52 @@ TEST_F(MpcFollowerTest, TurnsACornerSmoothlyWithinTheDeviation)
   EXPECT_EQ(mpc().fallbacks(), 0u);
   // Same pace: it follows the jerk-limited reference.
   EXPECT_NEAR(m.ticks, j.ticks, 20);
+}
+
+TEST_F(MpcFollowerTest, SendsTheRotorDragAsFeedForward)
+{
+  const auto path = polyline({{0.0, 0.0, 2.0}, {20.0, 0.0, 2.0}});
+  mpc_->setPath(path);
+  Reference ref;
+  Vector3d vehicle = path->position(0.0);
+  Setpoint sp;
+  for (int i = 0; i < 160; ++i) {  // 8 s: cruising at 1.5 m/s
+    sp = mpc_->update(ref, path->length(), vehicle, kDt);
+    vehicle = sp.position;
+  }
+  ASSERT_NEAR(sp.velocity.x(), 1.5, 0.01);
+  const double drag = uav_controllers::VehicleParams{}.drag();
+  EXPECT_NEAR(sp.acceleration.x(), drag * 1.5, 0.01);
+  EXPECT_NEAR(sp.acceleration.y(), 0.0, 1e-6);
+  EXPECT_NEAR(sp.acceleration.z(), 0.0, 1e-6);  // no drag on the vertical
+}
+
+TEST(MpcFollowerLag, WithALagTheAccelerationSentLeadsTheMotion)
+{
+  // accel_lag set: the acceleration sent leads the vehicle's (the derivative of the velocity
+  // sent) while it changes, and both agree once it settles.
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(
+    "mpc_follower_lag_test", rclcpp::NodeOptions().parameter_overrides(
+      {{"path_follower.mpc.accel_lag", 0.15},
+        {"path_follower.vehicle.rotor_drag_coefficient", 0.0}}));
+  pluginlib::ClassLoader<PathFollower> loader{"uav_nav_core", "uav_nav_core::PathFollower"};
+  auto f = loader.createSharedInstance("uav_controllers::MpcFollower");
+  f->configure(node, "path_follower");
+  const auto path = corner();
+  f->setPath(path);
+  Reference ref;
+  const Flight m = fly(*f, *path, ref, path->length());
+  double lead = 0.0;
+  for (size_t i = 1; i + 1 < m.sp.size(); ++i) {
+    const Vector3d a_motion = (m.sp[i + 1].velocity - m.sp[i - 1].velocity) / (2.0 * kDt);
+    lead = std::max(lead, (m.sp[i].acceleration - a_motion).norm());
+  }
+  std::printf("lag 0.15 s: largest gap between the acceleration sent and the motion's %.2f "
+    "m/s^2, offset %.3f m\n", lead, m.max_offset);
+  EXPECT_GT(lead, 0.1);
+  EXPECT_LT((m.sp.back().acceleration).norm(), 0.01);
+  EXPECT_LE(m.max_offset, 0.15 * 1.083 + 0.01);
+  EXPECT_EQ(dynamic_cast<const uav_controllers::MpcFollower &>(*f).fallbacks(), 0u);
 }
 
 TEST(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)

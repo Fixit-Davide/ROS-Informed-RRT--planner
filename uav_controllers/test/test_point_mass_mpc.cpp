@@ -1,5 +1,6 @@
-// The point-mass MPC alone: it tracks a reference, keeps its limits (speed, tilt, jerk,
-// deviation from the reference) and solves in a few milliseconds.
+// The point-mass MPC alone: it tracks a reference, keeps its limits (speed, tilt, thrust,
+// jerk, deviation from the reference), models a lagging vehicle, and solves in a few
+// milliseconds.
 #include <gtest/gtest.h>
 
 #include <cmath>
@@ -16,6 +17,14 @@ using Eigen::Vector3d;
 
 namespace
 {
+
+constexpr double kG = 9.81;
+
+// Thrust per unit mass asked by state x (commanded acceleration, drag, gravity).
+Vector3d thrust(const PointState & x, double drag)
+{
+  return x.c + drag * Vector3d(x.v.x(), x.v.y(), 0.0) + Vector3d(0.0, 0.0, kG);
+}
 
 std::vector<PointState> holdAt(const Vector3d & p, int n)
 {
@@ -34,7 +43,7 @@ std::vector<PointState> fly(
     Vector3d j;
     EXPECT_TRUE(mpc.solve(x, ref, b, j));
     EXPECT_LE(j.cwiseAbs().maxCoeff(), b.max_jerk + 1e-6);
-    x = integrate(x, j, dt);
+    x = integrate(x, j, dt, mpc.params().accel_lag);
     out.push_back(x);
   }
   return out;
@@ -55,10 +64,40 @@ TEST(PointMassMpc, IntegrateIsExactForAConstantJerk)
     n.v += h * n.a + 0.5 * h * h * j;
     n.a += h * j;
   }
+  x.c = x.a;
   const PointState e = integrate(x, j, 1.0);
   EXPECT_NEAR((e.p - Vector3d(1.0, 1.0, 1.0)).norm(), 0.0, 1e-12);
   EXPECT_NEAR((e.p - n.p).norm(), 0.0, 1e-9);
   EXPECT_NEAR((e.v - n.v).norm(), 0.0, 1e-9);
+  EXPECT_NEAR((e.a - e.c).norm(), 0.0, 1e-12);
+}
+
+TEST(PointMassMpc, IntegrateWithALagIsExact)
+{
+  // a' = (c - a) / tau, c' = jerk, from a != c: against small Euler steps.
+  const double tau = 0.15;
+  PointState x;
+  x.v = {1.0, 0.0, -0.5};
+  x.a = {0.5, -1.0, 0.0};
+  x.c = {0.0, 1.0, 2.0};
+  const Vector3d j(3.0, -2.0, 1.0);
+  PointState n = x;
+  const double h = 1e-5;
+  for (int i = 0; i < 70000; ++i) {
+    n.p += h * n.v;
+    n.v += h * n.a;
+    n.a += h * (n.c - n.a) / tau;
+    n.c += h * j;
+  }
+  const PointState e = integrate(x, j, 0.7, tau);
+  EXPECT_NEAR((e.c - n.c).norm(), 0.0, 1e-6);
+  EXPECT_NEAR((e.a - n.a).norm(), 0.0, 1e-4);
+  EXPECT_NEAR((e.v - n.v).norm(), 0.0, 1e-4);
+  EXPECT_NEAR((e.p - n.p).norm(), 0.0, 1e-4);
+  // Two halves give the same as the whole.
+  const PointState half = integrate(integrate(x, j, 0.35, tau), j, 0.35, tau);
+  EXPECT_NEAR((half.p - e.p).norm(), 0.0, 1e-12);
+  EXPECT_NEAR((half.a - e.a).norm(), 0.0, 1e-12);
 }
 
 TEST(PointMassMpc, RejectsUnusableParameters)
@@ -69,31 +108,113 @@ TEST(PointMassMpc, RejectsUnusableParameters)
   p = MpcParams();
   p.max_deviation = 0.0;
   EXPECT_THROW(PointMassMpc{p}, std::invalid_argument);
+  p = MpcParams();
+  p.accel_lag = -0.1;
+  EXPECT_THROW(PointMassMpc{p}, std::invalid_argument);
 }
 
 TEST(PointMassMpc, ReachesAStepWithinTheSpeedAndTiltLimits)
 {
-  PointMassMpc mpc(MpcParams{});
+  MpcParams p;
+  p.max_tilt = std::atan(1.5 / kG);  // 1.5 m/s^2 horizontally at 1 g of thrust upward
+  PointMassMpc mpc(p);
   MpcBounds b;
   b.max_deviation = 100.0;  // the reference jumps: only the dynamic limits apply
   b.max_speed = 1.0;
-  b.max_horizontal_accel = 1.5;
   const auto ref = holdAt({4.0, 3.0, 1.0}, mpc.params().horizon_steps);
   const auto flown = fly(mpc, PointState{}, ref, b, 200, 0.05);
-  double vmax = 0.0, ahmax = 0.0, vzmax = 0.0;
+  double vmax = 0.0, vzmax = 0.0, tilt = 0.0;
   for (const auto & s : flown) {
     vmax = std::max(vmax, s.v.head<2>().norm());
     vzmax = std::max(vzmax, std::abs(s.v.z()));
-    ahmax = std::max(ahmax, s.a.head<2>().norm());
+    const Vector3d f = thrust(s, 0.0);
+    tilt = std::max(tilt, std::atan2(f.head<2>().norm(), f.z()));
   }
-  // 16-sided speed polygon (2 %), 8-sided acceleration polygon (8 %).
+  // 16-sided speed polygon (2 %), 8-sided tilt cone (8 %).
   EXPECT_LE(vmax, 1.0 * 1.02 + 0.01);
   EXPECT_GT(vmax, 0.9);
   EXPECT_LE(vzmax, 1.0 + 0.01);
-  EXPECT_LE(ahmax, 1.5 * 1.083 + 0.01);
+  EXPECT_LE(std::tan(tilt), std::tan(p.max_tilt) * 1.083 + 0.005);
+  EXPECT_GT(std::tan(tilt), std::tan(p.max_tilt) * 0.9);  // it uses the tilt it has
   EXPECT_LT((flown.back().p - Vector3d(4.0, 3.0, 1.0)).norm(), 0.02);
   EXPECT_LT(flown.back().v.norm(), 0.02);
   EXPECT_LT(mpc.lastSolveSeconds(), 0.02);
+}
+
+TEST(PointMassMpc, KeepsTheThrustWithinTheMotorsRange)
+{
+  // Up 6 m and across 8 m as fast as it can: the climb takes thrust the tilt then lacks.
+  MpcParams p;
+  p.max_tilt = 0.6;
+  p.drag = 0.12;
+  p.max_jerk = 20.0;
+  PointMassMpc mpc(p);
+  MpcBounds b;
+  b.max_deviation = 100.0;
+  b.max_speed = 4.0;
+  b.max_jerk = 20.0;
+  b.max_thrust_accel = 12.5;
+  b.min_thrust_accel = 6.3;
+  auto check = [&](const std::vector<PointState> & flown, const Vector3d & goal) {
+      double most = 0.0, least = 1e9, tilt = 0.0;
+      for (const auto & s : flown) {
+        const Vector3d f = thrust(s, p.drag);
+        most = std::max(most, f.norm());
+        least = std::min(least, f.z());
+        tilt = std::max(tilt, std::atan2(f.head<2>().norm(), f.z()));
+      }
+      std::printf("thrust %.2f-%.2f m/s^2, tilt %.2f rad\n", least, most, tilt);
+      EXPECT_LE(most, b.max_thrust_accel * 1.03);
+      EXPECT_GT(most, b.max_thrust_accel * 0.95);  // it uses the thrust it has
+      EXPECT_GE(least, b.min_thrust_accel - 0.02);
+      EXPECT_LE(std::tan(tilt), std::tan(p.max_tilt) * 1.083 + 0.005);
+      EXPECT_LT((flown.back().p - goal).norm(), 0.05);
+    };
+  check(fly(mpc, PointState{}, holdAt({8.0, 0.0, 6.0}, p.horizon_steps), b, 200, 0.05),
+    {8.0, 0.0, 6.0});
+  // Down: the thrust may not drop below the least.
+  PointState top;
+  top.p = {8.0, 0.0, 6.0};
+  check(fly(mpc, top, holdAt({0.0, 0.0, 0.0}, p.horizon_steps), b, 200, 0.05), Vector3d::Zero());
+}
+
+TEST(PointMassMpc, ModellingTheLagTracksALaggingVehicleCloser)
+{
+  // The vehicle's acceleration follows the one commanded with tau = 0.15 s. An MPC that
+  // knows it leads the command; one that does not falls behind in the corner.
+  const double tau = 0.15, dt = 0.05;
+  auto run = [&](double model_lag) {
+      MpcParams p;
+      p.accel_lag = model_lag;
+      PointMassMpc mpc(p);
+      MpcBounds b;
+      b.max_deviation = 0.3;
+      auto refAt = [](double t) {
+          PointState s;
+          if (t < 2.0) {
+            s.p = {t, 0.0, 2.0};
+            s.v = {1.0, 0.0, 0.0};
+          } else {
+            s.p = {2.0, t - 2.0, 2.0};
+            s.v = {0.0, 1.0, 0.0};
+          }
+          return s;
+        };
+      PointState x = refAt(0.0);
+      double sum = 0.0;
+      for (int i = 0; i < 100; ++i) {
+        std::vector<PointState> ref;
+        for (int k = 1; k <= p.horizon_steps; ++k) {ref.push_back(refAt(i * dt + k * p.step));}
+        Vector3d j;
+        EXPECT_TRUE(mpc.solve(x, ref, b, j));
+        x = integrate(x, j, dt, tau);  // the vehicle
+        sum += (x.p - refAt((i + 1) * dt).p).squaredNorm();
+      }
+      return std::sqrt(sum / 100);
+    };
+  const double with = run(tau), without = run(0.0);
+  std::printf("rms tracking error: %.3f m with the lag modelled, %.3f m without\n", with, without);
+  EXPECT_LT(with, 0.9 * without);
 }
 
 TEST(PointMassMpc, StaysNearAReferenceThatTurnsASharpCorner)

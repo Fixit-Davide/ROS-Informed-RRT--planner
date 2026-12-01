@@ -1,5 +1,6 @@
 #include "uav_controllers/point_mass_mpc.hpp"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -16,6 +17,8 @@ namespace
 using casadi::DM;
 using casadi::SX;
 using casadi::Slice;
+
+constexpr double kGravity = 9.81;
 
 // Unit directions that approximate a disc |x| <= r by |d_i . x| <= r: `sides` / 2 of them.
 std::vector<std::pair<double, double>> directions(int sides)
@@ -42,6 +45,32 @@ void addBall(
   g.push_back(-x(2) - slack - bound);
 }
 
+// `n` horizontal unit directions around the circle.
+std::vector<std::pair<double, double>> ring(int n)
+{
+  std::vector<std::pair<double, double>> d;
+  for (int i = 0; i < n; ++i) {
+    const double t = 2.0 * M_PI * i / n;
+    d.emplace_back(std::cos(t), std::sin(t));
+  }
+  return d;
+}
+
+// One step of `h` s at constant jerk u: c ramps, a follows c with time constant tau (exact
+// solution of a' = (c - a) / tau), v and p integrate a. For Eigen vectors and CasADi SX.
+template<typename V>
+void advance(V & p, V & v, V & a, V & c, const V & u, double h, double tau)
+{
+  const double e = tau > 0.0 ? std::exp(-h / tau) : 0.0;
+  // a - (c - tau u) decays as e^(-t/tau): how far a is from following the ramp of c.
+  const V k = a - c + tau * u;
+  p = p + h * v + 0.5 * h * h * c + h * h * h / 6.0 * u - 0.5 * tau * h * h * u +
+    tau * (h - tau * (1.0 - e)) * k;
+  v = v + h * c + 0.5 * h * h * u - tau * h * u + tau * (1.0 - e) * k;
+  c = c + h * u;
+  a = c - tau * u + e * k;
+}
+
 constexpr double kSlackQuadratic = 1e5;
 constexpr double kSlackLinear = 1e5;
 
@@ -58,19 +87,20 @@ std::string validate(const MpcParams & p)
            "terminal_weight >= 1";
   }
   if (!(p.max_deviation > 0.0) || !(p.max_tilt > 0.0) || !(p.max_tilt < 1.2) ||
-    !(p.max_vertical_accel > 0.0) || !(p.max_jerk > 0.0))
+    !(p.max_jerk > 0.0))
   {
-    return "max_deviation, max_vertical_accel and max_jerk must be > 0, max_tilt in (0, 1.2)";
+    return "max_deviation and max_jerk must be > 0, max_tilt in (0, 1.2)";
+  }
+  if (!(p.accel_lag >= 0.0) || !(p.accel_lag <= 1.0) || !(p.drag >= 0.0) || !(p.drag <= 2.0)) {
+    return "accel_lag must be in [0, 1] s, drag in [0, 2] 1/s";
   }
   return {};
 }
 
-PointState integrate(const PointState & x, const Eigen::Vector3d & jerk, double dt)
+PointState integrate(const PointState & x, const Eigen::Vector3d & jerk, double dt, double lag)
 {
-  PointState n;
-  n.p = x.p + dt * x.v + 0.5 * dt * dt * x.a + dt * dt * dt / 6.0 * jerk;
-  n.v = x.v + dt * x.a + 0.5 * dt * dt * jerk;
-  n.a = x.a + dt * jerk;
+  PointState n = x;
+  advance<Eigen::Vector3d>(n.p, n.v, n.a, n.c, jerk, dt, lag);
   return n;
 }
 
@@ -99,24 +129,35 @@ PointMassMpc::PointMassMpc(const MpcParams & params)
   if (!err.empty()) {throw std::invalid_argument(err);}
   const int n = params_.horizon_steps;
   const double h = params_.step;
-  // z = [jerks (3 per step), deviation, speed and acceleration slacks]: one slack per group
-  // for the whole horizon (the largest violation), which keeps the QP small.
+  const double tau = params_.accel_lag;
+  const double drag = params_.drag;
+  const double tan_tilt = std::tan(params_.max_tilt);
+  // z = [jerks (3 per step), deviation, speed and thrust slacks]: one slack per group for the
+  // whole horizon (the largest violation), which keeps the QP small.
   const int nz = 3 * n + 3;
   const SX z = SX::sym("z", nz);
-  const SX x0 = SX::sym("x0", 9);
+  const SX x0 = SX::sym("x0", 12);  // p, v, a, c
   const SX ref = SX::sym("ref", 9 * n);
-  const SX bnd = SX::sym("bounds", 4);  // max speed, horizontal and vertical accel, deviation
+  const SX bnd = SX::sym("bounds", 4);  // max speed, deviation, max and min thrust / mass
   const auto speed_dirs = directions(16);
   const auto dirs = directions(8);
+  const auto around = ring(8);
+  // Planes of the thrust ball, over the tilt cone: straight up, and 8 around at half and at
+  // the full tilt from vertical.
+  std::vector<std::array<double, 3>> thrust_dirs{{0.0, 0.0, 1.0}};
+  for (const double polar : {0.5 * params_.max_tilt, params_.max_tilt}) {
+    for (const auto & [c, s] : around) {
+      thrust_dirs.push_back({std::sin(polar) * c, std::sin(polar) * s, std::cos(polar)});
+    }
+  }
 
-  SX pos = x0(Slice(0, 3)), vel = x0(Slice(3, 6)), acc = x0(Slice(6, 9));
+  SX pos = x0(Slice(0, 3)), vel = x0(Slice(3, 6)), acc = x0(Slice(6, 9)), cmd = x0(Slice(9, 12));
   SX cost = 0;
   std::vector<SX> g;
+  const SX sd = z(3 * n), sv = z(3 * n + 1), sa = z(3 * n + 2);
   for (int k = 0; k < n; ++k) {
     const SX u = z(Slice(3 * k, 3 * k + 3));
-    pos = pos + h * vel + 0.5 * h * h * acc + h * h * h / 6.0 * u;
-    vel = vel + h * acc + 0.5 * h * h * u;
-    acc = acc + h * u;
+    advance<SX>(pos, vel, acc, cmd, u, h, tau);
     const double w = k == n - 1 ? params_.terminal_weight : 1.0;
     const SX rp = ref(Slice(9 * k, 9 * k + 3));
     const SX rv = ref(Slice(9 * k + 3, 9 * k + 6));
@@ -124,17 +165,18 @@ PointMassMpc::PointMassMpc(const MpcParams & params)
     cost += w * (params_.weight_position * sumsqr(pos - rp) +
       params_.weight_velocity * sumsqr(vel - rv) + params_.weight_accel * sumsqr(acc - ra)) +
       params_.weight_jerk * sumsqr(u);
-    const SX sd = z(3 * n), sv = z(3 * n + 1), sa = z(3 * n + 2);
-    addBall(g, pos - rp, bnd(3), sd, dirs);
+    addBall(g, pos - rp, bnd(1), sd, dirs);
     addBall(g, vel, bnd(0), sv, speed_dirs);
-    // Horizontal and vertical acceleration have their own limits.
-    for (const auto & [c, s] : dirs) {
-      const SX proj = c * acc(0) + s * acc(1);
-      g.push_back(proj - sa - bnd(1));
-      g.push_back(-proj - sa - bnd(1));
+    // Thrust per unit mass asked of the vehicle: the commanded acceleration, the rotor drag
+    // to overcome, gravity.
+    const SX fx = cmd(0) + drag * vel(0), fy = cmd(1) + drag * vel(1), fz = cmd(2) + kGravity;
+    for (const auto & [c, s] : around) {  // tilt cone
+      g.push_back(c * fx + s * fy - tan_tilt * fz - sa);
     }
-    g.push_back(acc(2) - sa - bnd(2));
-    g.push_back(-acc(2) - sa - bnd(2));
+    for (const auto & d : thrust_dirs) {  // thrust ball
+      g.push_back(d[0] * fx + d[1] * fy + d[2] * fz - sa - bnd(2));
+    }
+    g.push_back(bnd(3) - fz - sa);  // least thrust
   }
   {
     const SX sl = z(Slice(3 * n, 3 * n + 3));
@@ -177,11 +219,12 @@ bool PointMassMpc::solve(
   if (static_cast<int>(reference.size()) != n) {
     throw std::invalid_argument("PointMassMpc::solve: the reference needs horizon_steps states");
   }
-  std::vector<double> xv(9), rv(9 * n);
+  std::vector<double> xv(12), rv(9 * n);
   for (int i = 0; i < 3; ++i) {
     xv[i] = x0.p[i];
     xv[3 + i] = x0.v[i];
     xv[6 + i] = x0.a[i];
+    xv[9 + i] = x0.c[i];
   }
   for (int k = 0; k < n; ++k) {
     for (int i = 0; i < 3; ++i) {
@@ -191,8 +234,7 @@ bool PointMassMpc::solve(
     }
   }
   const std::vector<double> bv = {
-    bounds.max_speed, bounds.max_horizontal_accel, bounds.max_vertical_accel,
-    bounds.max_deviation};
+    bounds.max_speed, bounds.max_deviation, bounds.max_thrust_accel, bounds.min_thrust_accel};
 
   bool ok = false;
   try {
@@ -236,7 +278,9 @@ bool PointMassMpc::solve(
       predicted->clear();
       PointState x = x0;
       for (int k = 0; k < n; ++k) {
-        x = integrate(x, Eigen::Vector3d(u[3 * k], u[3 * k + 1], u[3 * k + 2]), params_.step);
+        x = integrate(
+          x, Eigen::Vector3d(u[3 * k], u[3 * k + 1], u[3 * k + 2]), params_.step,
+          params_.accel_lag);
         predicted->push_back(x);
       }
     }
