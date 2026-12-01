@@ -134,7 +134,7 @@ The pilot selects "UAV Nav" (or OFFBOARD with `px4.interface: offboard`) and arm
 | `use_sim_time` | `false` | `true` in SITL (the sensor data is stamped with sim time) |
 | `auto_arm` | `false` | the controller selects its PX4 mode ("UAV Nav", or OFFBOARD), arms and takes off (SITL) |
 | `mapping` | `true` | also start `mapping.launch.py`: `drone_pose`, the sensor frames, the depth image to cloud conversion |
-| `gz_bridge` | `false` | bridge the Gazebo lidar cloud, depth image, camera info and `/clock` |
+| `gz_bridge` | `false` | bridge the Gazebo lidar cloud, depth image, camera info and `/clock` (`gz_sensor_bridge` of this package: `ros_gz_bridge`'s `parameter_bridge` aborted at shutdown in about half the runs, publishing after ROS had shut down; this one exits at once on SIGINT/SIGTERM) |
 | `depth_camera` | `true` | map and check the front depth camera's cloud too |
 | `depth_cloud_topic` | `/depth_camera/points` | where `mapping.launch.py` publishes it |
 | `rviz` | `false` | open `config/nav.rviz` |
@@ -419,7 +419,8 @@ config/nav.yaml               parameters of every server (commented)
 config/nav.rviz               RViz2 view: map, clouds, moving objects, route, path, trajectory, drone
 config/px4/uav_nav_params.txt PX4 parameters the stack relies on (SD card /etc/extras.txt)
 launch/bringup.launch.py      servers (+ lifecycle manager, mapping, RViz2)
-launch/mapping.launch.py      drone_pose, sensor frames (robot_state_publisher), depth image -> cloud, ros_gz_bridge
+launch/mapping.launch.py      drone_pose, sensor frames (robot_state_publisher), depth image -> cloud, gz_sensor_bridge
+src/gz_sensor_bridge.cpp      Gazebo -> ROS sensor bridge (ros_gz_bridge's, without the abort at shutdown)
 sim/models/x500_lidar_3d/     PX4 x500 + 16-channel 3D lidar + front depth camera: model.sdf (Gazebo)
                               and x500_lidar_3d.urdf.xacro (sensor frames)
 sim/worlds/                   obstacle_course, recovery_course, mixed_field
