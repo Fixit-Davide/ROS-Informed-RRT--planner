@@ -5,4 +5,11 @@
         velocity + acceleration setpoints, rate-limited yaw along the path.</description>
     </class>
   </library>
+  <library path="uav_controllers_mpc">
+    <class type="uav_controllers::MpcFollower" base_class_type="uav_nav_core::PathFollower">
+      <description>The jerk-limited reference smoothed in 3D by a point-mass MPC (CasADi,
+        qpOASES): feasible turns with lateral acceleration feed-forward, bounded speed, tilt and
+        jerk, within max_deviation of the path.</description>
+    </class>
+  </library>
 </class_libraries>

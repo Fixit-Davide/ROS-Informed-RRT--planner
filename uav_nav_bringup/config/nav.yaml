@@ -272,6 +272,8 @@ controller_server:
     # without stopping. Its limits can be changed in flight, e.g.
     #   ros2 param set /controller_server path_follower.max_speed 1.0
     path_follower:
+      # uav_controllers::MpcFollower: the same reference smoothed in 3D by a point-mass MPC
+      # (needs CasADi, see the uav_controllers README; its settings are under mpc: below).
       plugin: uav_controllers::JerkLimitedFollower
       max_speed: 1.5                  # [m/s]
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
@@ -292,6 +294,38 @@ controller_server:
       yaw_lookahead: 0.5              # [s] the yaw aims at the path direction this far ahead
       tracking_lag_soft: 1.0          # [m] reference slows down above this distance from the drone
       tracking_lag_max: 2.0           # [m] ... and waits for the drone at this distance
+      # MpcFollower only (read at configure): a point mass that tracks the reference above
+      # over horizon_steps * step seconds within max_deviation of it.
+      mpc:
+        horizon_steps: 20
+        step: 0.1                     # [s]
+        weight_position: 20.0
+        weight_velocity: 2.0
+        weight_accel: 0.2
+        weight_jerk: 0.02
+        terminal_weight: 5.0
+        max_deviation: 0.15           # [m] corner cut allowed: at most robot.planning_margin
+        max_tilt: 0.35                # [rad] of the thrust from vertical
+        max_jerk: 4.0                 # [m/s^3] per axis
+        # Thrust range used, as a share of the vehicle's most thrust (vehicle: below): the top
+        # keeps a reserve for attitude control, the bottom keeps the rotors fast enough to
+        # steer while descending. Hover is 0.63 on the x500.
+        max_thrust_ratio: 0.8
+        min_thrust_ratio: 0.4
+        # [s] time constant of the vehicle reaching the acceleration sent (PX4's attitude
+        # loop), fitted on SITL flights; 0: the vehicle is assumed to follow at once.
+        accel_lag: 0.17
+      # The vehicle, as in its Gazebo model (MulticopterMotorModel constants): sets the thrust
+      # the MPC may use and the rotor drag it sends PX4 as feed-forward (0.117 1/s here:
+      # 0.18 m/s^2 at 1.5 m/s). Values: PX4's x500 (Tools/simulation/gz/models/x500*) with
+      # sim/models/x500_lidar_3d's lidar and camera. On a real airframe: mass weighed,
+      # motor_constant from a thrust stand or the hover throttle, rotor drag from a flight.
+      vehicle:
+        mass: 2.1843                  # [kg] base 2.0, rotors 4 x 0.016, lidar 0.05, camera 0.07
+        rotors: 4
+        motor_constant: 8.54858e-06   # [N s^2] thrust of a rotor = motor_constant * omega^2
+        max_rotor_speed: 1000.0       # [rad/s]
+        rotor_drag_coefficient: 8.06428e-05  # drag [N] = this * omega * horizontal speed
     # A moving object predicted to reach the vehicle within horizon (braking does not help
     # then: it comes at the vehicle) lifts the commanded position over it, through free
     # space and below bounds.ceiling; back down once nothing has come for hold_time.

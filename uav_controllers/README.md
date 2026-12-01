@@ -1,16 +1,22 @@
 # uav_controllers
 
-The default path follower plugin of the [controller server](../uav_controller_server/README.md):
-a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
+The path follower plugins of the [controller server](../uav_controller_server/README.md): a
+jerk-limited reference with feed-forward (the default), and the same reference smoothed in 3D
+by a model predictive controller. Part of [uav_nav](../README.md).
 
 | Plugin | Interface | Parameters |
 |-|-|-|
 | `uav_controllers::JerkLimitedFollower` | `uav_nav_core::PathFollower` | `controller_server.path_follower.*` |
+| `uav_controllers::MpcFollower` (needs [CasADi](#mpc-follower)) | `uav_nav_core::PathFollower` | the above and `controller_server.path_follower.mpc.*` |
+
+Pick one with `controller_server.path_follower.plugin`.
 
 | Header | |
 |-|-|
 | `speed_profile.hpp` | speed limit along the path: corners, braking to the end |
 | `jerk_limited_follower.hpp` | the plugin: jerk-limited reference + feed-forward |
+| `point_mass_mpc.hpp` | point-mass MPC built with CasADi, solved by qpOASES |
+| `mpc_follower.hpp` | the plugin: the jerk-limited reference tracked by that MPC |
 
 ## How it flies a path
 
@@ -66,11 +72,145 @@ In SITL this turned a stop-and-go 10 m leg (speed oscillating between 0.6 and 0.
 16.6 s) into one acceleration, a 1.5 m/s cruise and one stop (10.5 s), with under 0.2 m of
 tracking error.
 
+## MPC follower
+
+`MpcFollower` keeps the jerk-limited follower's reference: the speed profile, the stop point,
+the heading and the lag guard all work as above, and so do the controller server's splicing
+and block checks. What PX4 receives changes. Each tick:
+
+1. The reference's motion over the next `mpc.horizon_steps` x `mpc.step` (20 x 0.1 s = 2 s)
+   is rolled out.
+2. A model predictive controller plans the motion of a point mass that tracks it, solved
+   as a quadratic program. The jerk is the input and drives the acceleration commanded; the
+   vehicle's acceleration follows it with PX4's lag (`mpc.accel_lag`, a first-order time
+   constant), and integrates into velocity and position. The limits:
+   - speed within `max_speed` (horizontal and vertical);
+   - the thrust the vehicle needs per unit mass, f = commanded acceleration + rotor drag
+     (`drag` x horizontal velocity) + gravity, tilted at most `mpc.max_tilt` (0.35 rad)
+     from vertical, its size within `mpc.max_thrust_ratio` (0.8) of the most the rotors give
+     and its vertical part above `mpc.min_thrust_ratio` (0.4) of it;
+   - jerk within `mpc.max_jerk` (4 m/s^3) per axis;
+   - the position within `mpc.max_deviation` (0.15 m, the planner's `planning_margin`) of
+     the reference.
+   The state limits are soft (heavily penalised slacks), so the problem always has a
+   solution. Norms are polygons: 16 sides for the horizontal speed (at most 2 % over the
+   limit), 8 for the tilt cone and the deviation (at most 8 %), 17 planes over the tilt cone
+   for the thrust (a few %).
+3. The first jerk is applied for the tick. PX4 gets the position and velocity the vehicle
+   will have, the acceleration to command now (ahead of the motion by the lag) plus the rotor
+   drag at that velocity, and the reference's yaw.
+
+**The vehicle's numbers** (`vehicle.*`) are those of its Gazebo model: mass, number of
+rotors, `motor_constant` (rotor thrust = k omega^2), `max_rotor_speed` and
+`rotor_drag_coefficient` (drag = c_d omega v, per rotor). For the simulated x500 with our
+lidar and camera:
+
+| | value | from |
+|-|-|-|
+| mass | 2.184 kg | x500_base 2.0 + 4 rotors x 0.016 + lidar 0.05 + camera 0.07 |
+| most thrust | 34.2 N | 4 x 8.549e-6 x 1000^2 |
+| hover | 0.63 of it, 792 rad/s | sqrt(m g / 4k) |
+| thrust range used | 6.3-12.5 m/s^2 | 0.4-0.8: 3.5 m/s^2 down, 2.7 up at most |
+| rotor drag | 0.117 1/s | 4 c_d omega_hover / m: 0.18 m/s^2 at 1.5 m/s |
+
+The limits are then the motors': a climb leaves less thrust to tilt with, and descending
+leaves more tilt room than a fixed horizontal limit would. The drag feed-forward is what
+PX4's velocity integrator otherwise has to build up at every change of speed (and its gain
+is low in SITL, 0.1, to stop overshoot). On another airframe, set its own values: mass
+weighed, `motor_constant` from a thrust stand (or from the hover throttle), the drag from a
+flight at constant speed.
+
+**What it adds:** the jerk-limited reference changes direction at a waypoint from one tick
+to the next, with only the acceleration along the path as feed-forward. The MPC sees the
+corner coming, starts turning before it within `max_deviation`, and sends the acceleration
+toward the inside of the turn as feed-forward. On a 90 deg corner (unit test, 20 Hz): the
+velocity sent changes by at most 0.05 m/s per tick instead of 0.41, with 0.27 m/s^2 of
+lateral acceleration, a corner cut of 0.03 m, and the same arrival time. PX4 still closes
+every loop (position, velocity, attitude): this is the stage before an MPC that commands
+attitude and thrust itself.
+
+**In SITL** (walls world, goals (0, -8), (10, -4), (0, 0) at 2 m, 2 tours per follower, the
+new SITL velocity gains):
+
+| | MpcFollower | JerkLimitedFollower |
+|-|-|-|
+| top speed per leg (cruise 1.5 m/s) | 1.54-1.65 m/s | 1.61-1.78 m/s |
+| closest pass of the drone to a wall | 0.78-1.03 m | 0.65-0.92 m |
+| tour time | 65.8, 66.5 s | 72.7 (one leg replanned), 66.7 s |
+| solver failures | 0 | - |
+
+The overshoot on leaving a corner (1.77-1.78 m/s with the jerk-limited reference) is mostly
+gone, and the drone keeps more room from the walls in the corners. Two tours each: the
+spread between runs is of the same order as some of these differences.
+
+**PX4's lag** (`mpc.accel_lag`, 0.17 s in `nav.yaml`) was fitted on two SITL tours of the
+MPC before this model: the acceleration the drone had (its odometry velocity,
+differentiated) against the acceleration it was sent. A first-order lag of 0.15-0.18 s fits
+best (rms error 0.34-0.39 m/s^2, against 0.41-0.49 with no lag). A dead time of 0.17-0.20 s
+plus a 0.01-0.06 s lag fits better still (0.30-0.35), which a first-order lag only
+approximates.
+
+**Thrust, drag and lag in SITL** (same tours as above, with the SITL velocity gains). The
+MPC before this model, the model without the lag, and the full model:
+
+| | before | thrust + drag, lag 0 | thrust + drag + lag 0.17 s |
+|-|-|-|-|
+| top speed per tour (cruise 1.5 m/s) | 1.77, 1.80 | 2.02, 1.68 | 1.55, 1.60, 1.60 |
+| drone to the position sent, rms | 0.085, 0.100 m | 0.132, 0.061 m | 0.044, 0.064, 0.044 m |
+| drone to the velocity sent, rms | 0.17, 0.19 m/s | 0.29, 0.13 m/s | 0.08, 0.11, 0.06 m/s |
+| closest pass to a wall | 0.67, 0.89 m | 0.67, 0.70 m | 0.65, 0.68, 0.73 m |
+| tour time | 65.8, 66.3 s | 67.7, 67.5 s | 96.3 (a leg replanned 6 times), 66.5, 66.4 s |
+| solver | one tour on the fallback (the bug fixed since) | no failure | 2 restarts, 1 tick fell back |
+
+With the lag modelled, the drone stays within 0.1 m/s of the 1.5 m/s cruise and follows
+the setpoint about twice as closely, in the same tour time. The thrust limits and the
+drag feed-forward alone do not do that. The closest passes are about the same; the
+planner sets them. With 2-3 tours per column the spread between tours is large: the
+earlier MPC tours in the table above peaked at 1.54-1.65 m/s, these at 1.77-1.80.
+
+**If the solver fails,** a new qpOASES instance solves the tick again from cold (qpOASES
+otherwise refuses every later problem after one failure: it hot-starts from the last one it
+solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
+it, and a warning counts the failures. On 60 random spliced paths (3563 solves, unit test)
+qpOASES failed twice (a degenerate active set) and one tick fell back; a cold solve takes up
+to ~30 ms. A new path that does not continue the current motion
+(more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
+
+**Cost:** about 1 ms per solve on a desktop CPU (63 variables, 1080 constraints, qpOASES
+hot-started), at most ~15 ms for the first one. CPU only.
+
+The `mpc.*` parameters are read at configure; the shared limits (`max_speed` and the rest)
+can still be changed at runtime. The QP's matrices do not depend on the state or the
+reference, so CasADi builds them once at configure.
+
+### Installing CasADi
+
+CasADi has no Ubuntu package for its C++ library: build it from source, with its bundled
+qpOASES (it needs LAPACK: `liblapack-dev`).
+
+```bash
+mkdir -p ~/casadi_src && cd ~/casadi_src
+wget https://github.com/casadi/casadi/releases/download/3.8.2/casadi-3.8.2.tar.gz
+tar xzf casadi-3.8.2.tar.gz && cd casadi-3.8.2 && mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/casadi_install \
+  -DWITH_PYTHON=OFF -DWITH_EXAMPLES=OFF -DWITH_LAPACK=ON -DWITH_QPOASES=ON \
+  -DWITH_NO_QPOASES_BANNER=ON -DWITH_SUNDIALS=OFF -DWITH_BUILD_SUNDIALS=OFF -DWITH_IPOPT=OFF
+make -j$(nproc) && make install
+```
+
+`uav_controllers` looks for it in `$CASADI_ROOT` and `~/casadi_install` and links it with
+an rpath (no `LD_LIBRARY_PATH` needed). Without CasADi the package still builds, without
+`MpcFollower`, and says so at configure.
+
 ## Tests
 
 The speed profile (corner speeds, a corner cut into small bends) and the follower with its
 runtime limits, turning toward a path behind it before moving, and facing the way through a
-corner:
+corner. With CasADi, also the MPC alone (the lag model against a fine integration, the
+speed, tilt and thrust limits on a climb and a descent, a vehicle that lags, a sharp corner,
+solve time), the x500's numbers from its Gazebo model, and the MPC follower against the
+jerk-limited one (straight leg, corner, drag feed-forward, the lead of the acceleration sent
+with a lag, stop point, spliced path), and solving on after the QP solver fails:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose

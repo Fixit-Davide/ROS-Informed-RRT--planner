@@ -7,6 +7,8 @@
     Controller server plugins: path followers that move the reference along the path and turn
     it into PX4 setpoints. JerkLimitedFollower: speed profile with corner speeds, jerk-limited
     acceleration, velocity and acceleration feed-forward; limits can be changed at runtime.
+    MpcFollower: that reference tracked by a point-mass MPC (CasADi + qpOASES, built only
+    when CasADi is found; it has no rosdep key, see the README).
   </description>
   <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
   <license>TODO</license>
