@@ -244,6 +244,12 @@ controller_server:
       max_jerk: 2.0                   # [m/s^3] smooths the start and end of accelerations
       corner_deviation: 0.15          # [m] corners slow enough to stay within this of the corner
                                       # point (PX4 overshoots: 0.6 m/s at 90 deg); 0: off
+      # PX4's MPC_XY_P (0.95): PX4 flies at the velocity sent plus this times the distance to
+      # the position sent, so a drone that fell behind while accelerating catches up above
+      # max_speed. Set, the velocity sent is lowered to keep that within max_speed; the drone
+      # then trails the reference by ~0.27 m along the path. In SITL it took the top speed
+      # from 1.71 to 1.66 m/s only, so 0: off.
+      px4_position_gain: 0.0
       max_yaw_rate: 1.0               # [rad/s] yaw follows the path direction
       heading_tolerance: 0.35         # [rad] full speed with the nose within this of the path
                                       # direction, a stop at twice it: the drone turns toward

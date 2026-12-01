@@ -39,6 +39,11 @@ struct FollowerParams
   double yaw_lookahead{0.5};  // [s] the yaw aims at the path direction this far ahead
   double lag_soft{1.0};      // [m] the reference slows down above this distance from the vehicle
   double lag_max{2.0};       // [m] ... and waits for it at this distance
+  // PX4's position gain (MPC_XY_P): PX4 flies at the velocity sent plus this times the
+  // distance to the position sent. A vehicle that fell behind while accelerating would catch
+  // up above max_speed; the velocity sent can be lowered so that the sum stays within it.
+  // 0: off (the default: it helped little in SITL, see the README).
+  double px4_position_gain{0.0};
 };
 
 // Empty string if p is usable, otherwise what is wrong with it.

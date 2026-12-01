@@ -133,6 +133,34 @@ TEST_F(Follower, WaitsForAVehicleThatLagsBehind)
   EXPECT_LT(ref.s, 5.5);
 }
 
+TEST_F(Follower, VelocitySentLeavesRoomForPx4ToCatchUpWithinMaxSpeed)
+{
+  follower_->setPath(straight(20.0));
+  EXPECT_DOUBLE_EQ(node_->get_parameter("path_follower.px4_position_gain").as_double(), 0.0);
+  EXPECT_FALSE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.px4_position_gain", -1.0)).successful);
+  ASSERT_TRUE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.px4_position_gain", 0.95)).successful);
+  Reference ref;
+  ref.s = 5.0;
+  ref.v = 2.0;  // max_speed
+  // On the reference (where it is after this tick's 0.1 m): its own velocity.
+  auto sp = follower_->update(ref, 20.0, Vector3d(ref.s + 0.1, 0.0, 2.0), 0.05);
+  EXPECT_NEAR(sp.velocity.x(), ref.v, 1e-9);
+  // 0.4 m behind: PX4 adds 0.95 * 0.4 m/s, so 0.38 m/s less is sent.
+  sp = follower_->update(ref, 20.0, Vector3d(ref.s + 0.1 - 0.4, 0.0, 2.0), 0.05);
+  EXPECT_NEAR(sp.velocity.x(), 2.0 - 0.95 * 0.4, 1e-9);
+  EXPECT_NEAR(sp.position.x(), ref.s, 1e-9);
+  // Off the side only: nothing changes along the path.
+  sp = follower_->update(ref, 20.0, Vector3d(ref.s + 0.1, 0.5, 2.0), 0.05);
+  EXPECT_NEAR(sp.velocity.x(), ref.v, 1e-9);
+  // Off: the reference's own velocity.
+  ASSERT_TRUE(
+    node_->set_parameter(rclcpp::Parameter("path_follower.px4_position_gain", 0.0)).successful);
+  sp = follower_->update(ref, 20.0, Vector3d(ref.s + 0.1 - 0.4, 0.0, 2.0), 0.05);
+  EXPECT_NEAR(sp.velocity.x(), ref.v, 1e-9);
+}
+
 double headingError(const ArcLengthPath & path, const Reference & ref)
 {
   const Vector3d t = path.tangent(ref.s);
