@@ -82,8 +82,10 @@ and block checks. What PX4 receives changes. Each tick:
    is rolled out.
 2. A model predictive controller plans the motion of a point mass that tracks it, solved
    as a quadratic program. The jerk is the input and drives the acceleration commanded; the
-   vehicle's acceleration follows it with PX4's lag (`mpc.accel_lag`, a first-order time
-   constant), and integrates into velocity and position. The limits:
+   vehicle's acceleration follows it after PX4's dead time (`mpc.dead_time`) with a
+   first-order lag (`mpc.accel_lag`), and integrates into velocity and position. The plan
+   starts `dead_time` ahead: where the vehicle will be once the accelerations already sent
+   have reached it. The limits:
    - speed within `max_speed` (horizontal and vertical);
    - the thrust the vehicle needs per unit mass, f = commanded acceleration + rotor drag
      (`drag` x horizontal velocity) + gravity, tilted at most `mpc.max_tilt` (0.35 rad)
@@ -97,8 +99,10 @@ and block checks. What PX4 receives changes. Each tick:
    limit), 8 for the tilt cone and the deviation (at most 8 %), 17 planes over the tilt cone
    for the thrust (a few %).
 3. The first jerk is applied for the tick. PX4 gets the position and velocity the vehicle
-   will have, the acceleration to command now (ahead of the motion by the lag) plus the rotor
-   drag at that velocity, and the reference's yaw.
+   will have at the end of the tick (from the plan as it was `dead_time` ago: the motion
+   already committed to), the acceleration the plan has `dead_time` ahead (to command now,
+   so that it arrives then; also ahead of the motion by the lag) plus the rotor drag at that
+   velocity, and the reference's yaw.
 
 **The vehicle's numbers** (`vehicle.*`) are those of its Gazebo model: mass, number of
 rotors, `motor_constant` (rotor thrust = k omega^2), `max_rotor_speed` and
@@ -143,12 +147,13 @@ The overshoot on leaving a corner (1.77-1.78 m/s with the jerk-limited reference
 gone, and the drone keeps more room from the walls in the corners. Two tours each: the
 spread between runs is of the same order as some of these differences.
 
-**PX4's lag** (`mpc.accel_lag`, 0.17 s in `nav.yaml`) was fitted on two SITL tours of the
-MPC before this model: the acceleration the drone had (its odometry velocity,
-differentiated) against the acceleration it was sent. A first-order lag of 0.15-0.18 s fits
-best (rms error 0.34-0.39 m/s^2, against 0.41-0.49 with no lag). A dead time of 0.17-0.20 s
-plus a 0.01-0.06 s lag fits better still (0.30-0.35), which a first-order lag only
-approximates.
+**PX4's delay** (`mpc.dead_time` 0.2 s and `mpc.accel_lag` 0.05 s in `nav.yaml`) was
+fitted on SITL tours: the acceleration the drone had (its odometry velocity,
+differentiated) against the acceleration it was sent, less the drag feed-forward. On five
+tours a dead time of 0.17-0.26 s followed by a lag of 0.01-0.07 s fits best (rms error
+0.07-0.17 m/s^2 on the three tours flown with the lag model below, 0.30-0.35 on the two
+before it). A first-order lag alone (0.15-0.18 s) fits worse (0.34-0.39 on those two, 0.41-0.49
+with no lag): it was the model of the table below, `accel_lag` 0.17 s with no dead time.
 
 **Thrust, drag and lag in SITL** (same tours as above, with the SITL velocity gains). The
 MPC before this model, the model without the lag, and the full model:
@@ -168,6 +173,42 @@ drag feed-forward alone do not do that. The closest passes are about the same; t
 planner sets them. With 2-3 tours per column the spread between tours is large: the
 earlier MPC tours in the table above peaked at 1.54-1.65 m/s, these at 1.77-1.80.
 
+**Dead time in SITL:** the walls tour, the lag alone (`accel_lag` 0.17 s, no dead time)
+against the dead time model (`dead_time` 0.2 s, `accel_lag` 0.05 s), three tours each,
+flown alternately in one session:
+
+| | lag 0.17 s | dead time 0.2 s + lag 0.05 s |
+|-|-|-|
+| top speed per tour (cruise 1.5 m/s) | 1.68, 1.57, 1.61 | 1.54, 1.54, 1.55 |
+| drone to the position sent, rms | 0.097, 0.074, 0.058 m | 0.044, 0.047, 0.052 m |
+| ... median, 90th percentile | 0.032-0.040, 0.078-0.091 m | 0.029-0.030, 0.061-0.063 m |
+| drone to the velocity sent, rms | 0.19, 0.13, 0.10 m/s | 0.06, 0.08, 0.11 m/s |
+| closest pass to a wall | 0.64, 0.64, 0.69 m | 0.71, 0.73, 0.75 m |
+| tour time | 72.2, 67.9, 68.5 s | 67.0, 71.7, 73.9 s |
+
+Every dead time tour tracks closer than every lag tour, and stays within 0.05 m/s of the
+cruise speed; the tour times overlap (replans after blocks vary from tour to tour). The
+largest errors in both are after the planner moves the stop point close (a block just
+ahead): the reference stops within a tick, the drone cannot.
+**In `mixed_field`** (`nav.yaml` with the dead time; the flyer scenario: a ball swinging
+across the way at 1.2 m, and the sliding door at phase 40 s, from the SITL tools):
+
+| | MpcFollower | JerkLimitedFollower |
+|-|-|-|
+| flyer: reached the goal | 5 of 5 | 5 of 5 |
+| flyer: leg time | 36.5, 73.2, 63.2, 58.0, 48.5 s | 47.9, 34.3, 36.4, 96.7, 71.2 s |
+| flyer: closest pass to the ball | 1.53, 0.48, 0.66, 1.46, 1.21 m | 0.99, 0.71, 1.43, 0.08, 0.17 m |
+| flyer: top speed of the drone | 2.51 (see below), 1.55, 1.57, 1.55, 1.57 m/s | 1.76, 1.81 m/s (two recorded) |
+| door: reached the goal, entries into the door | 2 of 2, none | 1 of 1, none |
+| drone to the position sent, median | 0.028-0.041 m | 0.059-0.067 m |
+| solver | 1 run: 4 restarts, 1 tick fell back (48 ms) | - |
+
+How long a flyer leg takes and how close the ball comes depend on where it is when the
+drone gets there (5-16 replans per leg, either follower); none of the ten aborted. The
+2.51 m/s was the plan started inside a hard brake (above), on the first run (the first two
+flyer runs and the first door run were flown before that fix, the others after it); every
+other run stayed within 1.62 m/s.
+
 **If the solver fails,** a new qpOASES instance solves the tick again from cold (qpOASES
 otherwise refuses every later problem after one failure: it hot-starts from the last one it
 solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
@@ -175,6 +216,11 @@ it, and a warning counts the failures. On 60 random spliced paths (3563 solves, 
 qpOASES failed twice (a degenerate active set) and one tick fell back; a cold solve takes up
 to ~30 ms. A new path that does not continue the current motion
 (more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
+A plan that starts from the reference takes its acceleration only within what the MPC can
+take back under `max_jerk` (along the path within [-2, 1] x `max_accel`, braking within
+sqrt(2 `max_jerk` v)): the reference can stop within a tick when the stop point jumps
+close, and a plan started inside that brake (`dead_time` ahead) flew 2 m/s backwards once
+in SITL.
 
 **Cost:** about 1 ms per solve on a desktop CPU (63 variables, 1080 constraints, qpOASES
 hot-started), at most ~15 ms for the first one. CPU only.
@@ -210,7 +256,10 @@ corner. With CasADi, also the MPC alone (the lag model against a fine integratio
 speed, tilt and thrust limits on a climb and a descent, a vehicle that lags, a sharp corner,
 solve time), the x500's numbers from its Gazebo model, and the MPC follower against the
 jerk-limited one (straight leg, corner, drag feed-forward, the lead of the acceleration sent
-with a lag, stop point, spliced path), and solving on after the QP solver fails:
+with a lag, stop point, spliced path), with a dead time (the acceleration sent leads the
+motion by it; a vehicle with PX4-like gains, 0.2 s dead time and 0.05 s lag tracked
+closer than with the lag model; a spliced path; a hard brake just ahead; a new path after
+a hover), and solving on after the QP solver fails, with and without a dead time:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose
