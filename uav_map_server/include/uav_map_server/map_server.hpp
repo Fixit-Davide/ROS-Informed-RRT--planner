@@ -28,6 +28,7 @@
 #include <tf2_ros/transform_listener.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "uav_map_server/no_return.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
 #include "uav_nav_msgs/msg/dynamic_obstacle_array.hpp"
 #include "uav_nav_core/voxel_map.hpp"
@@ -54,7 +55,8 @@ protected:
   CallbackReturn on_shutdown(const rclcpp_lifecycle::State & state) override;
 
 private:
-  void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg);
+  // lidar: the cloud of topics.cloud, whose rays without a return clear space (no_return.*).
+  void cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg, bool lidar);
   // New snapshot of the map. When it changed (or `force`): voxel_map topic; when it changed:
   // the changes on the updates topic; the RViz markers, throttled.
   void publishMap(const rclcpp::Time & stamp, bool force = false);
@@ -99,7 +101,9 @@ private:
   std::recursive_mutex map_mutex_;
   std::unique_ptr<uav_nav_core::OccupancyMap> map_;
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> last_snapshot_;
-  std::vector<Eigen::Vector3d> cloud_points_;
+  std::vector<Eigen::Vector3d> cloud_points_, free_ends_;
+  double no_return_range_{0.0}, no_return_max_error_{0.035};
+  LidarGeometry lidar_geometry_;
   std::optional<Eigen::Vector3d> last_origin_;  // sensor position of the last scan
 
   rclcpp::Publisher<uav_nav_core::VoxelMap>::SharedPtr map_pub_;
@@ -134,6 +138,7 @@ private:
   size_t scans_since_log_{0}, scans_total_{0};
   // Diagnostics, since the last /diagnostics update: scans received / inserted, time spent.
   size_t diag_received_{0}, diag_inserted_{0};
+  size_t diag_no_return_rays_{0}, diag_no_return_rejected_{0};
   double diag_insert_ms_{0.0}, diag_publish_ms_{0.0};
   size_t forgotten_total_{0}, cleared_total_{0}, obstacle_msgs_{0};
   std::optional<rclcpp::Time> last_scan_time_, last_diag_time_;

@@ -23,7 +23,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(uav_nav_core REQUIRED)
 
-add_library(${PROJECT_NAME} SHARED src/map_server.cpp)
+add_library(${PROJECT_NAME} SHARED src/map_server.cpp src/no_return.cpp)
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include/${PROJECT_NAME}>
@@ -53,5 +53,11 @@ install(TARGETS ${PROJECT_NAME}
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_no_return test/test_no_return.cpp)
+  target_link_libraries(test_no_return ${PROJECT_NAME})
+endif()
 
 ament_package()

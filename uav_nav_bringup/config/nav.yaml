@@ -72,6 +72,18 @@ map_server:
     # before (not the flicker of a wall face); the column stops beside an occupied voxel.
     unsee_below_new: 2.0
     unsee_max_range: 5.0
+    # Lidar rays that returned nothing (nothing within the lidar's range) clear and see space
+    # up to no_return.range [m] (0: off). Without it, open space ahead is never "seen" and the
+    # controller's seen-space cap slows the drone there. Needs the organized cloud (one row
+    # per channel, REP 117 +inf for no return, as Gazebo's gpu_lidar writes it) and the
+    # lidar's field of view [rad]: row 0 = vertical_fov min, column 0 = horizontal_fov min.
+    # Every scan's returns are checked against that geometry (max_error [rad]); on a mismatch
+    # nothing is cleared. On real hardware, glass and black surfaces can return nothing too.
+    no_return:
+      range: 10.0
+      horizontal_fov: [-3.14159, 3.14159]   # sim/models/x500_lidar_3d/model.sdf
+      vertical_fov: [-0.2618, 0.2618]
+      max_error: 0.035
     republish_period: 1.0             # [s] republish the map when it did not change
     updates:
       keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)

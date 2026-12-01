@@ -30,6 +30,19 @@ probabilistic occupancy map built with [Bonxai](https://github.com/facontidavide
   mapped, so the ground is not an obstacle. Their rays still clear the free space up to
   where they leave that band (`clear_to_band`, on): looking down towards the ground marks
   the space below the vehicle free, which is what erases a person who stood there and left.
+- **Rays without a return:** a lidar ray into open space (nothing within the lidar's 30 m)
+  has no point to cast to, so it used to clear nothing, and flying at 2 m in open space
+  little ahead was ever "seen". The map server now recovers those rays from the organized
+  lidar cloud (`no_return.*`, lidar topic only): every ray keeps its place, row = channel and
+  column = firing, and REP 117 writes +inf for "nothing within range" and −inf for
+  "something closer than the minimum range". Gazebo multiplies that range by the ray's
+  direction, so the signs of x, y, z tell the two apart; only "too far" rays clear, up to
+  `no_return.range` (10 m), and mark that space seen. Directions come from the row, the
+  column and the lidar's field of view (`horizontal_fov`, `vertical_fov`, from the model's
+  SDF); every scan compares its returns with them and clears nothing when they are more
+  than `max_error` (2°) off (warning, and a count on `/diagnostics`). NaN points and
+  unorganized clouds clear nothing. On real hardware glass and black surfaces can return
+  nothing too: lower `no_return.range` or set it to 0 there.
 - **Seen space:** every voxel a ray has reached exists in the Bonxai grid, free or not. The
   snapshots carry that as a second chunk layer, so a behaviour can ask whether a box is free
   *and seen* (`CollisionWorld::isKnownFree`); the climb recovery uses it. Unseen space is
@@ -169,7 +182,8 @@ which octomap_server can no longer keep up with a 10 Hz lidar.
 
 `map_server: map` on `/diagnostics` turns WARN when no scan was inserted for `scan_timeout`
 (1 s), ERROR when every scan is dropped for want of a transform. It also reports the scan
-rate, dropped scans, voxels, seen chunks, memory, insert and publish time, voxels forgotten
+rate, dropped scans, rays without a return cleared per scan, scans whose lidar geometry did
+not match, voxels, seen chunks, memory, insert and publish time, voxels forgotten
 and cleared under moving objects, voxels made unseen under new obstacles, and the
 intra-process subscribers.
 
@@ -181,3 +195,12 @@ intra-process subscribers.
 - **Lifecycle publishers and type adapters:** `rclcpp_lifecycle::LifecyclePublisher` has no
   type-adapted `publish(unique_ptr)`, so the map server publishes `voxel_map` with a plain
   rclcpp publisher and only while active.
+
+## Tests
+
+Recovering the rays without a return from an organized cloud (Gazebo's encoding, wrong field
+of view, unorganized cloud):
+
+```bash
+colcon test --packages-select uav_map_server && colcon test-result --verbose
+```
