@@ -312,9 +312,11 @@ controller_server:
         # steer while descending. Hover is 0.63 on the x500.
         max_thrust_ratio: 0.8
         min_thrust_ratio: 0.4
-        # [s] time constant of the vehicle reaching the acceleration sent (PX4's attitude
-        # loop), fitted on SITL flights; 0: the vehicle is assumed to follow at once.
-        accel_lag: 0.17
+        # PX4 reaching the acceleration sent (its attitude loop): after dead_time [s], then
+        # with a first-order lag of time constant accel_lag [s]. Fitted on SITL flights (the
+        # vehicle's acceleration against the one sent); 0, 0: the vehicle follows at once.
+        dead_time: 0.2
+        accel_lag: 0.05
       # The vehicle, as in its Gazebo model (MulticopterMotorModel constants): sets the thrust
       # the MPC may use and the rotor drag it sends PX4 as feed-forward (0.117 1/s here:
       # 0.18 m/s^2 at 1.5 m/s). Values: PX4's x500 (Tools/simulation/gz/models/x500*) with
