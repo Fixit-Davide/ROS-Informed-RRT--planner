@@ -78,9 +78,18 @@ struct PointMassMpc::Impl
 {
   casadi::Function data;    // (x0, ref, bounds) -> (gradient at z = 0, upper bounds of A z)
   casadi::Function solver;  // qpOASES
+  casadi::Dict opts;
+  std::string plugin;
   DM h, a;
   int nz{0}, ng{0};
   std::vector<double> warm;
+
+  // A new solver, without memory of past problems.
+  casadi::Function makeSolver() const
+  {
+    return casadi::conic(
+      "point_mass_mpc", plugin, {{"h", h.sparsity()}, {"a", a.sparsity()}}, opts);
+  }
 };
 
 PointMassMpc::PointMassMpc(const MpcParams & params)
@@ -151,8 +160,9 @@ PointMassMpc::PointMassMpc(const MpcParams & params)
     opts["print_header"] = false;
     opts["print_info"] = false;
   }
-  impl_->solver = casadi::conic(
-    "point_mass_mpc", params_.solver, {{"h", impl_->h.sparsity()}, {"a", impl_->a.sparsity()}}, opts);
+  impl_->opts = opts;
+  impl_->plugin = params_.solver;
+  impl_->solver = impl_->makeSolver();
   impl_->warm.assign(nz, 0.0);
 }
 
@@ -196,14 +206,25 @@ bool PointMassMpc::solve(
       {"h", impl_->h}, {"g", d[0]}, {"a", impl_->a},
       {"lba", DM(std::vector<double>(impl_->ng, -casadi::inf))}, {"uba", d[1]},
       {"lbx", DM(lbx)}, {"ubx", DM(ubx)}, {"x0", DM(impl_->warm)}};
-    const auto res = impl_->solver(arg);
-    ok = impl_->solver.stats().at("success").as_bool();
-    if (ok) {
-      const std::vector<double> sol = res.at("x").nonzeros();
-      for (double v : sol) {
-        if (!std::isfinite(v)) {ok = false;}
-      }
-      if (ok) {impl_->warm = sol;}
+    auto attempt = [&]() {
+        const auto res = impl_->solver(arg);
+        if (!impl_->solver.stats().at("success").as_bool()) {return false;}
+        const std::vector<double> sol = res.at("x").nonzeros();
+        for (double v : sol) {
+          if (!std::isfinite(v)) {return false;}
+        }
+        impl_->warm = sol;
+        return true;
+      };
+    ok = attempt();
+    if (!ok) {
+      // qpOASES hot-starts from the last problem it solved; after a failure (a degenerate
+      // active set: "abnormal termination due to TQ factorisation") it refuses every later
+      // problem. A new solver, started cold, solves this one.
+      ++restarts_;
+      impl_->solver = impl_->makeSolver();
+      arg["x0"] = DM(std::vector<double>(impl_->nz, 0.0));
+      ok = attempt();
     }
   } catch (const std::exception &) {
     ok = false;

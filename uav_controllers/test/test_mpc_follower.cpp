@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <memory>
+#include <random>
 #include <vector>
 
 #include <pluginlib/class_loader.hpp>
@@ -146,6 +147,41 @@ TEST_F(MpcFollowerTest, TurnsACornerSmoothlyWithinTheDeviation)
   EXPECT_EQ(mpc().fallbacks(), 0u);
   // Same pace: it follows the jerk-limited reference.
   EXPECT_NEAR(m.ticks, j.ticks, 20);
+}
+
+TEST(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
+{
+  // 60 random paths spliced one after the other (climbs, stops short, uneven ticks): the
+  // QP solver fails now and then (qpOASES, a degenerate active set). It used to refuse every
+  // problem after its first failure; it is now restarted, and at most a few ticks fall back.
+  uav_controllers::MpcFollower f(uav_controllers::FollowerParams{}, uav_controllers::MpcParams{});
+  std::mt19937 rng(1);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  Vector3d vehicle(0.0, 0.0, 2.0);
+  Reference ref;
+  for (int seg = 0; seg < 60; ++seg) {
+    std::vector<Vector3d> pts{vehicle};
+    Vector3d p = vehicle;
+    for (int i = 0; i < 9; ++i) {
+      p += Vector3d(1.5 * u(rng), 1.5 * u(rng), 0.6 * u(rng));
+      pts.push_back(p);
+    }
+    const auto path = polyline(pts);
+    f.setPath(path);
+    ref.s = 0.0;
+    const double stop = u(rng) > 0.0 ? path->length() : (0.5 + 0.5 * u(rng)) * 3.0;
+    const int ticks = 20 + static_cast<int>(40 * (1.0 + u(rng)));
+    for (int t = 0; t < ticks; ++t) {
+      double dt = 0.05 + 0.02 * u(rng);
+      if (u(rng) > 0.97) {dt = 0.15;}
+      vehicle = f.update(ref, std::min(stop, path->length()), vehicle, dt).position;
+    }
+  }
+  std::printf("%zu solves, %zu solver restarts, %zu fallbacks, worst %.1f ms\n", f.solves(),
+    f.restarts(), f.fallbacks(), f.maxSolveSeconds() * 1e3);
+  EXPECT_GT(f.solves(), 3000u);
+  EXPECT_LE(f.fallbacks(), 5u);
+  EXPECT_LT(f.maxSolveSeconds(), 0.05);  // within a 20 Hz tick, restarts included
 }
 
 TEST_F(MpcFollowerTest, StopsAtTheStopPoint)

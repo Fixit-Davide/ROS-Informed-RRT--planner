@@ -58,6 +58,7 @@ public:
   // Statistics since configure.
   size_t solves() const {return solves_;}
   size_t fallbacks() const {return fallbacks_;}
+  size_t restarts() const {return restarts_;}
   double maxSolveSeconds() const {return max_solve_s_;}
   // The last plan (horizon_steps states), empty after a fallback.
   const std::vector<PointState> & predicted() const {return predicted_;}
@@ -75,7 +76,7 @@ private:
   std::optional<PointState> state_;  // the trajectory sent to PX4, where it is now
   bool check_continuity_{false};
   std::vector<PointState> predicted_;
-  size_t solves_{0}, fallbacks_{0};
+  size_t solves_{0}, fallbacks_{0}, restarts_{0};
   double max_solve_s_{0.0};
 };
 

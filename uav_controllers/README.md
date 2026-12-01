@@ -117,8 +117,12 @@ The overshoot on leaving a corner (1.77-1.78 m/s with the jerk-limited reference
 gone, and the drone keeps more room from the walls in the corners. Two tours each: the
 spread between runs is of the same order as some of these differences.
 
-**If the solver fails,** that tick sends the jerk-limited setpoint, the MPC restarts from it,
-and a warning counts the failures. A new path that does not continue the current motion
+**If the solver fails,** a new qpOASES instance solves the tick again from cold (qpOASES
+otherwise refuses every later problem after one failure: it hot-starts from the last one it
+solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
+it, and a warning counts the failures. On 60 random spliced paths (3563 solves, unit test)
+qpOASES failed twice (a degenerate active set) and one tick fell back; a cold solve takes up
+to ~15 ms. A new path that does not continue the current motion
 (more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
 
 **Cost:** about 0.6 ms per solve on a desktop CPU (63 variables, 760 constraints, qpOASES
@@ -152,7 +156,8 @@ an rpath (no `LD_LIBRARY_PATH` needed). Without CasADi the package still builds,
 The speed profile (corner speeds, a corner cut into small bends) and the follower with its
 runtime limits, turning toward a path behind it before moving, and facing the way through a
 corner. With CasADi, also the MPC alone (limits, a sharp corner, solve time) and the MPC
-follower against the jerk-limited one (straight leg, corner, stop point, spliced path):
+follower against the jerk-limited one (straight leg, corner, stop point, spliced path), and
+solving on after the QP solver fails:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose

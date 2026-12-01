@@ -88,12 +88,15 @@ public:
     Eigen::Vector3d & jerk, std::vector<PointState> * predicted = nullptr);
 
   double lastSolveSeconds() const {return last_solve_s_;}
+  // Solves the solver failed and a new one, started cold, was asked.
+  size_t restarts() const {return restarts_;}
 
 private:
   struct Impl;
   MpcParams params_;
   std::unique_ptr<Impl> impl_;
   double last_solve_s_{0.0};
+  size_t restarts_{0};
 };
 
 }  // namespace uav_controllers

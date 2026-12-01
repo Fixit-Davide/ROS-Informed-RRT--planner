@@ -66,7 +66,7 @@ void MpcFollower::configure(
   const auto err = validate(p);
   if (!err.empty()) {throw std::invalid_argument(name + ".mpc: " + err);}
   mpc_ = std::make_unique<PointMassMpc>(p);
-  solves_ = fallbacks_ = 0;
+  solves_ = fallbacks_ = restarts_ = 0;
   max_solve_s_ = 0.0;
   RCLCPP_INFO(
     logger_, "MPC follower: %d steps of %.2f s, within %.2f m of the reference, tilt %.2f rad, "
@@ -157,6 +157,12 @@ uav_nav_core::Setpoint MpcFollower::update(
   ++solves_;
   const bool ok = mpc_->solve(*state_, reference, b, jerk, &predicted_);
   max_solve_s_ = std::max(max_solve_s_, mpc_->lastSolveSeconds());
+  if (mpc_->restarts() != restarts_) {
+    restarts_ = mpc_->restarts();
+    RCLCPP_WARN(
+      logger_, "MPC solver failed and was restarted cold (%zu times in %zu solves), %.1f ms",
+      restarts_, solves_, mpc_->lastSolveSeconds() * 1e3);
+  }
   if (!ok) {
     ++fallbacks_;
     predicted_.clear();
