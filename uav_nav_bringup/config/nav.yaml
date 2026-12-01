@@ -231,6 +231,10 @@ controller_server:
       min_fraction: 0.6               # of the robot box's voxels seen
       lead: 0.5                       # [m] always allowed ahead of the reference
       check_distance: 6.0             # [m] looked ahead (more than the stopping distance)
+      # [m] the lead on a steep climb (> 45 deg): the lidar cannot see straight up, so every
+      # climb is into unseen space; a climb brakes by cutting thrust, and an overhead obstacle
+      # wider than the lidar's blind cone has been seen at an angle. ~1 m/s instead of 0.6.
+      climb_lead: 1.0
     # How the reference moves along the path: a uav_nav_core::PathFollower plugin. The
     # jerk-limited follower moves it with bounded acceleration and jerk and gives PX4
     # position + velocity + acceleration feed-forward, so the drone flies through waypoints

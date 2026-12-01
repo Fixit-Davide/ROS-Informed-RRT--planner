@@ -166,7 +166,7 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
 
 - **Unknown space is free for the planner:** only what the sensors have mapped is planned
   around. The controller keeps the drone able to stop in seen space, so it crawls (about
-  0.6 m/s) where a path leads into space nothing has seen yet.
+  0.6 m/s, 1 m/s on steep climbs) where a path leads into space nothing has seen yet.
 - **Fresh obstacles close in front:** when something appears right in front of the drone (a
   sliding door closing), the space under it now counts as unseen until the sensors see
   through it. The SITL door runs never reproduced the old duck-under, with or without it, so

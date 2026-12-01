@@ -62,7 +62,12 @@ drone able to stop in seen space, whatever its speed. The stop point is always a
 at the speed that can stop within it (about 0.6 m/s), until the sensors see it, and never
 stalls. The front depth camera faces the way of travel, so what is ahead gets seen. The log
 says `Slowing down: unseen space ... ahead` when it brakes for it, and the diagnostics report
-the share of path time it did. `seen_space.enabled: false` turns it off. In SITL it slows the drone mostly where a path climbs
+the share of path time it did. `seen_space.enabled: false` turns it off.
+On a steep climb (the path more than 45° up) the lead is `seen_space.climb_lead` (1 m): the
+lidar cannot see straight up, so every climb goes into unseen space. A climb brakes by
+cutting thrust, without the tilt a horizontal stop needs, and an overhead obstacle wider than
+the lidar's blind cone has been seen at an angle on the way. Climbs then go at about 1 m/s
+instead of 0.6 m/s. In SITL it slows the drone mostly where a path climbs
 over a wall it has not seen the top of, or turns round a wall end; tour times were unchanged
 (walls tour, wall-end corner, obstacle course: within the run-to-run spread).
 

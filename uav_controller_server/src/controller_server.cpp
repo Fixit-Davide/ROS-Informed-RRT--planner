@@ -144,6 +144,11 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<bool>("seen_space.enabled", true);
   declare_parameter<double>("seen_space.min_fraction", 0.6);
   declare_parameter<double>("seen_space.lead", 0.5);
+  // The same on a steep climb (path more than 45 deg up). The lidar cannot see straight up,
+  // so every climb is into unseen space; a climb brakes by cutting thrust, without the tilt
+  // a horizontal stop needs, and an overhead obstacle wider than the lidar's blind cone has
+  // been seen at an angle on the way. 1 m: about 1 m/s instead of 0.6 m/s.
+  declare_parameter<double>("seen_space.climb_lead", 1.0);
   declare_parameter<double>("seen_space.check_distance", 6.0);
   // [m] per side around the robot box: the escape starts when something comes this close
   declare_parameter<double>("escape.trigger_margin", 0.15);
@@ -173,6 +178,7 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   seen_enabled_ = get_parameter("seen_space.enabled").as_bool();
   seen_min_fraction_ = std::clamp(get_parameter("seen_space.min_fraction").as_double(), 0.0, 1.0);
   seen_lead_ = std::max(0.05, get_parameter("seen_space.lead").as_double());
+  seen_climb_lead_ = std::max(seen_lead_, get_parameter("seen_space.climb_lead").as_double());
   seen_check_distance_ = std::max(seen_lead_, get_parameter("seen_space.check_distance").as_double());
   auto_arm_ = get_parameter("auto_arm").as_bool();
   reset_map_on_takeoff_ = get_parameter("reset_map_on_takeoff").as_bool();
@@ -807,9 +813,19 @@ double ControllerServer::stopBeforeUnseen(double s_stop)
   const uav_nav_core::CollisionWorld world(map_, robot_size_);
   const double s0 = ref_.s + seen_lead_;
   if (s0 >= s_stop) {return s_stop;}
-  unseen_s_ = uav_nav_core::firstUnseen(
-    world, *path_, s0, std::min(s_stop, ref_.s + seen_check_distance_),
-    std::max(check_resolution_, 0.05), seen_min_fraction_);
+  const double s1 = std::min(s_stop, ref_.s + seen_check_distance_);
+  const double step = std::max(check_resolution_, 0.05);
+  unseen_s_ = uav_nav_core::firstUnseen(world, *path_, s0, s1, step, seen_min_fraction_);
+  // Climbing steeply into it: up to climb_lead ahead (the lidar's blind cone above it).
+  constexpr double kSteep = 0.7071;  // sin 45 deg
+  const double s_climb = ref_.s + seen_climb_lead_;
+  if (unseen_s_ && *unseen_s_ < s_climb && path_->tangent(*unseen_s_).z() > kSteep) {
+    unseen_s_ = uav_nav_core::firstUnseen(
+      world, *path_, std::min(s_climb, s1), s1, step, seen_min_fraction_);
+    if (unseen_s_ && *unseen_s_ < s_climb + 1e-9) {
+      unseen_s_ = std::max(*unseen_s_, std::min(s_climb, s_stop));
+    }
+  }
   if (!unseen_s_ || *unseen_s_ >= s_stop) {return s_stop;}
   // Braking for it now (it is within the distance the speed needs to stop)?
   if (*unseen_s_ - ref_.s < follower_->stoppingDistance(ref_) + seen_lead_) {

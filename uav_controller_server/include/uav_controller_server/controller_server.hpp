@@ -180,6 +180,7 @@ private:
   // least lead ahead of the reference (into unseen space at a crawl, ~0.6 m/s for 0.5 m).
   bool seen_enabled_{true};
   double seen_min_fraction_{0.6}, seen_lead_{0.5}, seen_check_distance_{6.0};
+  double seen_climb_lead_{1.0};  // seen_space.climb_lead: the lead on a steep climb
 
   // ---- ROS interfaces ----
   rclcpp::Subscription<px4_msgs::msg::VehicleOdometry>::SharedPtr odom_sub_;
