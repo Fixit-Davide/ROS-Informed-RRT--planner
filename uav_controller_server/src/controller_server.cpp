@@ -1139,9 +1139,22 @@ void ControllerServer::escapeIfOccupied()
   // A dodge is already moving the vehicle out of a moving object's way.
   if (!escape_enabled_ || !map_ || dodge_offset_ > 0.05) {return;}
   // The robot box grown by the trigger margin: react before the object touches the vehicle.
+  // Only what is in the map: unseen space under an overhang (the planner's rule) has not come
+  // into the vehicle's space.
   const uav_nav_core::CollisionWorld world(
-    map_, robot_size_ + Eigen::Vector3d::Constant(2.0 * escape_trigger_margin_));
-  if (world.isFree(hold_position_)) {return;}
+    map_, robot_size_ + Eigen::Vector3d::Constant(2.0 * escape_trigger_margin_), {}, 0.0);
+  // Something that came in: the box was free at this hold point first. Right after takeoff
+  // the map around the vehicle is still filling in (and the lidar's own blind spots with
+  // it); what is there from the start of a hover did not come at the vehicle.
+  if (!escape_hold_.allFinite() || (hold_position_ - escape_hold_).norm() > 0.05) {
+    escape_hold_ = hold_position_;
+    escape_armed_ = false;
+  }
+  if (world.isFree(hold_position_)) {
+    escape_armed_ = true;
+    return;
+  }
+  if (!escape_armed_) {return;}
   const double top = dodge_ceiling_ > 0.0 ? dodge_ceiling_ : hold_position_.z() + escape_max_distance_;
   const auto out = uav_nav_core::findWayOut(
     world, hold_position_, escape_max_distance_, escape_margin_, min_altitude_, top);

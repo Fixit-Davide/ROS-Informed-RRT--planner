@@ -82,7 +82,11 @@ sliding door) is only in the map, and the path check looks ahead. While hovering
 controller checks its hold point with the robot box grown by `escape.trigger_margin`
 (0.15 m); when something is in it, the hold point moves the shortest way out, up or aside, to
 free space plus `escape.margin` (0.3 m), within `escape.max_distance` (2 m) ("Something came
-into the vehicle's space: moving N m aside out of it").
+into the vehicle's space: moving N m aside out of it"). Only something that *came in*
+counts: the box must have been free at that hold point first. Right after takeoff the map
+around the vehicle is still filling in, and what is there from the start of a hover did not
+come at it (the drone used to step 0.4–0.5 m aside after takeoff with nothing near). Only
+what is in the map counts too, not the planner's "unseen space under an overhang".
 
 ## Flight state machine
 

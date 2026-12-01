@@ -16,6 +16,7 @@
 #ifndef UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 #define UAV_CONTROLLER_SERVER__CONTROLLER_SERVER_HPP_
 
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -171,6 +172,9 @@ private:
   double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};
   bool escape_enabled_{true};
   double escape_max_distance_{2.0}, escape_margin_{0.3}, escape_trigger_margin_{0.15};
+  // The hold point last checked, and whether its box has been free there since.
+  Eigen::Vector3d escape_hold_{Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN())};
+  bool escape_armed_{false};
   // seen_space.*: the stop point stays before the first part of the path the sensors have
   // not seen (less than min_fraction of the robot box), looking check_distance ahead, but at
   // least lead ahead of the reference (into unseen space at a crawl, ~0.6 m/s for 0.5 m).
