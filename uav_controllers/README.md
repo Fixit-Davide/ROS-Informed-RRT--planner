@@ -1,16 +1,22 @@
 # uav_controllers
 
-The default path follower plugin of the [controller server](../uav_controller_server/README.md):
-a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
+The path follower plugins of the [controller server](../uav_controller_server/README.md): a
+jerk-limited reference with feed-forward (the default), and the same reference smoothed in 3D
+by a model predictive controller. Part of [uav_nav](../README.md).
 
 | Plugin | Interface | Parameters |
 |-|-|-|
 | `uav_controllers::JerkLimitedFollower` | `uav_nav_core::PathFollower` | `controller_server.path_follower.*` |
+| `uav_controllers::MpcFollower` (needs [CasADi](#mpc-follower)) | `uav_nav_core::PathFollower` | the above and `controller_server.path_follower.mpc.*` |
+
+Pick one with `controller_server.path_follower.plugin`.
 
 | Header | |
 |-|-|
 | `speed_profile.hpp` | speed limit along the path: corners, braking to the end |
 | `jerk_limited_follower.hpp` | the plugin: jerk-limited reference + feed-forward |
+| `point_mass_mpc.hpp` | point-mass MPC built with CasADi, solved by qpOASES |
+| `mpc_follower.hpp` | the plugin: the jerk-limited reference tracked by that MPC |
 
 ## How it flies a path
 
@@ -66,11 +72,73 @@ In SITL this turned a stop-and-go 10 m leg (speed oscillating between 0.6 and 0.
 16.6 s) into one acceleration, a 1.5 m/s cruise and one stop (10.5 s), with under 0.2 m of
 tracking error.
 
+## MPC follower
+
+`MpcFollower` keeps the jerk-limited follower's reference: the speed profile, the stop point,
+the heading and the lag guard all work as above, and so do the controller server's splicing
+and block checks. What PX4 receives changes. Each tick:
+
+1. The reference's motion over the next `mpc.horizon_steps` x `mpc.step` (20 x 0.1 s = 2 s)
+   is rolled out.
+2. A model predictive controller plans the motion of a point mass (position, velocity,
+   acceleration per axis; jerk as the input) that tracks it, solved as a quadratic program:
+   - speed within `max_speed` (horizontal and vertical);
+   - horizontal acceleration within g tan(`mpc.max_tilt`) (0.35 rad: 3.6 m/s^2), vertical
+     within `mpc.max_vertical_accel` (2 m/s^2);
+   - jerk within `mpc.max_jerk` (4 m/s^3) per axis;
+   - the position within `mpc.max_deviation` (0.15 m, the planner's `planning_margin`) of
+     the reference.
+   The state limits are soft (heavily penalised slacks), so the problem always has a
+   solution. Horizontal norms are polygons: 16 sides for the speed (at most 2 % over the
+   limit), 8 for the acceleration and the deviation (at most 8 %).
+3. The first jerk is applied for the tick. PX4 gets that motion's position, velocity and
+   acceleration, with the reference's yaw.
+
+**What it adds:** the jerk-limited reference changes direction at a waypoint from one tick
+to the next, with only the acceleration along the path as feed-forward. The MPC sees the
+corner coming, starts turning before it within `max_deviation`, and sends the acceleration
+toward the inside of the turn as feed-forward. On a 90 deg corner (unit test, 20 Hz): the
+velocity sent changes by at most 0.05 m/s per tick instead of 0.41, with 0.27 m/s^2 of
+lateral acceleration, a corner cut of 0.03 m, and the same arrival time. PX4 still closes
+every loop (position, velocity, attitude): this is the stage before an MPC that commands
+attitude and thrust itself.
+
+**If the solver fails,** that tick sends the jerk-limited setpoint, the MPC restarts from it,
+and a warning counts the failures. A new path that does not continue the current motion
+(more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
+
+**Cost:** about 0.6 ms per solve on a desktop CPU (63 variables, 760 constraints, qpOASES
+hot-started), at most ~10 ms for the first one. CPU only.
+
+The `mpc.*` parameters are read at configure; the shared limits (`max_speed` and the rest)
+can still be changed at runtime. The QP's matrices do not depend on the state or the
+reference, so CasADi builds them once at configure.
+
+### Installing CasADi
+
+CasADi has no Ubuntu package for its C++ library: build it from source, with its bundled
+qpOASES (it needs LAPACK: `liblapack-dev`).
+
+```bash
+mkdir -p ~/casadi_src && cd ~/casadi_src
+wget https://github.com/casadi/casadi/releases/download/3.8.2/casadi-3.8.2.tar.gz
+tar xzf casadi-3.8.2.tar.gz && cd casadi-3.8.2 && mkdir build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$HOME/casadi_install \
+  -DWITH_PYTHON=OFF -DWITH_EXAMPLES=OFF -DWITH_LAPACK=ON -DWITH_QPOASES=ON \
+  -DWITH_NO_QPOASES_BANNER=ON -DWITH_SUNDIALS=OFF -DWITH_BUILD_SUNDIALS=OFF -DWITH_IPOPT=OFF
+make -j$(nproc) && make install
+```
+
+`uav_controllers` looks for it in `$CASADI_ROOT` and `~/casadi_install` and links it with
+an rpath (no `LD_LIBRARY_PATH` needed). Without CasADi the package still builds, without
+`MpcFollower`, and says so at configure.
+
 ## Tests
 
 The speed profile (corner speeds, a corner cut into small bends) and the follower with its
 runtime limits, turning toward a path behind it before moving, and facing the way through a
-corner:
+corner. With CasADi, also the MPC alone (limits, a sharp corner, solve time) and the MPC
+follower against the jerk-limited one (straight leg, corner, stop point, spliced path):
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose

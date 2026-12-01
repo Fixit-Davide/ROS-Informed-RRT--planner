@@ -33,13 +33,14 @@ target_link_libraries(${PROJECT_NAME}
   Eigen3::Eigen
 )
 
-# The MPC needs CasADi (C++, with qpOASES), built from source: see the README. Without it
+# MpcFollower needs CasADi (C++, with qpOASES), built from source: see the README. Without it
 # the package builds the other followers only.
 find_package(casadi CONFIG QUIET HINTS $ENV{CASADI_ROOT} $ENV{HOME}/casadi_install)
 if(casadi_FOUND)
-  message(STATUS "CasADi ${casadi_VERSION} found: building the MPC")
+  message(STATUS "CasADi ${casadi_VERSION} found: building MpcFollower")
   add_library(${PROJECT_NAME}_mpc SHARED
     src/point_mass_mpc.cpp
+    src/mpc_follower.cpp
   )
   target_include_directories(${PROJECT_NAME}_mpc PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -55,7 +56,7 @@ if(casadi_FOUND)
     RUNTIME DESTINATION bin
   )
 else()
-  message(WARNING "CasADi not found (set CASADI_ROOT): the MPC is not built")
+  message(WARNING "CasADi not found (set CASADI_ROOT): MpcFollower is not built")
 endif()
 
 pluginlib_export_plugin_description_file(uav_nav_core plugins.xml)
@@ -78,6 +79,8 @@ if(BUILD_TESTING)
   if(casadi_FOUND)
     ament_add_gtest(test_point_mass_mpc test/test_point_mass_mpc.cpp TIMEOUT 120)
     target_link_libraries(test_point_mass_mpc ${PROJECT_NAME}_mpc)
+    ament_add_gtest(test_mpc_follower test/test_mpc_follower.cpp TIMEOUT 120)
+    target_link_libraries(test_mpc_follower ${PROJECT_NAME}_mpc pluginlib::pluginlib)
   endif()
 endif()
 
