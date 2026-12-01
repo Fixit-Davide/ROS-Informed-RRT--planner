@@ -46,7 +46,8 @@ a jerk-limited reference with feed-forward. Part of [uav_nav](../README.md).
   stays within `max_speed`: 1.66 m/s, with the drone trailing the reference by 0.27 m on
   average (0.5 m at most) along the path. The rest is PX4's own velocity loop: in SITL,
   `MPC_XY_VEL_P_ACC` 3.0 and `MPC_XY_VEL_I_ACC` 0.1 brought it to 1.58–1.61 m/s with the
-  same setting. Leading the setpoint in time made it worse (1.90–2.01 m/s). The overshoot is
+  same setting, and to 1.61–1.62 m/s without it (1.70–1.73 with PX4's 1.8 and 0.4, 2 runs
+  each); `run_px4_sitl.sh` now sets those two in SITL. Leading the setpoint in time made it worse (1.90–2.01 m/s). The overshoot is
   for PX4's tuning on the real vehicle; this setting is there for a vehicle that cannot be
   tuned.
 - **Lag guard:** if the drone falls more than `tracking_lag_soft` (1 m) behind, the

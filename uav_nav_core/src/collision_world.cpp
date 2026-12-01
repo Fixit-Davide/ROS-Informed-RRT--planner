@@ -113,6 +113,88 @@ std::vector<Eigen::Vector3d> shortcut(
   return out;
 }
 
+namespace
+{
+
+// Points of the arc tangent to the segments at `v` (incoming direction a, outgoing b, unit,
+// turn angle theta) with radius r: from the tangent point on the incoming segment to the one
+// on the outgoing segment, every `step` at most.
+std::vector<Eigen::Vector3d> cornerArc(
+  const Eigen::Vector3d & v, const Eigen::Vector3d & a, const Eigen::Vector3d & b, double theta,
+  double r, double step)
+{
+  const double t = r * std::tan(0.5 * theta);
+  const Eigen::Vector3d p_in = v - a * t, p_out = v + b * t;
+  // The centre lies on the bisector of the inner angle, r / cos(theta / 2) from the vertex.
+  const Eigen::Vector3d c = v + (b - a).normalized() * (r / std::cos(0.5 * theta));
+  const Eigen::Vector3d u0 = p_in - c, u1 = p_out - c;
+  const int n = std::max(2, static_cast<int>(std::ceil(r * theta / step)));
+  std::vector<Eigen::Vector3d> pts;
+  pts.reserve(n + 1);
+  const double sin_theta = std::sin(theta);
+  for (int k = 0; k <= n; ++k) {
+    const double f = static_cast<double>(k) / n;
+    // Spherical interpolation of the radius vector, angle theta between u0 and u1.
+    pts.push_back(
+      c + (std::sin((1.0 - f) * theta) * u0 + std::sin(f * theta) * u1) / sin_theta);
+  }
+  return pts;
+}
+
+}  // namespace
+
+std::vector<Eigen::Vector3d> roundCorners(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline,
+  const CornerRounding & o)
+{
+  if (polyline.size() < 3 || !(o.max_radius > 0.0) || !(o.step > 0.0) ||
+    !(o.check_step > 0.0))
+  {
+    return polyline;
+  }
+  // Without repeated points (no direction).
+  std::vector<Eigen::Vector3d> pts{polyline.front()};
+  for (size_t i = 1; i < polyline.size(); ++i) {
+    if ((polyline[i] - pts.back()).norm() > 1e-6) {pts.push_back(polyline[i]);}
+  }
+  if (pts.size() < 3) {return polyline;}
+
+  std::vector<Eigen::Vector3d> out{pts.front()};
+  for (size_t i = 1; i + 1 < pts.size(); ++i) {
+    const Eigen::Vector3d in = pts[i] - pts[i - 1], next = pts[i + 1] - pts[i];
+    const double len_in = in.norm(), len_out = next.norm();
+    const Eigen::Vector3d a = in / len_in, b = next / len_out;
+    const double theta = std::acos(std::clamp(a.dot(b), -1.0, 1.0));
+    // A bend too small to matter, or a reversal (no plane, no arc).
+    if (theta < o.min_turn || theta > M_PI - 1e-3) {
+      out.push_back(pts[i]);
+      continue;
+    }
+    // Each interior segment is shared by two corners: half of it each.
+    const double room = std::min(i == 1 ? len_in : 0.5 * len_in, i + 2 == pts.size() ? len_out : 0.5 * len_out);
+    double r = std::min(o.max_radius, room / std::tan(0.5 * theta));
+    std::vector<Eigen::Vector3d> arc;
+    for (; r >= o.min_radius; r *= 0.5) {
+      auto candidate = cornerArc(pts[i], a, b, theta, r, o.step);
+      bool free = world.isSegmentFree(out.back(), candidate.front(), o.check_step);
+      for (size_t k = 1; free && k < candidate.size(); ++k) {
+        free = world.isSegmentFree(candidate[k - 1], candidate[k], o.check_step);
+      }
+      if (free) {
+        arc = std::move(candidate);
+        break;
+      }
+    }
+    if (arc.empty()) {
+      out.push_back(pts[i]);
+    } else {
+      out.insert(out.end(), arc.begin(), arc.end());
+    }
+  }
+  out.push_back(pts.back());
+  return out;
+}
+
 std::optional<double> firstUnseen(
   const CollisionWorld & world, const ArcLengthPath & path, double s0, double s1, double step,
   double min_fraction)

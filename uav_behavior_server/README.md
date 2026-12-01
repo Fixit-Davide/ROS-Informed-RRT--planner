@@ -16,6 +16,16 @@ action, which keeps its block checks and its braking on cancel, so the controlle
 only node that commands the vehicle. One behaviour runs at a time; each first waits up to
 `hover_timeout` (5 s) for the controller to stop and hover.
 
+- **A new request preempts the running behaviour** (as in Nav2): the old one ends with
+  `CANCELED` ("preempted by …") and its path is canceled, so the controller brakes before the
+  new one starts. The tree gives up on a behaviour after its `timeout` and starts the next
+  one at once, before its cancel has arrived; refusing it (`BUSY`, "climb is running") made
+  every recovery after it fail in the same tick and aborted the navigation.
+- **A blocked path fails the behaviour:** when the controller reports a climb's or back-up's
+  path blocked for `blocked_timeout` (3 s) in a row, a moving object holding it, the path is
+  canceled and the behaviour fails, so the next recovery starts instead of waiting out the
+  tree's 30 s timeout.
+
 ## Behaviours
 
 - **Climb:** rise straight up by `height`, through space that is free and, with
@@ -57,7 +67,8 @@ length, whether the map has a seen layer, and the last outcome.
 
 ## Tests
 
-Climb and back-up geometry:
+Climb and back-up geometry (`test_behaviors`), and the node against a fake controller
+(`test_behavior_server`: preemption, blocked timeout):
 
 ```bash
 colcon test --packages-select uav_behavior_server && colcon test-result --verbose

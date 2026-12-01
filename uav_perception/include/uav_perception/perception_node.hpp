@@ -36,6 +36,7 @@
 #include <tf2_ros/transform_listener.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
 
+#include "uav_nav_core/tf_buffer.hpp"
 #include "uav_nav_core/voxel_map.hpp"
 #include "uav_nav_core/voxel_map_update.hpp"
 #include "uav_nav_msgs/msg/dynamic_obstacle_array.hpp"
@@ -48,6 +49,8 @@ class PerceptionNode : public rclcpp_lifecycle::LifecycleNode
 {
 public:
   using CallbackReturn = rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn;
+  using CloudFilter =
+    tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2, uav_nav_core::TfBuffer>;
 
   explicit PerceptionNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions());
   ~PerceptionNode() override;
@@ -111,14 +114,14 @@ private:
   rclcpp_lifecycle::LifecyclePublisher<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_pub_;
   rclcpp_lifecycle::LifecyclePublisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
   std::unique_ptr<uav_nav_core::MapSubscription> map_sub_;
-  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
+  std::shared_ptr<uav_nav_core::TfBuffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> cloud_sub_;
-  std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> cloud_filter_;
+  std::shared_ptr<CloudFilter> cloud_filter_;
   struct CloudInput
   {
     std::unique_ptr<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>> sub;
-    std::shared_ptr<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>> filter;
+    std::shared_ptr<CloudFilter> filter;
   };
   std::vector<CloudInput> extra_clouds_;
   std::unique_ptr<diagnostic_updater::Updater> diagnostics_;

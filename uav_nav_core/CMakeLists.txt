@@ -16,6 +16,9 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(uav_nav_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(tf2 REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(bonxai_ros REQUIRED)   # Bonxai: bonxai_core + bonxai_map (ProbabilisticMap)
 
 # Map, collision checks, polylines, the VoxelMap type adapter and the planner and path
@@ -26,6 +29,7 @@ add_library(${PROJECT_NAME} SHARED
   src/dynamic_obstacles.cpp
   src/occupancy_map.cpp
   src/polyline.cpp
+  src/tf_buffer.cpp
   src/voxel_map.cpp
   src/voxel_map_update.cpp
 )
@@ -39,6 +43,9 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
   ${std_msgs_TARGETS}
+  ${geometry_msgs_TARGETS}
+  tf2::tf2
+  tf2_ros::tf2_ros
   ${uav_nav_msgs_TARGETS}
 )
 
@@ -62,6 +69,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_dynamic_obstacles ${PROJECT_NAME})
   ament_add_gtest(test_polyline test/test_polyline.cpp)
   target_link_libraries(test_polyline ${PROJECT_NAME})
+  ament_add_gtest(test_tf_buffer test/test_tf_buffer.cpp)
+  target_link_libraries(test_tf_buffer ${PROJECT_NAME})
   ament_add_gtest(test_voxel_map_update test/test_voxel_map_update.cpp)
   target_link_libraries(test_voxel_map_update ${PROJECT_NAME})
   ament_add_gtest(test_voxel_map test/test_voxel_map.cpp SKIP_LINKING_MAIN_LIBRARIES)
@@ -69,5 +78,5 @@ if(BUILD_TESTING)
 endif()
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
-ament_export_dependencies(rclcpp rclcpp_lifecycle std_msgs uav_nav_msgs Eigen3 bonxai_ros)
+ament_export_dependencies(rclcpp rclcpp_lifecycle std_msgs geometry_msgs tf2 tf2_ros uav_nav_msgs Eigen3 bonxai_ros)
 ament_package()

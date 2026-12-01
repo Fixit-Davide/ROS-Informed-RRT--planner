@@ -245,7 +245,8 @@ void OccupancyMap::reset()
 }
 
 size_t OccupancyMap::insert(
-  const std::vector<Eigen::Vector3d> & points, const Eigen::Vector3d & origin)
+  const std::vector<Eigen::Vector3d> & points, const Eigen::Vector3d & origin,
+  const std::vector<Eigen::Vector3d> & free_ends)
 {
   if (!origin.allFinite()) {return 0;}
   filtered_.clear();
@@ -258,6 +259,16 @@ size_t OccupancyMap::insert(
       filtered_.push_back(p);
     } else if (options_.clear_to_band && origin_in_band) {
       // Where the ray leaves the band: a free endpoint (it clears, it does not hit).
+      const double bound = p.z() < options_.min_z ? options_.min_z : options_.max_z;
+      const double t = (bound - origin.z()) / (p.z() - origin.z());
+      clipped_.push_back(origin + (p - origin) * std::clamp(t, 0.0, 1.0));
+    }
+  }
+  for (const auto & p : free_ends) {
+    if (!p.allFinite() || !origin_in_band) {continue;}
+    if (p.z() >= options_.min_z && p.z() <= options_.max_z) {
+      clipped_.push_back(p);
+    } else if (options_.clear_to_band) {
       const double bound = p.z() < options_.min_z ? options_.min_z : options_.max_z;
       const double t = (bound - origin.z()) / (p.z() - origin.z());
       clipped_.push_back(origin + (p - origin) * std::clamp(t, 0.0, 1.0));

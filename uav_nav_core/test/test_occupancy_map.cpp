@@ -164,6 +164,37 @@ TEST(OccupancyMap, OnlySomethingNewUpCloseMakesTheSpaceUnderItUnseen)
   }
 }
 
+TEST(OccupancyMap, RaysWithoutAReturnClearAndSeeSpace)
+{
+  OccupancyMap map(MapOptions{});
+  // Nothing within the lidar's range ahead along +x: free ends 8 m out, some above the band.
+  std::vector<Eigen::Vector3d> ends;
+  for (double y = -1.0; y <= 1.0; y += 0.05) {
+    for (double z = 1.0; z <= 3.0; z += 0.05) {ends.emplace_back(8.0, y, z);}
+  }
+  ends.emplace_back(2.0, 0.0, 9.0);  // up through max_z: cleared to the band, not beyond
+  EXPECT_EQ(map.insert({}, kOrigin, ends), 0u);
+  auto snap = map.snapshot();
+  EXPECT_EQ(snap->size(), 0u);  // nothing hit
+  EXPECT_TRUE(snap->isSeen(coordOf({4.0, 0.0, 2.0}, 0.2)));
+  EXPECT_TRUE(snap->isSeen(coordOf({7.9, 0.0, 2.0}, 0.2)));
+  EXPECT_FALSE(snap->isSeen(coordOf({9.0, 0.0, 2.0}, 0.2)));  // beyond the end
+  EXPECT_FALSE(snap->isSeen(coordOf({2.0, 0.0, 6.5}, 0.2)));  // above max_z (6 m)
+
+  // A wall mapped before is lowered by rays that now return nothing through it (it moved
+  // away), and a hit in the same scan wins over a free end in its voxel.
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  ASSERT_TRUE(map.snapshot()->isOccupied(coordOf({5.05, 0.0, 2.0}, 0.2)));
+  map.insert({{5.05, 0.5, 2.0}}, kOrigin, {{5.05, 0.5, 2.0}});
+  EXPECT_TRUE(map.snapshot()->isOccupied(coordOf({5.05, 0.5, 2.0}, 0.2)));
+  for (int i = 0; i < 10; ++i) {map.insert({}, kOrigin, ends);}
+  snap = map.snapshot();
+  EXPECT_FALSE(snap->isOccupied(coordOf({5.05, 0.0, 2.0}, 0.2)));
+  EXPECT_TRUE(snap->isOccupied(coordOf({5.05, 2.5, 2.0}, 0.2)));  // no ray went there
+  // Non-finite ends are ignored.
+  EXPECT_EQ(map.insert({}, kOrigin, {{std::numeric_limits<double>::infinity(), 0.0, 2.0}}), 0u);
+}
+
 TEST(OccupancyMap, ResetEmptiesTheMap)
 {
   OccupancyMap map(MapOptions{});
@@ -375,4 +406,87 @@ TEST(CollisionWorld, WayOutOfAnObstacle)
   EXPECT_NEAR(out->distance, 0.7, 0.11);
   // Not enough room within the reach: nothing.
   EXPECT_FALSE(uav_nav_core::findWayOut(w, {4.9, 0.0, 2.0}, 0.3, 0.3, 0.5, 6.5));
+}
+
+namespace
+{
+
+// Largest distance of the polyline's points from the corner point `v`'s straight path, and
+// whether every point but the ends lies at distance r from some centre (an arc).
+double distanceToCorner(const std::vector<Eigen::Vector3d> & pts, const Eigen::Vector3d & v)
+{
+  double d = 1e9;
+  for (const auto & p : pts) {d = std::min(d, (p - v).norm());}
+  return d;
+}
+
+}  // namespace
+
+TEST(RoundCorners, ACornerInOpenSpaceBecomesAnArcOfMaxRadius)
+{
+  CollisionWorld world(nullptr, {1.2, 1.2, 0.9});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  uav_nav_core::CornerRounding o;
+  o.max_radius = 2.0;
+  const auto out = uav_nav_core::roundCorners(world, l, o);
+  ASSERT_GT(out.size(), 5u);
+  EXPECT_TRUE(out.front().isApprox(l.front()));
+  EXPECT_TRUE(out.back().isApprox(l.back()));
+  // The arc of radius 2 around (2, -2): its points are 2 m from the centre, and it passes
+  // r (sqrt(2) - 1) = 0.83 m from the corner.
+  const Eigen::Vector3d c(2.0, -2.0, 2.0);
+  for (size_t i = 1; i + 1 < out.size(); ++i) {EXPECT_NEAR((out[i] - c).norm(), 2.0, 1e-9);}
+  EXPECT_NEAR(distanceToCorner(out, l[1]), 2.0 * (std::sqrt(2.0) - 1.0), 1e-9);
+  EXPECT_LT(uav_nav_core::polylineLength(out), uav_nav_core::polylineLength(l));
+  // Consecutive points at most `step` apart along the arc.
+  for (size_t i = 2; i + 2 < out.size(); ++i) {EXPECT_LE((out[i] - out[i - 1]).norm(), 0.2 + 1e-9);}
+}
+
+TEST(RoundCorners, AnObstacleInsideTheTurnShrinksTheArc)
+{
+  // A box inside the turn, 1 m from both legs.
+  CollisionWorld world(
+    nullptr, {1.2, 1.2, 0.9}, {Eigen::AlignedBox3d(Eigen::Vector3d(1.0, -3.0, 0.0), Eigen::Vector3d(3.0, -1.0, 4.0))});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  ASSERT_TRUE(world.isSegmentFree(l[0], l[1], 0.05));
+  ASSERT_TRUE(world.isSegmentFree(l[1], l[2], 0.05));
+  uav_nav_core::CornerRounding o;
+  o.max_radius = 2.0;
+  const auto out = uav_nav_core::roundCorners(world, l, o);
+  for (size_t i = 1; i < out.size(); ++i) {EXPECT_TRUE(world.isSegmentFree(out[i - 1], out[i], 0.05));}
+  // Radius 2 would graze the box; 1 m fits.
+  const double d = distanceToCorner(out, l[1]);
+  EXPECT_NEAR(d, 1.0 * (std::sqrt(2.0) - 1.0), 1e-9);
+}
+
+TEST(RoundCorners, ShortSegmentsAndNoRoomKeepTheShape)
+{
+  CollisionWorld world(nullptr, {1.2, 1.2, 0.9});
+  uav_nav_core::CornerRounding o;
+  // Zig-zag with 1 m legs: each corner gets at most half a leg, r = 0.5 / tan(45 deg).
+  const std::vector<Eigen::Vector3d> zz{{0, 0, 2}, {1, 0, 2}, {1, 1, 2}, {2, 1, 2}, {2, 2, 2}};
+  const auto out = uav_nav_core::roundCorners(world, zz, o);
+  EXPECT_TRUE(out.front().isApprox(zz.front()));
+  EXPECT_TRUE(out.back().isApprox(zz.back()));
+  EXPECT_NEAR(distanceToCorner(out, zz[2]), 0.5 * (std::sqrt(2.0) - 1.0), 1e-9);
+  // A straight line and a reversal are left alone; off leaves everything alone.
+  const std::vector<Eigen::Vector3d> straight{{0, 0, 2}, {1, 0, 2}, {3, 0, 2}};
+  EXPECT_EQ(uav_nav_core::roundCorners(world, straight, o).size(), 3u);
+  const std::vector<Eigen::Vector3d> back{{0, 0, 2}, {3, 0, 2}, {1, 0, 2}};
+  EXPECT_EQ(uav_nav_core::roundCorners(world, back, o).size(), 3u);
+  o.max_radius = 0.0;
+  EXPECT_EQ(uav_nav_core::roundCorners(world, zz, o).size(), zz.size());
+}
+
+TEST(RoundCorners, NoFreeArcKeepsTheCorner)
+{
+  // Obstacles hugging the inside of the corner: no arc of min_radius fits.
+  CollisionWorld world(
+    nullptr, {1.2, 1.2, 0.9}, {Eigen::AlignedBox3d(Eigen::Vector3d(0.61, -3.0, 0.0), Eigen::Vector3d(3.0, -0.61, 4.0))});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  ASSERT_TRUE(world.isSegmentFree(l[0], l[1], 0.05));
+  ASSERT_TRUE(world.isSegmentFree(l[1], l[2], 0.05));
+  const auto out = uav_nav_core::roundCorners(world, l, uav_nav_core::CornerRounding{});
+  ASSERT_EQ(out.size(), 3u);
+  EXPECT_TRUE(out[1].isApprox(l[1]));
 }

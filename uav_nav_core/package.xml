@@ -17,6 +17,9 @@
   <depend>rclcpp</depend>
   <depend>rclcpp_lifecycle</depend>
   <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
   <depend>uav_nav_msgs</depend>
   <depend>bonxai_ros</depend>
   <depend>eigen</depend>

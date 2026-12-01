@@ -45,6 +45,10 @@ MapServer::MapServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("markers.publish_rate_hz", 2.0);
   declare_parameter<double>("markers.max_z", 5.0);
   declare_parameter<double>("diagnostics.scan_timeout", 1.0);
+  declare_parameter<double>("no_return.range", 0.0);  // 0: off
+  declare_parameter<std::vector<double>>("no_return.horizontal_fov", {-3.14159265358979, 3.14159265358979});
+  declare_parameter<std::vector<double>>("no_return.vertical_fov", {-0.2618, 0.2618});
+  declare_parameter<double>("no_return.max_error", 0.035);
 }
 
 MapServer::~MapServer() = default;
@@ -83,6 +87,17 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
   const double marker_rate = get_parameter("markers.publish_rate_hz").as_double();
   marker_period_ = marker_rate > 0.0 ? 1.0 / marker_rate : 0.0;
   marker_max_z_ = get_parameter("markers.max_z").as_double();
+  no_return_range_ = std::max(0.0, get_parameter("no_return.range").as_double());
+  no_return_max_error_ = get_parameter("no_return.max_error").as_double();
+  {
+    const auto h = get_parameter("no_return.horizontal_fov").as_double_array();
+    const auto v = get_parameter("no_return.vertical_fov").as_double_array();
+    if (h.size() != 2 || v.size() != 2) {
+      RCLCPP_ERROR(get_logger(), "no_return.horizontal_fov and vertical_fov need [min, max]");
+      return CallbackReturn::FAILURE;
+    }
+    lidar_geometry_ = {h[0], h[1], v[0], v[1]};
+  }
   if (!(map_options_.resolution > 0.0)) {
     RCLCPP_ERROR(get_logger(), "resolution must be > 0");
     return CallbackReturn::FAILURE;
@@ -125,8 +140,10 @@ MapServer::CallbackReturn MapServer::on_configure(const rclcpp_lifecycle::State 
     [this](const std::shared_ptr<std_srvs::srv::Empty::Request>,
     std::shared_ptr<std_srvs::srv::Empty::Response>) {resetMap();});
 
-  tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-  tf_buffer_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(
+  // Its waitForTransform (the message filters') cannot throw when the buffer is cleared
+  // by a jump back in sim time.
+  tf_buffer_ = std::make_shared<uav_nav_core::TfBuffer>(
+    get_clock(), std::make_shared<tf2_ros::CreateTimerROS>(
       get_node_base_interface(), get_node_timers_interface()));
   tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
 
@@ -154,16 +171,22 @@ MapServer::CallbackReturn MapServer::on_activate(const rclcpp_lifecycle::State &
   clouds_.clear();
   std::vector<std::string> topics{cloud_topic_};
   topics.insert(topics.end(), extra_cloud_topics_.begin(), extra_cloud_topics_.end());
-  for (const auto & topic : topics) {
+  for (size_t i = 0; i < topics.size(); ++i) {
+    const auto & topic = topics[i];
+    // Only the lidar's cloud (the first) has rays without a return to clear along.
+    const bool lidar = i == 0;
     CloudInput in;
     in.sub = std::make_unique<message_filters::Subscriber<sensor_msgs::msg::PointCloud2>>();
     in.sub->subscribe(this, topic, rclcpp::SensorDataQoS());
     in.sub->registerCallback(
       [this](const sensor_msgs::msg::PointCloud2::ConstSharedPtr &) {++diag_received_;});
-    in.filter = std::make_shared<tf2_ros::MessageFilter<sensor_msgs::msg::PointCloud2>>(
+    in.filter = std::make_shared<CloudFilter>(
       *in.sub, *tf_buffer_, map_frame_, 5, get_node_logging_interface(),
       get_node_clock_interface(), 1s);
-    in.filter->registerCallback(&MapServer::cloudCallback, this);
+    in.filter->registerCallback(
+      [this, lidar](const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg) {
+        cloudCallback(msg, lidar);
+      });
     clouds_.push_back(std::move(in));
   }
   if (republish_period_ > 0.0) {
@@ -235,7 +258,8 @@ MapServer::CallbackReturn MapServer::on_shutdown(const rclcpp_lifecycle::State &
   return on_cleanup(state);
 }
 
-void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
+void MapServer::cloudCallback(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg, bool lidar)
 {
   std::lock_guard<std::recursive_mutex> lock(map_mutex_);
   if (!active_ || !map_) {return;}
@@ -260,7 +284,24 @@ void MapServer::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSharedPt
     if (!std::isfinite(*x) || !std::isfinite(*y) || !std::isfinite(*z)) {continue;}
     cloud_points_.push_back(rot * Eigen::Vector3d(*x, *y, *z) + origin);
   }
-  map_->insert(cloud_points_, origin);
+  free_ends_.clear();
+  if (lidar && no_return_range_ > 0.0) {
+    // Rays with nothing within the lidar's range: free space up to no_return.range.
+    const auto rays = findNoReturnRays(*msg, lidar_geometry_);
+    if (rays.checked > 0 && rays.max_error > no_return_max_error_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 10000, "Not clearing along rays without a return: the "
+        "cloud's returns are up to %.1f deg off the rays no_return.horizontal_fov / "
+        "vertical_fov give (%zu x %zu cloud)", rays.max_error * 180.0 / M_PI,
+        static_cast<size_t>(msg->height), static_cast<size_t>(msg->width));
+      ++diag_no_return_rejected_;
+    } else {
+      free_ends_.reserve(rays.far.size());
+      for (const auto & d : rays.far) {free_ends_.push_back(origin + rot * d * no_return_range_);}
+      diag_no_return_rays_ += rays.far.size();
+    }
+  }
+  map_->insert(cloud_points_, origin, free_ends_);
   last_origin_ = origin;
   const auto t1 = std::chrono::steady_clock::now();
   publishMap(msg->header.stamp);
@@ -544,6 +585,12 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
   if (map_) {
     stat.addf("memory [MB]", "%.2f", static_cast<double>(map_->memoryUsage()) / (1024.0 * 1024.0));
   }
+  if (no_return_range_ > 0.0) {
+    stat.addf(
+      "rays without a return cleared [per scan]", "%.0f",
+      diag_inserted_ > 0 ? static_cast<double>(diag_no_return_rays_) / diag_inserted_ : 0.0);
+    stat.addf("scans whose lidar geometry did not match", "%zu", diag_no_return_rejected_);
+  }
   if (diag_inserted_ > 0) {
     stat.addf("insert [ms/scan]", "%.2f", diag_insert_ms_ / diag_inserted_);
     stat.addf("snapshot + publish [ms/scan]", "%.2f", diag_publish_ms_ / diag_inserted_);
@@ -554,6 +601,7 @@ void MapServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & stat)
       map_pub_->get_intra_process_subscription_count(), map_pub_->get_subscription_count());
   }
   diag_received_ = diag_inserted_ = 0;
+  diag_no_return_rays_ = diag_no_return_rejected_ = 0;
   diag_insert_ms_ = diag_publish_ms_ = 0.0;
 }
 

@@ -55,6 +55,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_behaviors test/test_behaviors.cpp)
   target_link_libraries(test_behaviors behaviors)
+  ament_add_gtest(test_behavior_server test/test_behavior_server.cpp TIMEOUT 60)
+  target_link_libraries(test_behavior_server ${PROJECT_NAME})
 endif()
 
 ament_package()

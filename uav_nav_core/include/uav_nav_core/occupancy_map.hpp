@@ -276,7 +276,13 @@ public:
   // touched voxel and scan, a hit wins over a miss). Points and origin are in the map frame;
   // non-finite points are skipped, points outside [min_z, max_z] only clear the ray up to the
   // band (clear_to_band). Returns the points mapped (within the band).
-  size_t insert(const std::vector<Eigen::Vector3d> & points, const Eigen::Vector3d & origin);
+  //
+  // free_ends: ends of rays that returned nothing (a lidar ray with nothing within its range).
+  // The ray up to the end and the end itself are cleared and marked seen, as for a point past
+  // max_range; nothing is hit. A hit of this scan in the same voxel wins.
+  size_t insert(
+    const std::vector<Eigen::Vector3d> & points, const Eigen::Vector3d & origin,
+    const std::vector<Eigen::Vector3d> & free_ends = {});
   void reset();
 
   // Forgets everything (occupied, free, seen) in the blocks of 32^3 voxels that lie entirely

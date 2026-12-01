@@ -72,6 +72,18 @@ map_server:
     # before (not the flicker of a wall face); the column stops beside an occupied voxel.
     unsee_below_new: 2.0
     unsee_max_range: 5.0
+    # Lidar rays that returned nothing (nothing within the lidar's range) clear and see space
+    # up to no_return.range [m] (0: off). Without it, open space ahead is never "seen" and the
+    # controller's seen-space cap slows the drone there. Needs the organized cloud (one row
+    # per channel, REP 117 +inf for no return, as Gazebo's gpu_lidar writes it) and the
+    # lidar's field of view [rad]: row 0 = vertical_fov min, column 0 = horizontal_fov min.
+    # Every scan's returns are checked against that geometry (max_error [rad]); on a mismatch
+    # nothing is cleared. On real hardware, glass and black surfaces can return nothing too.
+    no_return:
+      range: 10.0
+      horizontal_fov: [-3.14159, 3.14159]   # sim/models/x500_lidar_3d/model.sdf
+      vertical_fov: [-0.2618, 0.2618]
+      max_error: 0.035
     republish_period: 1.0             # [s] republish the map when it did not change
     updates:
       keyframe_period: 5.0            # [s] whole map on voxel_map_updates (late joiners, bags)
@@ -175,6 +187,14 @@ planner_server:
       enabled: true                   # and the goal is the same: no A* on every segment
       max_deviation: 2.0              # [m] ... and the start is at most this far from it
     waypoint_spacing: 1.0             # [m] local paths are re-sampled to this spacing (0 = off)
+    # Corners of the local path become arcs of up to max_radius [m] that the planning box can
+    # fly (halved until they fit, kept sharp below min_radius), sampled every step [m]: the
+    # follower takes an arc of radius r at sqrt(max_lateral_accel * r) instead of slowing to
+    # ~0.6 m/s for a sharp 90 deg corner. 0: off.
+    smoothing:
+      max_radius: 2.0
+      min_radius: 0.3
+      step: 0.2
     global_planner:
       plugin: uav_planners::AStarPlanner
       resolution: 0.4                 # [m] A* lattice step; keep it <= the robot box size
@@ -186,6 +206,9 @@ planner_server:
       # as much as two metres level, so going around wins unless it is that much longer.
       climb_weight: 1.0
       descent_weight: 0.2
+      # Moves into space the sensors have not seen cost up to (1 + this) times as much:
+      # routes keep to mapped space when the detour is short. 0: unseen space is like seen.
+      unseen_weight: 1.0
     local_planner:
       plugin: uav_planners::OmplLocalPlanner
       # ait_star (AIT*: a reverse search from the goal gives every edge an obstacle-aware
@@ -321,6 +344,9 @@ behavior_server:
       controller_state: /controller_server/state
     follow_path_action: follow_path   # climb and back_up fly through the controller
     hover_timeout: 5.0                # [s] for the controller to stop and hover first
+    # [s] A climb or back-up whose path the controller reports blocked this long in a row
+    # (a moving object holding it) fails, so the tree's next recovery starts (0: off).
+    blocked_timeout: 3.0
     climb:
       step: 0.1                       # [m]
       min_height: 0.3                 # [m] less room above than this: the climb fails

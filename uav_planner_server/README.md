@@ -71,6 +71,11 @@ paths go around where they are heading; a request logs "Planning around N moving
   (`uav_nav_core::shortcut`: from each point straight to the farthest one the robot box can
   fly to; for local paths over the path cut every 0.5 m, so the cuts land between the tree's
   random vertices, and only where they clear obstacles by `shortcut_clearance` more), and every local path is re-sampled every `waypoint_spacing` (1 m).
+  Before that, its corners become arcs (`smoothing.max_radius` 2 m, halved until the
+  planning box can fly them, kept sharp below `min_radius` 0.3 m, sampled every `step`
+  0.2 m; `uav_nav_core::roundCorners`): the path follower takes an arc of radius r at
+  sqrt(max_lateral_accel · r), 1.22 m/s at 1.5 m, where it slowed to ~0.6–0.7 m/s for a
+  sharp 90° corner. 0 turns it off.
 - **Retries:** the navigator's tree retries a failed plan (3 attempts in the default tree),
   each with twice the previous solve time (0.5, 1, then 2 s, at most `max_solve_time`).
 
