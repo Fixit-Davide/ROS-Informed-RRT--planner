@@ -159,7 +159,10 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
 
 A goal below `bounds.min` z, such as RViz's z = 0, is flown at the navigator's
 `default_goal_altitude`. Goals outside `bounds` are clamped into them, up to `bounds.ceiling`
-in z. Cancelling the action stops the drone along its path and hovers.
+in z. Cancelling the action stops the drone along its path and hovers. At the goal the drone
+lands (`navigator.on_goal_reached: land`; `hover` keeps it up), and the next goal takes it
+off again. On a low battery it flies home around obstacles and lands
+([navigator](../uav_navigator/README.md#at-the-goal-and-on-a-low-battery)).
 
 ## How the servers communicate
 
@@ -361,7 +364,10 @@ reports WARN `inactive`.
 
 - **Flight limits, in flight:** `ros2 param set /controller_server path_follower.max_speed 1.0`
   (also `max_accel`, `max_lateral_accel`, `max_jerk`, `corner_deviation`, `max_yaw_rate`,
-  `heading_tolerance`, `yaw_lookahead`, `tracking_lag_*`).
+  `heading_tolerance`, `yaw_lookahead`, `tracking_lag_*`, `px4_position_gain`: keep PX4's
+  catch-up within `max_speed`, off by default).
+- **At the goal, low battery:** `navigator.on_goal_reached` (`land` / `hover`),
+  `navigator.return_home.*` (below which charge, or at PX4's warning, to fly home and land).
 - **Unknown space:** `controller_server.seen_space.*` (stop within seen space, crawl into
   the rest; `climb_lead` on steep climbs), `map_server.unsee_below_new` / `unsee_max_range` (the space under a new obstacle
   up close counts as unseen).

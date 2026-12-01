@@ -32,6 +32,8 @@ A\* route (blue), the local path (green, Informed-RRT\* then) and the track flow
   dodging what comes at the vehicle.
 - **Recoveries** driven by a BehaviorTree.CPP tree: wait for moving objects to pass, climb to
   see over what blocks the way, or back up.
+- **Landing and return home:** the drone lands at the goal (PX4's Land mode) and takes off
+  for the next one; on a low battery it flies home around obstacles and lands there.
 - **A real PX4 flight mode:** "UAV Nav" shows up in QGroundControl and on the RC switch next
   to PX4's own modes; PX4's failsafes and the pilot always take precedence. OFFBOARD works
   too.

@@ -58,6 +58,12 @@ Navigator::Navigator(const rclcpp::NodeOptions & options)
           r.successful = false;
           r.reason = p.get_name() + " must be finite";
         }
+        if (p.get_name() == "return_home.battery_remaining" &&
+          !(p.as_double() >= 0.0 && p.as_double() <= 1.0))
+        {
+          r.successful = false;
+          r.reason = "return_home.battery_remaining must be in [0, 1]";
+        }
       }
       return r;
     });
@@ -69,9 +75,20 @@ Navigator::Navigator(const rclcpp::NodeOptions & options)
           RCLCPP_INFO(get_logger(), "Goals without a height now fly at %.1f m", default_goal_altitude_);
         } else if (p.get_name() == "clicked_point_offset") {
           clicked_offset_ = p.as_double();
+        } else if (p.get_name() == "return_home.battery_remaining") {
+          return_battery_ = p.as_double();
+          RCLCPP_INFO(get_logger(), "Returning home below %.0f %% battery", 100.0 * return_battery_);
         }
       }
     });
+  // At the goal: "land" (PX4's Land mode, through the controller) or "hover".
+  declare_parameter<std::string>("on_goal_reached", "land");
+  // Fly home and land below this battery charge (0..1; 0: off; settable at runtime), or at
+  // PX4's low warning.
+  declare_parameter<double>("return_home.battery_remaining", 0.25);
+  declare_parameter<bool>("return_home.on_battery_warning", true);
+  declare_parameter<std::string>("services.land", "/controller_server/land");
+  declare_parameter<std::string>("services.takeoff", "/controller_server/takeoff");
   declare_parameter<double>("bt.loop_rate_hz", 20.0);
   declare_parameter<int>("bt.groot_port", 0);  // > 0: live view in Groot2 on this port
   declare_parameter<double>("diagnostics.controller_state_timeout", 2.0);
@@ -108,6 +125,15 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
     RCLCPP_ERROR(get_logger(), "bt.loop_rate_hz must be > 0");
     return CallbackReturn::FAILURE;
   }
+  on_goal_reached_ = get_parameter("on_goal_reached").as_string();
+  if (on_goal_reached_ != "land" && on_goal_reached_ != "hover") {
+    RCLCPP_ERROR(get_logger(), "on_goal_reached must be \"land\" or \"hover\"");
+    return CallbackReturn::FAILURE;
+  }
+  return_battery_ = get_parameter("return_home.battery_remaining").as_double();
+  return_on_warning_ = get_parameter("return_home.on_battery_warning").as_bool();
+  land_service_ = get_parameter("services.land").as_string();
+  takeoff_service_ = get_parameter("services.takeoff").as_string();
 
   tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
   tf_buffer_->setCreateTimerInterface(std::make_shared<tf2_ros::CreateTimerROS>(
@@ -151,8 +177,10 @@ Navigator::CallbackReturn Navigator::on_configure(const rclcpp_lifecycle::State 
   const std::string groot =
     groot_port_ > 0 ? ", Groot2 on port " + std::to_string(groot_port_) : std::string();
   RCLCPP_INFO(
-    get_logger(), "Configured: behavior tree %s, ticked at %.0f Hz%s", bt_xml_file_.c_str(),
-    loop_rate_, groot.c_str());
+    get_logger(), "Configured: behavior tree %s, ticked at %.0f Hz%s; at the goal: %s; home "
+    "below %.0f %% battery%s", bt_xml_file_.c_str(), loop_rate_, groot.c_str(),
+    on_goal_reached_.c_str(), 100.0 * return_battery_,
+    return_on_warning_ ? " or at PX4's low warning" : "");
   return CallbackReturn::SUCCESS;
 }
 
@@ -165,6 +193,8 @@ Navigator::CallbackReturn Navigator::on_activate(const rclcpp_lifecycle::State &
       last_state_time_ = now();
       blackboard_->set<ControllerState>("controller_state", *m);
     });
+  land_client_ = create_client<std_srvs::srv::Trigger>(land_service_);
+  takeoff_client_ = create_client<std_srvs::srv::Trigger>(takeoff_service_);
   goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     goal_topic_, rclcpp::QoS(1),
     [this](geometry_msgs::msg::PoseStamped::SharedPtr m) {goalTopicCallback(m);});
@@ -195,6 +225,8 @@ Navigator::CallbackReturn Navigator::on_deactivate(const rclcpp_lifecycle::State
   goal_sub_.reset();
   clicked_sub_.reset();
   state_sub_.reset();
+  land_client_.reset();
+  takeoff_client_.reset();
   controller_state_.reset();
   last_state_time_.reset();
   return CallbackReturn::SUCCESS;
@@ -256,7 +288,7 @@ void Navigator::clickedPointCallback(const geometry_msgs::msg::PointStamped::Sha
   pose.pose.position.z += clicked_offset_;
   pose.pose.orientation.w = 1.0;
   const auto g = toMapGoal(pose);
-  if (!g) {return;}
+  if (!g || refuseWhileReturning(clicked_topic_)) {return;}
   if (nav_goal_) {finishNavigation(false, kNavUnknown, "replaced by a goal on " + clicked_topic_);}
   startNavigation(*g);
 }
@@ -264,13 +296,20 @@ void Navigator::clickedPointCallback(const geometry_msgs::msg::PointStamped::Sha
 void Navigator::goalTopicCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
 {
   const auto g = toMapGoal(*msg);
-  if (!g) {return;}
+  if (!g || refuseWhileReturning(goal_topic_)) {return;}
   if (nav_goal_) {finishNavigation(false, kNavUnknown, "replaced by a goal on " + goal_topic_);}
   startNavigation(*g);
 }
 
 void Navigator::acceptNavigation(const std::shared_ptr<NavGoalHandle> & gh)
 {
+  if (refuseWhileReturning("navigate_to_pose")) {
+    auto r = std::make_shared<NavigateToPose::Result>();
+    r->error_code = kNavUnknown;
+    r->error_msg = returning_home_ ? "battery low: returning home" : "battery low";
+    gh->abort(r);
+    return;
+  }
   const auto g = toMapGoal(gh->get_goal()->pose);
   if (!g) {
     auto r = std::make_shared<NavigateToPose::Result>();
@@ -365,17 +404,117 @@ void Navigator::tickTree()
   }
   if (status == BT::NodeStatus::SUCCESS) {
     navigating_ = false;
+    if (returning_home_) {
+      requestLand("home");
+    } else if (on_goal_reached_ == "land") {
+      requestLand("goal reached");
+    }
     finishNavigation(true, 0, "");
   } else if (status == BT::NodeStatus::FAILURE) {
     navigating_ = false;
     const std::string why = blackboard_->get<std::string>("error_msg");
     RCLCPP_WARN(get_logger(), "Navigation aborted: %s", why.empty() ? "tree failed" : why.c_str());
+    if (returning_home_) {requestLand("home cannot be reached");}
     finishNavigation(false, kNavUnknown, why);
   }
 }
 
+bool Navigator::refuseWhileReturning(const std::string & source)
+{
+  // Landed already (the tick that notices it may not have run yet).
+  if (controller_state_ && controller_state_->state == ControllerState::PRE_OFFBOARD) {
+    returning_home_ = false;
+  }
+  if (returning_home_) {
+    RCLCPP_WARN(get_logger(), "Goal on %s refused: battery low, returning home", source.c_str());
+    return true;
+  }
+  // On the ground with too little battery to go anywhere (the controller would not arm).
+  const auto & cs = controller_state_;
+  if (cs && cs->state == ControllerState::PRE_OFFBOARD && return_battery_ > 0.0 &&
+    cs->battery_valid && cs->battery_remaining < return_battery_)
+  {
+    RCLCPP_WARN(
+      get_logger(), "Goal on %s refused: battery low (%.0f %%)", source.c_str(),
+      100.0 * cs->battery_remaining);
+    return true;
+  }
+  return false;
+}
+
+void Navigator::requestLand(const std::string & why)
+{
+  if (!land_client_ || !land_client_->service_is_ready()) {
+    RCLCPP_ERROR(get_logger(), "%s: cannot land, %s is not available", why.c_str(), land_service_.c_str());
+    return;
+  }
+  RCLCPP_INFO(get_logger(), "%s: landing", why.c_str());
+  land_client_->async_send_request(
+    std::make_shared<std_srvs::srv::Trigger::Request>(),
+    [this](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture f) {
+      const auto r = f.get();
+      if (!r->success) {RCLCPP_WARN(get_logger(), "Landing refused: %s", r->message.c_str());}
+    });
+}
+
+void Navigator::requestTakeoff()
+{
+  const rclcpp::Time t = now();
+  if (last_takeoff_request_ && (t - *last_takeoff_request_).seconds() < 2.0) {return;}
+  last_takeoff_request_ = t;
+  if (!takeoff_client_ || !takeoff_client_->service_is_ready()) {return;}
+  RCLCPP_INFO(get_logger(), "On the ground: asking for a takeoff");
+  takeoff_client_->async_send_request(
+    std::make_shared<std_srvs::srv::Trigger::Request>(),
+    [this](rclcpp::Client<std_srvs::srv::Trigger>::SharedFuture f) {
+      const auto r = f.get();
+      if (!r->success) {RCLCPP_WARN(get_logger(), "Takeoff: %s", r->message.c_str());}
+    });
+}
+
+void Navigator::checkBattery()
+{
+  if (!controller_state_) {return;}
+  const auto & cs = *controller_state_;
+  // Back on the ground: the return is over (a low battery keeps the controller from arming).
+  if (cs.state == ControllerState::PRE_OFFBOARD) {returning_home_ = false;}
+  const bool airborne = cs.state == ControllerState::HOVER ||
+    cs.state == ControllerState::FOLLOW_PATH || cs.state == ControllerState::TAKEOFF;
+  if (returning_home_ || !airborne) {return;}
+  const bool below = return_battery_ > 0.0 && cs.battery_valid &&
+    cs.battery_remaining < return_battery_;
+  // BatteryStatus WARNING_LOW = 1 (WARNING_CHARGING = 5 is not a warning).
+  const bool warned = return_on_warning_ && cs.battery_warning >= 1 && cs.battery_warning != 5;
+  if (!below && !warned) {return;}
+  returning_home_ = true;
+  const std::string level = cs.battery_valid ?
+    std::to_string(static_cast<int>(100.f * cs.battery_remaining + 0.5f)) + " %" : "unknown";
+  if (nav_goal_) {finishNavigation(false, kNavUnknown, "battery low (" + level + "): returning home");}
+  if (!cs.home_set) {
+    RCLCPP_WARN(get_logger(), "Battery low (%s) and no home known: landing here", level.c_str());
+    stopNavigation("Battery low");
+    requestLand("battery low");
+    return;
+  }
+  Eigen::Vector3d home(cs.home.x, cs.home.y, default_goal_altitude_);
+  Eigen::Vector3d top = bounds_max_;
+  top.z() = ceiling_;
+  home = home.cwiseMax(bounds_min_).cwiseMin(top);
+  RCLCPP_WARN(
+    get_logger(), "Battery low (%s): returning home to [%.1f, %.1f] and landing", level.c_str(),
+    home.x(), home.y());
+  startNavigation(home);
+}
+
 void Navigator::tick()
 {
+  checkBattery();
+  // A navigation while the vehicle waits on the ground after a landing: take off again.
+  if (navigating_ && controller_state_ && controller_state_->state == ControllerState::PRE_OFFBOARD &&
+    controller_state_->on_ground_hold)
+  {
+    requestTakeoff();
+  }
   if (nav_goal_ && nav_goal_->is_canceling()) {
     stopNavigation("Navigation canceled");
     finishNavigation(false, kNavUnknown, "canceled");

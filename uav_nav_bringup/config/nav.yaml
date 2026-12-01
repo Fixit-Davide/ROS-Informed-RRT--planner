@@ -338,6 +338,18 @@ navigator:
   ros__parameters:
     default_goal_altitude: 2.0        # [m] goals without a height (RViz 2D goal); settable at runtime
     clicked_point_offset: 1.0         # [m] a /clicked_point goal flies this far above the point
+    # At the goal: land (PX4's Land mode; the next goal takes off again) or hover.
+    on_goal_reached: land
+    # Battery low: abort the navigation, fly home (where it armed, at default_goal_altitude)
+    # around obstacles and land there; goals are refused meanwhile. Below this charge (0..1,
+    # 0: off), or at PX4's low-battery warning (BAT_LOW_THR). PX4's own failsafe (critical:
+    # straight home) stays as the last resort.
+    return_home:
+      battery_remaining: 0.25
+      on_battery_warning: true
+    services:
+      land: /controller_server/land
+      takeoff: /controller_server/takeoff
     topics:
       goal: /goal_pose                # RViz2 "2D Goal Pose"
       clicked_point: /clicked_point   # RViz2 "Publish Point" ("" : off)

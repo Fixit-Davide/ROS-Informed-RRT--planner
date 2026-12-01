@@ -23,6 +23,15 @@
 // what blocks the way (and let the next plans use the volume up to bounds.ceiling), or back up
 // along the way flown, in turn, then try again.
 //
+// At the goal the vehicle lands (on_goal_reached: land; hover keeps it in the air): the
+// controller's ~/land, PX4's Land mode. A goal that comes while it is on the ground after that
+// asks the controller to take off again (~/takeoff). When the battery runs low
+// (return_home.battery_remaining, or PX4's low-battery warning) the navigation in progress is
+// aborted and the vehicle flies home (where it armed, at default_goal_altitude) the same way,
+// around obstacles, and lands there; new goals are refused meanwhile. Without a home, or if
+// home cannot be reached, it lands where it is. PX4's own battery failsafe (critical level:
+// return straight home) stays behind this as the last resort.
+//
 // Goals have a height: NavigateToPose and /goal_pose use their z (clamped to bounds.min z ..
 // bounds.ceiling; a z below bounds.min, like RViz's 2D goal, takes default_goal_altitude,
 // which can be changed at runtime), and a point clicked in RViz (topics.clicked_point,
@@ -47,6 +56,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <std_srvs/srv/trigger.hpp>
 #include <tf2_ros/buffer.hpp>
 #include <tf2_ros/transform_listener.hpp>
 
@@ -85,6 +95,13 @@ private:
   void finishNavigation(bool success, uint16_t code, const std::string & msg);
   // Halts the tree (its nodes cancel what they started: the vehicle brakes and hovers).
   void stopNavigation(const std::string & why);
+  // Refuses new goals while the vehicle returns home, or waits on the ground with a low
+  // battery; true if refused.
+  bool refuseWhileReturning(const std::string & source);
+  void requestLand(const std::string & why);
+  void requestTakeoff();
+  // Battery low (return_home.*): abort what runs, fly home and land.
+  void checkBattery();
 
   // ---- tree ----
   void tick();  // timer: navigation cancel, one tree tick, NavigateToPose feedback
@@ -97,6 +114,9 @@ private:
   Eigen::Vector3d bounds_min_, bounds_max_;
   double default_goal_altitude_{2.0}, loop_rate_{20.0}, state_timeout_{2.0};
   double ceiling_{4.0}, clicked_offset_{1.0};
+  std::string on_goal_reached_{"land"};  // land or hover
+  double return_battery_{0.25};          // return_home.battery_remaining (0: off)
+  bool return_on_warning_{true};         // return_home.on_battery_warning
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr param_cb_;
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr param_check_;
   int groot_port_{0};
@@ -105,6 +125,8 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr clicked_sub_;
   rclcpp::Subscription<ControllerState>::SharedPtr state_sub_;
+  rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr land_client_, takeoff_client_;
+  std::string land_service_, takeoff_service_;
   rclcpp_action::Server<NavigateToPose>::SharedPtr nav_server_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
@@ -127,6 +149,8 @@ private:
   std::optional<ControllerState> controller_state_;
   std::optional<rclcpp::Time> last_state_time_;
   std::string last_result_;       // outcome of the last navigation, for diagnostics
+  bool returning_home_{false};    // battery low: flying home, then landing
+  std::optional<rclcpp::Time> last_takeoff_request_;
 };
 
 }  // namespace uav_navigator
