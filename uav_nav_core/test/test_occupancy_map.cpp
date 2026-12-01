@@ -407,3 +407,86 @@ TEST(CollisionWorld, WayOutOfAnObstacle)
   // Not enough room within the reach: nothing.
   EXPECT_FALSE(uav_nav_core::findWayOut(w, {4.9, 0.0, 2.0}, 0.3, 0.3, 0.5, 6.5));
 }
+
+namespace
+{
+
+// Largest distance of the polyline's points from the corner point `v`'s straight path, and
+// whether every point but the ends lies at distance r from some centre (an arc).
+double distanceToCorner(const std::vector<Eigen::Vector3d> & pts, const Eigen::Vector3d & v)
+{
+  double d = 1e9;
+  for (const auto & p : pts) {d = std::min(d, (p - v).norm());}
+  return d;
+}
+
+}  // namespace
+
+TEST(RoundCorners, ACornerInOpenSpaceBecomesAnArcOfMaxRadius)
+{
+  CollisionWorld world(nullptr, {1.2, 1.2, 0.9});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  uav_nav_core::CornerRounding o;
+  o.max_radius = 2.0;
+  const auto out = uav_nav_core::roundCorners(world, l, o);
+  ASSERT_GT(out.size(), 5u);
+  EXPECT_TRUE(out.front().isApprox(l.front()));
+  EXPECT_TRUE(out.back().isApprox(l.back()));
+  // The arc of radius 2 around (2, -2): its points are 2 m from the centre, and it passes
+  // r (sqrt(2) - 1) = 0.83 m from the corner.
+  const Eigen::Vector3d c(2.0, -2.0, 2.0);
+  for (size_t i = 1; i + 1 < out.size(); ++i) {EXPECT_NEAR((out[i] - c).norm(), 2.0, 1e-9);}
+  EXPECT_NEAR(distanceToCorner(out, l[1]), 2.0 * (std::sqrt(2.0) - 1.0), 1e-9);
+  EXPECT_LT(uav_nav_core::polylineLength(out), uav_nav_core::polylineLength(l));
+  // Consecutive points at most `step` apart along the arc.
+  for (size_t i = 2; i + 2 < out.size(); ++i) {EXPECT_LE((out[i] - out[i - 1]).norm(), 0.2 + 1e-9);}
+}
+
+TEST(RoundCorners, AnObstacleInsideTheTurnShrinksTheArc)
+{
+  // A box inside the turn, 1 m from both legs.
+  CollisionWorld world(
+    nullptr, {1.2, 1.2, 0.9}, {Eigen::AlignedBox3d(Eigen::Vector3d(1.0, -3.0, 0.0), Eigen::Vector3d(3.0, -1.0, 4.0))});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  ASSERT_TRUE(world.isSegmentFree(l[0], l[1], 0.05));
+  ASSERT_TRUE(world.isSegmentFree(l[1], l[2], 0.05));
+  uav_nav_core::CornerRounding o;
+  o.max_radius = 2.0;
+  const auto out = uav_nav_core::roundCorners(world, l, o);
+  for (size_t i = 1; i < out.size(); ++i) {EXPECT_TRUE(world.isSegmentFree(out[i - 1], out[i], 0.05));}
+  // Radius 2 would graze the box; 1 m fits.
+  const double d = distanceToCorner(out, l[1]);
+  EXPECT_NEAR(d, 1.0 * (std::sqrt(2.0) - 1.0), 1e-9);
+}
+
+TEST(RoundCorners, ShortSegmentsAndNoRoomKeepTheShape)
+{
+  CollisionWorld world(nullptr, {1.2, 1.2, 0.9});
+  uav_nav_core::CornerRounding o;
+  // Zig-zag with 1 m legs: each corner gets at most half a leg, r = 0.5 / tan(45 deg).
+  const std::vector<Eigen::Vector3d> zz{{0, 0, 2}, {1, 0, 2}, {1, 1, 2}, {2, 1, 2}, {2, 2, 2}};
+  const auto out = uav_nav_core::roundCorners(world, zz, o);
+  EXPECT_TRUE(out.front().isApprox(zz.front()));
+  EXPECT_TRUE(out.back().isApprox(zz.back()));
+  EXPECT_NEAR(distanceToCorner(out, zz[2]), 0.5 * (std::sqrt(2.0) - 1.0), 1e-9);
+  // A straight line and a reversal are left alone; off leaves everything alone.
+  const std::vector<Eigen::Vector3d> straight{{0, 0, 2}, {1, 0, 2}, {3, 0, 2}};
+  EXPECT_EQ(uav_nav_core::roundCorners(world, straight, o).size(), 3u);
+  const std::vector<Eigen::Vector3d> back{{0, 0, 2}, {3, 0, 2}, {1, 0, 2}};
+  EXPECT_EQ(uav_nav_core::roundCorners(world, back, o).size(), 3u);
+  o.max_radius = 0.0;
+  EXPECT_EQ(uav_nav_core::roundCorners(world, zz, o).size(), zz.size());
+}
+
+TEST(RoundCorners, NoFreeArcKeepsTheCorner)
+{
+  // Obstacles hugging the inside of the corner: no arc of min_radius fits.
+  CollisionWorld world(
+    nullptr, {1.2, 1.2, 0.9}, {Eigen::AlignedBox3d(Eigen::Vector3d(0.61, -3.0, 0.0), Eigen::Vector3d(3.0, -0.61, 4.0))});
+  const std::vector<Eigen::Vector3d> l{{0, -5, 2}, {0, 0, 2}, {5, 0, 2}};
+  ASSERT_TRUE(world.isSegmentFree(l[0], l[1], 0.05));
+  ASSERT_TRUE(world.isSegmentFree(l[1], l[2], 0.05));
+  const auto out = uav_nav_core::roundCorners(world, l, uav_nav_core::CornerRounding{});
+  ASSERT_EQ(out.size(), 3u);
+  EXPECT_TRUE(out[1].isApprox(l[1]));
+}

@@ -87,6 +87,26 @@ std::optional<double> firstUnseen(
 std::vector<Eigen::Vector3d> shortcut(
   const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline, double step);
 
+// Corner rounding: every corner of the polyline (turn of at least min_turn [rad]) is replaced
+// by a circular arc, tangent to both segments, sampled every `step` along it. The radius is
+// the largest up to max_radius that the segments allow (half of each, all of the first and
+// last) and whose chords the box can fly (isSegmentFree every check_step); it is halved until
+// it fits, and a corner with no arc of at least min_radius that fits is kept as it is. The
+// result is free wherever the input was, starts and ends at the same points, and is no
+// longer. A follower that limits lateral acceleration can take the arcs at
+// sqrt(max_lateral_accel * radius) instead of slowing for a sharp corner.
+struct CornerRounding
+{
+  double max_radius{2.0};   // [m] 0: off
+  double min_radius{0.3};   // [m]
+  double step{0.2};         // [m] arc sampling
+  double check_step{0.1};   // [m] collision check step along the chords
+  double min_turn{0.05};    // [rad] smaller bends are kept as vertices
+};
+std::vector<Eigen::Vector3d> roundCorners(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline,
+  const CornerRounding & options);
+
 // The first point of the polyline (sampled every `step`) higher than above_z that is over an
 // obstacle (isAboveObstacle down to z_floor) with less than min_fraction of the robot box
 // seen, or nothing (also with min_fraction <= 0). A route over a wall whose top the sensors have not seen is blocked as soon as more
