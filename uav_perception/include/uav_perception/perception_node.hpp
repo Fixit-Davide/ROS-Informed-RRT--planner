@@ -9,8 +9,12 @@
 //    of view or seen only in part is published where its velocity predicts it, its box grown
 //    by coast_growth * speed * the time since it was last fully seen (it may have turned).
 // Its "seen free" test uses the map server's map (map_source, as for the other servers).
-// topics.extra_clouds (the front depth camera's cloud) are not tracked: their points inside a
-// moving object's box (where the lidar tracks predict it) are removed, the rest go out on
+// topics.extra_clouds (the front depth camera's cloud) have a tracker of their own
+// (camera_tracking.*, on every stride-th pixel of each row and column): the camera sees what
+// is close in front and below the lidar's view (a person walking up under the drone), which
+// the lidar tracks only predict. Its moving objects go out with the lidar's, unless a lidar
+// track already covers them. Points of either sensor inside a moving object's box (of either
+// tracker, where it is predicted) are removed; the rest of the extra clouds go out on
 // topics.static_cloud too, in their own frame, so the map server maps both sensors.
 #ifndef UAV_PERCEPTION__PERCEPTION_NODE_HPP_
 #define UAV_PERCEPTION__PERCEPTION_NODE_HPP_
@@ -88,9 +92,20 @@ private:
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> map_;
   std::vector<Eigen::Vector3d> points_;  // usable points of the scan, map frame
   std::vector<size_t> index_;            // their index in the scan
-  std::optional<double> last_pose_time_;  // sensor pose of the last scan
-  Eigen::Matrix3d last_rotation_{Eigen::Matrix3d::Identity()};
-  Eigen::Vector3d last_origin_{Eigen::Vector3d::Zero()};
+  struct SensorPose
+  {
+    std::optional<double> time;
+    Eigen::Matrix3d rotation{Eigen::Matrix3d::Identity()};
+    Eigen::Vector3d origin{Eigen::Vector3d::Zero()};
+  };
+  // Steady (not turning or climbing fast, steady.*) since the sensor's last scan; updates pose.
+  bool steadySince(SensorPose & pose, double t, const Eigen::Matrix3d & rot, const Eigen::Vector3d & origin) const;
+  // The camera tracker's moving objects (camera_tracking.*); null when off.
+  std::unique_ptr<ObstacleTracker> camera_tracker_;
+  SensorPose lidar_pose_, camera_pose_;
+  int camera_stride_{4};
+  double camera_duplicate_margin_{0.3};  // [m] a camera track this close to a lidar one is it
+  static constexpr uint32_t kCameraIdOffset = 1u << 20;
 
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr static_pub_;
   rclcpp_lifecycle::LifecyclePublisher<uav_nav_msgs::msg::DynamicObstacleArray>::SharedPtr obstacles_pub_;
@@ -114,6 +129,7 @@ private:
   size_t scans_{0}, diag_scans_{0}, removed_points_{0}, diag_points_{0}, unsteady_scans_{0};
   double diag_ms_{0.0};
   size_t extra_scans_{0}, diag_extra_scans_{0}, extra_removed_{0};
+  size_t camera_published_{0};  // camera-only moving-object messages
   double diag_extra_ms_{0.0};
   std::optional<rclcpp::Time> last_scan_time_;
 };

@@ -61,9 +61,16 @@ wraps it.
   (0.6 rad/s) or climbs faster than `steady.max_vertical_speed` (0.8 m/s) neither adds to nor
   takes away a track's votes. Those are the moments the pose, and so where the scan lands in
   the map, is least certain, and when a wall's pieces seemed to slide.
-- **Other sensors:** the depth camera's cloud (`topics.extra_clouds`) is not tracked; its
-  points inside a moving object's box (plus `extra_clouds_margin`, 0.2 m) are removed, and
-  the rest goes to `/static_points` with the lidar scans.
+- **Depth camera** (`topics.extra_clouds`, `camera_tracking.*`): a second tracker, with
+  the same `tracker.*` options, runs on every `camera_tracking.stride`-th pixel (4: about
+  4800 of the 320×240 points, near the lidar's count) of the front camera's cloud, with the
+  camera's lower view edge (`camera_tracking.fov_down`, 0.567 rad) in place of the lidar's.
+  The camera sees what is close in front and below the lidar's view, which the lidar tracks
+  only predict. Its moving objects go out with the lidar's (ids from 2²⁰ up) unless a lidar
+  track's box is within `camera_tracking.duplicate_margin` (0.3 m) of theirs. Points of
+  either sensor inside a moving object's box of either tracker (plus `extra_clouds_margin`,
+  0.2 m) are not mapped; the rest of the camera cloud goes to `/static_points` with the lidar
+  scans. RViz shows the camera's boxes under `camera_moving` / `camera_tracked`.
 
 ## Flying objects
 
@@ -125,12 +132,13 @@ tour. For `mixed_field`, see the [navigator](../uav_navigator/README.md#measured
 
 `perception: perception` on `/diagnostics` turns WARN with no scan for 1 s, or no map yet
 (nothing can be confirmed moving). It reports the moving objects, tracked clusters, points
-removed per scan and processing time.
+removed per scan and processing time, and the camera tracker's moving objects and how many
+camera-only ones went out.
 
 ## Known issues
 
-- **Below the lidar:** the 16-channel lidar sees ±15°. In front, the depth camera maps what
-  is below that; to the sides and behind, a person closer than about 2 m is below the lidar's
+- **Below the lidar:** the 16-channel lidar sees ±15°. In front, the depth camera maps and
+  tracks what is below that; to the sides and behind, a person closer than about 2 m is below the lidar's
   view; their track coasts on its last velocity while predicted there (8 s at most). A
   person who turns while hidden is where the prediction is not. Fly higher than the people
   around, or with a wider sensor.

@@ -147,6 +147,14 @@ perception:
     steady:
       max_turn_rate: 0.6              # [rad/s]
       max_vertical_speed: 0.8         # [m/s]
+    # A tracker of its own on the depth camera's cloud (topics.extra_clouds): what is close in
+    # front and below the lidar's view (a person walking up under the drone). Same tracker.*
+    # options; its moving objects go out with the lidar's unless a lidar track covers them.
+    camera_tracking:
+      enabled: true
+      stride: 4                       # every 4th pixel of every 4th row (~4800 of 320x240)
+      fov_down: 0.567                 # [rad] lower edge of the camera's view (65 deg vertical)
+      duplicate_margin: 0.3           # [m] a camera box this close to a lidar box is the same
 
 # Two levels: a global route over the whole planning volume, then the local planner plans the
 # flyable path along its first local.horizon metres, inside a window around that part of it.

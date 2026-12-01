@@ -381,7 +381,8 @@ reports WARN `inactive`.
   `navigate_segments_wait_and_retry.xml` only hovers and retries. `navigator.bt.groot_port`
   > 0 shows the tree live in Groot2.
 - **Moving objects:** `perception.tracker.*` (what counts as moving, and as flying:
-  `floating_clearance`, `view_margin`, `floating_confirm`), `dynamic_obstacles.*`
+  `floating_clearance`, `view_margin`, `floating_confirm`), `perception.camera_tracking.*`
+  (the depth camera's own tracker), `dynamic_obstacles.*`
   under `/**` (prediction time, margin; an empty `topic` turns them off everywhere),
   `controller_server.dodge.*` (rising out of the way of one that comes at the vehicle),
   `controller_server.escape.*` (stepping out of the way of an untracked obstacle that comes

@@ -21,8 +21,9 @@ A\* route (blue), the local path (green, Informed-RRT\* then) and the track flow
 - **3D mapping** from a 3D lidar and a front depth camera into a
   [Bonxai](https://github.com/facontidavide/Bonxai) occupancy map, shared zero-copy between
   the servers.
-- **Moving-object tracking:** people, carts and flying objects are found in the scans,
-  tracked with their velocity, left out of the map, and planned around where they are going.
+- **Moving-object tracking:** people, carts and flying objects are found in the lidar scans
+  and the depth camera's cloud, tracked with their velocity, left out of the map, and planned
+  around where they are going.
 - **Two-level planning:** a global A\* route over the whole volume and a local
   AIT\* path along it (OMPL), a few metres at a time; long detours are flown over.
 - **Smooth flight:** paths are flown as jerk-limited trajectories with feed-forward, and new
@@ -171,8 +172,8 @@ argument are in the [bringup README](uav_nav_bringup/README.md#run).
   sliding door closing), the space under it now counts as unseen until the sensors see
   through it. The SITL door runs never reproduced the old duck-under, with or without it, so
   the fix is checked by unit tests only.
-- **Below the lidar:** to the sides and behind, a person closer than about 2 m is below the
-  lidar's ±15° view and is followed by prediction only.
+- **Below the lidar:** to the sides and behind (the depth camera covers the front), a person
+  closer than about 2 m is below the lidar's ±15° view and is followed by prediction only.
 - **Flying objects:** a moving object keeps its own height only once the lidar has seen the
   space under it empty on 3 scans in a row; until then its box reaches the ground.
 - **Measured in simulation:** every number in these READMEs comes from PX4 SITL; the depth
