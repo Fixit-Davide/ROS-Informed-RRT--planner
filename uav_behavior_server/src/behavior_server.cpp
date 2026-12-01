@@ -36,6 +36,7 @@ BehaviorServer::BehaviorServer(const rclcpp::NodeOptions & options)
   declare_parameter<std::string>("follow_path_action", "follow_path");
   declare_parameter<double>("rate_hz", 10.0);
   declare_parameter<double>("hover_timeout", 5.0);
+  declare_parameter<double>("blocked_timeout", 3.0);
   declare_parameter<double>("climb.step", 0.1);
   declare_parameter<double>("climb.min_height", 0.3);
   declare_parameter<bool>("climb.require_seen", true);
@@ -68,6 +69,7 @@ BehaviorServer::CallbackReturn BehaviorServer::on_configure(const rclcpp_lifecyc
   follow_action_ = get_parameter("follow_path_action").as_string();
   rate_hz_ = get_parameter("rate_hz").as_double();
   hover_timeout_ = get_parameter("hover_timeout").as_double();
+  blocked_timeout_ = get_parameter("blocked_timeout").as_double();
   climb_step_ = get_parameter("climb.step").as_double();
   climb_min_height_ = get_parameter("climb.min_height").as_double();
   climb_require_seen_ = get_parameter("climb.require_seen").as_bool();
@@ -111,11 +113,15 @@ typename rclcpp_action::Server<ActionT>::SharedPtr BehaviorServer::makeServer(
     [](const std::shared_ptr<GoalHandle>) {return rclcpp_action::CancelResponse::ACCEPT;},
     [this, kind, slot, name](const std::shared_ptr<GoalHandle> gh) {
       if (job_) {
-        auto r = std::make_shared<typename ActionT::Result>();
-        r->error_code = ActionT::Result::BUSY;
-        r->error_msg = std::string(kindName(job_->kind)) + " is running";
-        gh->abort(r);
-        return;
+        // The newest request wins, as in Nav2: the tree gave up on the running behaviour (its
+        // timeout) and its cancel may not have arrived yet. Refusing here made every
+        // recovery after it fail at once ("climb is running") and aborted the navigation.
+        // The new job starts by waiting for the vehicle to hover, so it begins after the
+        // controller has braked to a stop on the old one's path.
+        RCLCPP_WARN(
+          get_logger(), "Behavior %s preempts %s", name.c_str(), kindName(job_->kind));
+        cancelFollow();
+        finish(Climb::Result::CANCELED, "preempted by " + name);
       }
       Job job;
       job.kind = kind;
@@ -252,11 +258,35 @@ bool BehaviorServer::sendPath(const std::vector<Eigen::Vector3d> & path)
       if (!gh) {job_->follow_error = "the controller rejected the path"; return;}
       job_->follow = gh;
     };
+  opts.feedback_callback = [this, seq](
+    rclcpp_action::ClientGoalHandle<FollowPath>::SharedPtr,
+    const std::shared_ptr<const FollowPath::Feedback> fb) {
+      if (!job_ || job_->seq != seq) {return;}
+      if (!fb->blocked) {
+        job_->blocked_since.reset();
+      } else if (!job_->blocked_since) {
+        job_->blocked_since = now();
+      }
+    };
   opts.result_callback = [this, seq](const rclcpp_action::ClientGoalHandle<FollowPath>::WrappedResult & r) {
       if (!job_ || job_->seq != seq) {return;}
       job_->follow_result = r;
     };
   follow_client_->async_send_goal(g, opts);
+  return true;
+}
+
+bool BehaviorServer::blockedTooLong(const rclcpp::Time & t)
+{
+  if (!job_ || !job_->blocked_since || blocked_timeout_ <= 0.0) {return false;}
+  const double blocked = (t - *job_->blocked_since).seconds();
+  if (blocked < blocked_timeout_) {return false;}
+  // The controller holds before the block and waits: a moving object sitting in the way, or
+  // a voxel mapped on the path. Waiting out the tree's timeout only delays the next recovery.
+  cancelFollow();
+  char why[96];
+  std::snprintf(why, sizeof(why), "path blocked for %.1f s", blocked);
+  finish(Climb::Result::CONTROLLER_FAILED, why);
   return true;
 }
 
@@ -382,6 +412,7 @@ void BehaviorServer::tickClimb(const rclcpp::Time & t)
       auto fb = std::make_shared<Climb::Feedback>();
       fb->altitude = controller_ ? controller_->position.z : 0.0;
       job.climb->publish_feedback(fb);
+      if (blockedTooLong(t)) {return;}
       if (job.follow_error) {
         finish(Climb::Result::CONTROLLER_FAILED, *job.follow_error);
       } else if (job.follow_result) {
@@ -447,6 +478,7 @@ void BehaviorServer::tickBackUp(const rclcpp::Time & t)
         fb->distance_remaining = std::max(0.0, job.path_length - (toVec(controller_->position) - job.origin).norm());
       }
       job.back_up->publish_feedback(fb);
+      if (blockedTooLong(t)) {return;}
       if (job.follow_error) {
         finish(BackUp::Result::CONTROLLER_FAILED, *job.follow_error);
       } else if (job.follow_result) {

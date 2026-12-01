@@ -321,6 +321,9 @@ behavior_server:
       controller_state: /controller_server/state
     follow_path_action: follow_path   # climb and back_up fly through the controller
     hover_timeout: 5.0                # [s] for the controller to stop and hover first
+    # [s] A climb or back-up whose path the controller reports blocked this long in a row
+    # (a moving object holding it) fails, so the tree's next recovery starts (0: off).
+    blocked_timeout: 3.0
     climb:
       step: 0.1                       # [m]
       min_height: 0.3                 # [m] less room above than this: the climb fails

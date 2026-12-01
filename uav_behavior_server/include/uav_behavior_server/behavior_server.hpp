@@ -5,7 +5,8 @@
 //  - wait:    hover until no moving object is near, or for a while.
 // It never talks to PX4: climb and back_up send their path to the controller server's
 // follow_path action, which keeps its block checks, braking and cancel behaviour, so the
-// controller stays the only node that commands the vehicle. One behaviour runs at a time.
+// controller stays the only node that commands the vehicle. One behaviour runs at a time: a
+// new request preempts the running one.
 #ifndef UAV_BEHAVIOR_SERVER__BEHAVIOR_SERVER_HPP_
 #define UAV_BEHAVIOR_SERVER__BEHAVIOR_SERVER_HPP_
 
@@ -74,6 +75,7 @@ private:
     std::optional<std::string> follow_error;
     uint64_t seq{0};
     bool cleared{false};  // wait: ended because nothing moving was near
+    std::optional<rclcpp::Time> blocked_since;  // the controller reports its path blocked
   };
 
   template<typename ActionT>
@@ -87,6 +89,8 @@ private:
   // Hands `path` to the controller (follow_path, final), for the running job.
   bool sendPath(const std::vector<Eigen::Vector3d> & path);
   void cancelFollow();
+  // The job's path has been reported blocked for blocked_timeout: stop it and fail the job.
+  bool blockedTooLong(const rclcpp::Time & t);
   // Ends the running job: succeeded, canceled (the client asked) or aborted.
   void finish(uint16_t code, const std::string & msg);
   bool hovering() const;
@@ -101,7 +105,7 @@ private:
   std::string map_frame_, state_topic_, map_topic_, map_updates_topic_, map_source_;
   std::string follow_action_, obstacles_topic_;
   Eigen::Vector3d robot_size_{0.9, 0.9, 0.6};
-  double ceiling_{4.0}, rate_hz_{10.0}, hover_timeout_{5.0};
+  double ceiling_{4.0}, rate_hz_{10.0}, hover_timeout_{5.0}, blocked_timeout_{3.0};
   double climb_step_{0.1}, climb_min_height_{0.3};
   bool climb_require_seen_{true};
   double back_up_min_distance_{0.5}, back_up_step_{0.1};
