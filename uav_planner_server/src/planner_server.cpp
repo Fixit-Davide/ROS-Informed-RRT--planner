@@ -55,7 +55,7 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dynamic_obstacles.margin", 0.1);
   declare_parameter<bool>("use_global", true);
   declare_parameter<std::string>("global_planner.plugin", "uav_planners::AStarPlanner");
-  declare_parameter<std::string>("local_planner.plugin", "uav_planners::InformedRRTStar");
+  declare_parameter<std::string>("local_planner.plugin", "uav_planners::OmplLocalPlanner");
   // Keep flying the last A* route while it stays free and the goal is the same.
   declare_parameter<bool>("route_reuse.enabled", true);
   declare_parameter<double>("route_reuse.max_deviation", 2.0);
@@ -601,7 +601,7 @@ PlannerServer::Plan PlannerServer::plan(
   if (direct_if_visible_ && w->isFree(start) &&
     w->isSegmentFree(start, local_goal, check_resolution_))
   {
-    // Nothing between here and the local goal: the straight line is what Informed-RRT* would
+    // Nothing between here and the local goal: the straight line is what the local planner would
     // converge to, so skip the solve.
     path = {start, local_goal};
     RCLCPP_INFO(

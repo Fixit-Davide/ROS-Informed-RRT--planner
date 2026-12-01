@@ -199,7 +199,7 @@ flowchart TB
         PE["perception<br/>moving objects"]
         MS["map_server<br/>Bonxai map"]
         NV["navigator"]
-        PS["planner_server<br/>A* + Informed-RRT*"]
+        PS["planner_server<br/>A* + AIT*"]
         CS["controller_server<br/>PX4 mode + trajectory"]
         BS["behavior_server<br/>recoveries"]
     end
@@ -281,7 +281,7 @@ sequenceDiagram
     NV->>CS: GetReplanStart (lookahead, from_end = false)
     CS-->>NV: start = hold point, following = false
     NV->>PS: ComputePath goal (start, goal, solve_time)
-    Note over PS: A* route over the volume, then<br/>Informed-RRT* to the point 10 m along it
+    Note over PS: A* route over the volume, then<br/>AIT* to the point 10 m along it
     PS-->>NV: ComputePath result (path, route, final = false)
     NV->>CS: FollowPath goal (path, final = false)
 
@@ -391,7 +391,9 @@ reports WARN `inactive`.
   `local_planner.climb_weight` (and `descent_weight`): what a metre up costs on top of the
   length. `planner_server.route.raise_on_detour` (1.5): a route below `bounds.max` z longer than
   that many times the straight line is also planned up to the ceiling, and the cheaper flown;
-  0 turns it off.
+  0 turns it off. `route.over_seen_fraction` (0.6): only over a wall whose top has been seen.
+  `local_planner.simplify`: `shortcut` (default, cuts that clear obstacles by
+  `shortcut_clearance` more than the planning box), `bspline` or `none`.
 - **Map size:** `map_server.forget.radius` (40 m): blocks farther from the vehicle are
   dropped; 0 keeps everything.
 - **PX4 interface:** `controller_server.px4.interface`: `external_mode` (default, a PX4 flight

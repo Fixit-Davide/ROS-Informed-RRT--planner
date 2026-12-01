@@ -5,7 +5,7 @@
   <version>3.0.0</version>
   <description>
     Planner server plugins: an A* global route planner over a 3D lattice and an OMPL
-    Informed-RRT* local planner.
+    AIT* / ABIT* local planner.
   </description>
   <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
   <license>TODO</license>

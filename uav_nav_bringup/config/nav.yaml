@@ -179,9 +179,15 @@ planner_server:
       climb_weight: 1.0
       descent_weight: 0.2
     local_planner:
-      plugin: uav_planners::InformedRRTStar
-      range: 4.0                      # max edge length [m]
-      k_nearest: false
+      plugin: uav_planners::OmplLocalPlanner
+      # ait_star (AIT*: a reverse search from the goal gives every edge an obstacle-aware
+      # heuristic, so the first path comes early in clutter) or abit_star (ABIT*: informed
+      # batches searched in cost order). AIT* flew the obstacle course in 185-274 s with
+      # 32-60 blocked paths, ABIT* in 235-285 s with 56-58 (2 runs each).
+      planner: ait_star
+      batch_size: 100                 # informed samples per batch
+      range: 4.0                      # max edge length [m] (RRT*, balanced objective only)
+      k_nearest: false                # (RRT*, balanced objective only)
       # path_length | path_length_cost_to_go | threshold | balanced (length + clearance, uses RRT*)
       objective: path_length_cost_to_go
       cost_threshold: 10.0            # used by "threshold"
@@ -189,7 +195,10 @@ planner_server:
       clearance_weight: 1.0           # used by "balanced"
       collision_check_resolution: 0.1 # [m]
       goal_tolerance: 0.3             # [m]
-      smooth: true                    # B-spline smoothing (kept only if collision free)
+      # shortcut: straight from each point to the farthest one in sight (not with the
+      # balanced objective); bspline: OMPL's smoothing (kept only if collision free); none.
+      simplify: shortcut
+      shortcut_clearance: 0.3         # [m] a cut clears obstacles by this more than the planning box
       climb_weight: 1.0               # as for the global planner
       descent_weight: 0.2
     local:

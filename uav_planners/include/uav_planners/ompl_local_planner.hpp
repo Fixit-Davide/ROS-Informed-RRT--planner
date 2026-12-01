@@ -1,7 +1,8 @@
-// Local planner plugin: OMPL Informed-RRT* (or RRT* for the "balanced" objective) inside the
-// window the planner server gives it, against the box of the CollisionWorld.
-#ifndef UAV_PLANNERS__INFORMED_RRT_STAR_HPP_
-#define UAV_PLANNERS__INFORMED_RRT_STAR_HPP_
+// Local planner plugin: an OMPL asymptotically optimal planner (.planner: AIT* or ABIT*; RRT*
+// for the "balanced" objective) inside the window the planner server gives it, against the
+// box of the CollisionWorld.
+#ifndef UAV_PLANNERS__OMPL_LOCAL_PLANNER_HPP_
+#define UAV_PLANNERS__OMPL_LOCAL_PLANNER_HPP_
 
 #include <string>
 #include <vector>
@@ -13,7 +14,7 @@
 namespace uav_planners
 {
 
-class InformedRRTStar : public uav_nav_core::LocalPlanner
+class OmplLocalPlanner : public uav_nav_core::LocalPlanner
 {
 public:
   void configure(
@@ -28,11 +29,15 @@ private:
   double range_{4.0}, cost_threshold_{10.0}, length_weight_{10.0}, clearance_weight_{1.0};
   double check_resolution_{0.1}, goal_tolerance_{0.3};
   double climb_weight_{0.0}, descent_weight_{0.0};  // [per m] on top of the length
-  bool k_nearest_{false}, smooth_{true};
+  bool k_nearest_{false};
+  std::string simplify_{"shortcut"};  // .simplify: shortcut, bspline or none
+  double shortcut_clearance_{0.3};    // [m] .shortcut_clearance: extra clearance of a cut
   std::string objective_{"path_length_cost_to_go"};
-  rclcpp::Logger logger_{rclcpp::get_logger("InformedRRTStar")};
+  std::string planner_{"ait_star"};  // .planner: ait_star or abit_star
+  int batch_size_{100};               // .batch_size: samples per batch
+  rclcpp::Logger logger_{rclcpp::get_logger("OmplLocalPlanner")};
 };
 
 }  // namespace uav_planners
 
-#endif  // UAV_PLANNERS__INFORMED_RRT_STAR_HPP_
+#endif  // UAV_PLANNERS__OMPL_LOCAL_PLANNER_HPP_

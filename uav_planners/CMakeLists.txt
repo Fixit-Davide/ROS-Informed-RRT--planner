@@ -20,7 +20,7 @@ find_package(ompl REQUIRED)
 add_library(${PROJECT_NAME} SHARED
   src/astar.cpp
   src/astar_planner.cpp
-  src/informed_rrt_star.cpp
+  src/ompl_local_planner.cpp
 )
 target_include_directories(${PROJECT_NAME} PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

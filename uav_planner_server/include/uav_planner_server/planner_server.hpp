@@ -1,5 +1,5 @@
 // Planner server: serves the compute_path action with a global route plugin (A* by default)
-// and a local path plugin (Informed-RRT* by default) along the first local.horizon metres of
+// and a local path plugin (OMPL AIT* by default) along the first local.horizon metres of
 // the route. The map arrives as zero-copy uav_nav_core::VoxelMap snapshots from the map server.
 // Moving objects from the perception node (dynamic_obstacles.topic) are planned around as
 // boxes swept along their velocity over dynamic_obstacles.prediction_time. A request can raise

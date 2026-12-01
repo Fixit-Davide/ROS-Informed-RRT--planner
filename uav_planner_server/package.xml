@@ -5,7 +5,7 @@
   <version>3.0.0</version>
   <description>
     Lifecycle planner server: compute_path action with a global route plugin and a local
-    path plugin along the route (A* and Informed-RRT* from uav_planners by default).
+    path plugin along the route (A* and AIT* from uav_planners by default).
   </description>
   <maintainer email="graziato.davide@outlook.it">Davide Graziato</maintainer>
   <license>TODO</license>

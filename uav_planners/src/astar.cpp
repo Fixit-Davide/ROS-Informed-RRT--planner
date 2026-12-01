@@ -201,16 +201,7 @@ AStarResult AStar::plan(
   if (world.isFree(goal) && (chain.back() - goal).norm() > 1e-9) {chain.push_back(goal);}
 
   // Line-of-sight shortcutting: from each kept point jump to the farthest visible one.
-  out.path.push_back(chain.front());
-  size_t i = 0;
-  while (i + 1 < chain.size()) {
-    size_t next = i + 1;
-    for (size_t j = chain.size() - 1; j > i + 1; --j) {
-      if (world.isSegmentFree(chain[i], chain[j], options_.shortcut_step)) {next = j; break;}
-    }
-    out.path.push_back(chain[next]);
-    i = next;
-  }
+  out.path = uav_nav_core::shortcut(world, chain, options_.shortcut_step);
   out.length = uav_nav_core::polylineLength(out.path);
   out.success = true;
   return out;

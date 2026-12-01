@@ -14,7 +14,7 @@ Gazebo.
 
 ![Flying through the dense half of mixed_field](docs/images/mixed_field_forest.jpg)
 *Left Gazebo, right RViz: the 3D map built in flight (voxels coloured by height), the global
-A\* route (blue), the local Informed-RRT\* path (green) and the track flown (orange).*
+A\* route (blue), the local path (green, Informed-RRT\* then) and the track flown (orange).*
 
 ## Features
 
@@ -24,7 +24,7 @@ A\* route (blue), the local Informed-RRT\* path (green) and the track flown (ora
 - **Moving-object tracking:** people, carts and flying objects are found in the scans,
   tracked with their velocity, left out of the map, and planned around where they are going.
 - **Two-level planning:** a global A\* route over the whole volume and a local
-  Informed-RRT\* path along it, a few metres at a time; long detours are flown over.
+  AIT\* path along it (OMPL), a few metres at a time; long detours are flown over.
 - **Smooth flight:** paths are flown as jerk-limited trajectories with feed-forward, and new
   paths are spliced on without stopping.
 - **Replanning in flight** when newly mapped obstacles or moving objects block the path, plus
@@ -59,7 +59,7 @@ A\* route (blue), the local Informed-RRT\* path (green) and the track flown (ora
     <td><b>Lidar and depth camera.</b> The front depth camera (cyan) covers the ground and
       low objects in front, below the lidar's ±15° view (red rings).</td>
     <td><b>Planning.</b> In the obstacle course's pillar field, the A* route (cyan) and the
-      local Informed-RRT* path (green) weave between the mapped pillars.</td>
+      local path (green, Informed-RRT* then) weave between the mapped pillars.</td>
   </tr>
   <tr>
     <td><img src="docs/images/obstacle_course_maze.jpg"/></td>
@@ -83,7 +83,7 @@ flowchart LR
     subgraph C["nav_container (one process, zero-copy)"]
         PE["perception"]
         MS["map_server"]
-        PS["planner_server<br/>A* + Informed-RRT*"]
+        PS["planner_server<br/>A* + AIT*"]
         CS["controller_server"]
         BS["behavior_server"]
         NV["navigator"]
@@ -114,7 +114,7 @@ and how it was measured:
 | [`uav_map_server`](uav_map_server/README.md) | **Mapping:** lidar and depth camera → Bonxai 3D occupancy map, incremental snapshots, zero-copy transport, save / load |
 | [`uav_perception`](uav_perception/README.md) | **Perception:** moving objects found in the scans, tracked, and removed from what gets mapped |
 | [`uav_planner_server`](uav_planner_server/README.md) | **Path planning:** `compute_path`, a global route and a local path through plugins |
-| [`uav_planners`](uav_planners/README.md) | the planner plugins: A\* (global) and Informed-RRT\* (local) |
+| [`uav_planners`](uav_planners/README.md) | the planner plugins: A\* (global) and AIT\* / ABIT\* (local, OMPL) |
 | [`uav_controller_server`](uav_controller_server/README.md) | **Control:** `follow_path`, the "UAV Nav" PX4 mode, failsafes, blocked-path checks, dodging |
 | [`uav_controllers`](uav_controllers/README.md) | the path follower plugin: jerk-limited reference with feed-forward |
 | [`uav_navigator`](uav_navigator/README.md) | **Navigation:** `navigate_to_pose`, a behavior tree over planning, following and recoveries |
