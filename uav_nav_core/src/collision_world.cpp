@@ -65,6 +65,54 @@ double CollisionWorld::seenFraction(const Eigen::Vector3d & p) const
   return n > 0.0 ? static_cast<double>(map_->countSeen(lo, hi)) / n : 1.0;
 }
 
+bool CollisionWorld::isAboveObstacle(const Eigen::Vector3d & p, double z_floor) const
+{
+  Bonxai::CoordT lo, hi;
+  if (!map_ || map_->size() == 0 || !voxelRange(p, lo, hi)) {return false;}
+  const auto floor_z = static_cast<int32_t>(std::floor(z_floor / map_->resolution()));
+  if (floor_z > lo.z - 1) {return false;}
+  return map_->anyOccupied({lo.x, lo.y, floor_z}, {hi.x, hi.y, lo.z - 1});
+}
+
+std::optional<Eigen::Vector3d> firstUnseenOverObstacle(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline, double z_floor,
+  double above_z, double step, double min_fraction)
+{
+  if (!(step > 0.0) || min_fraction <= 0.0) {return std::nullopt;}
+  const auto check = [&](const Eigen::Vector3d & p) {
+      return p.z() > above_z && world.isAboveObstacle(p, z_floor) &&
+             world.seenFraction(p) < min_fraction;
+    };
+  if (polyline.size() == 1 && check(polyline.front())) {return polyline.front();}
+  for (size_t i = 1; i < polyline.size(); ++i) {
+    const Eigen::Vector3d & a = polyline[i - 1];
+    const Eigen::Vector3d & b = polyline[i];
+    const int n = std::max(1, static_cast<int>(std::ceil((b - a).norm() / step)));
+    for (int k = i == 1 ? 0 : 1; k <= n; ++k) {
+      const Eigen::Vector3d p = a + (b - a) * (static_cast<double>(k) / n);
+      if (check(p)) {return p;}
+    }
+  }
+  return std::nullopt;
+}
+
+std::vector<Eigen::Vector3d> shortcut(
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & polyline, double step)
+{
+  if (polyline.size() < 3) {return polyline;}
+  std::vector<Eigen::Vector3d> out{polyline.front()};
+  size_t i = 0;
+  while (i + 1 < polyline.size()) {
+    size_t next = i + 1;
+    for (size_t j = polyline.size() - 1; j > i + 1; --j) {
+      if (world.isSegmentFree(polyline[i], polyline[j], step)) {next = j; break;}
+    }
+    out.push_back(polyline[next]);
+    i = next;
+  }
+  return out;
+}
+
 std::optional<double> firstUnseen(
   const CollisionWorld & world, const ArcLengthPath & path, double s0, double s1, double step,
   double min_fraction)

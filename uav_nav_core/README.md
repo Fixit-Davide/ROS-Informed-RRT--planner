@@ -40,6 +40,12 @@ the x500 airframe plus a safety margin.
   8 µs per query.
 - **Way out** (`findWayOut`): the shortest move, up or aside, that takes the box out of
   whatever it overlaps; the controller's escape uses it.
+- **Over a wall** (`isAboveObstacle`, `firstUnseenOverObstacle`): whether something occupied
+  is straight under the box, and the first point of a route above a height that is over an
+  obstacle with too little of the box seen: the planner server flies over a wall only where
+  it has seen over it.
+- **Shortcutting** (`shortcut`): from each point of a polyline straight to the farthest later
+  one the box can fly to; A\* routes and local paths both use it.
 
 Two collision worlds share the same snapshot:
 
@@ -86,7 +92,8 @@ Map and collision checks, the incremental snapshots (same voxels as Bonxai's
 ground clearing what stood there, unseen space under an obstacle, the space under an
 obstacle that appears up close becoming unseen (and not under the flicker of a wall face, nor
 beyond `unsee_max_range`), the seen fraction of a box and the first unseen part of a path, the
-way out of an obstacle, moving-object boxes reaching the ground unless floating, the change
+way out of an obstacle, routes over a wall whose top was or was not seen, shortcutting,
+moving-object boxes reaching the ground unless floating, the change
 stream and its assembler,
 polylines, the arc-length path and the `VoxelMap` adapter.
 

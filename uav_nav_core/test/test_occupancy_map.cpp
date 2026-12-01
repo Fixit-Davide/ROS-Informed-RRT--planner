@@ -7,6 +7,7 @@
 
 #include "uav_nav_core/collision_world.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
+#include "uav_nav_core/polyline.hpp"
 
 using uav_nav_core::CollisionWorld;
 using uav_nav_core::MapOptions;
@@ -299,6 +300,62 @@ TEST(CollisionWorld, SeenFractionAndTheFirstUnseenPartOfAPath)
   const CollisionWorld blind(no_seen, Eigen::Vector3d(0.9, 0.9, 0.6));
   EXPECT_DOUBLE_EQ(blind.seenFraction({8.0, 0.0, 2.0}), 1.0);
   EXPECT_FALSE(uav_nav_core::firstUnseen(blind, path, 0.5, 9.0, 0.1, 0.6).has_value());
+}
+
+TEST(CollisionWorld, OverAWallOnlyWhereItsTopHasBeenSeen)
+{
+  // A wall at x = 5 seen from 2 m up to its 4 m top: the space over it is unseen.
+  MapOptions opt;
+  opt.max_z = 8.0;
+  OccupancyMap map(opt);
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  const std::vector<Eigen::Vector3d> over{{0.0, 0.0, 6.0}, {9.0, 0.0, 6.0}};
+  {
+    const CollisionWorld w(map.snapshot(), Eigen::Vector3d(0.9, 0.9, 0.6));
+    EXPECT_TRUE(w.isAboveObstacle({5.1, 0.0, 6.0}, 0.5));
+    EXPECT_FALSE(w.isAboveObstacle({2.0, 0.0, 6.0}, 0.5));
+    // Only up to z_floor: nothing occupied between 4.5 m and the box.
+    EXPECT_FALSE(w.isAboveObstacle({5.1, 0.0, 6.0}, 4.5));
+    const auto p = uav_nav_core::firstUnseenOverObstacle(w, over, 0.5, 4.0, 0.1, 0.6);
+    ASSERT_TRUE(p.has_value());
+    EXPECT_NEAR(p->x(), 4.8, 0.3);
+    // Only higher than above_z: nothing.
+    EXPECT_FALSE(uav_nav_core::firstUnseenOverObstacle(w, over, 0.5, 6.5, 0.1, 0.6).has_value());
+    // Off: nothing.
+    EXPECT_FALSE(uav_nav_core::firstUnseenOverObstacle(w, over, 0.5, 4.0, 0.1, 0.0).has_value());
+    // A route that is not over the wall: nothing, unseen or not.
+    const std::vector<Eigen::Vector3d> beside{{0.0, 6.0, 6.0}, {9.0, 6.0, 6.0}};
+    EXPECT_FALSE(uav_nav_core::firstUnseenOverObstacle(w, beside, 0.5, 4.0, 0.1, 0.6).has_value());
+  }
+  // Seen from 6 m (rays over the wall to something farther away): the route over is fine.
+  std::vector<Eigen::Vector3d> far;
+  for (double y = -3.0; y <= 3.0; y += 0.05) {
+    for (double z = 5.0; z <= 7.0; z += 0.05) {far.emplace_back(12.05, y, z);}
+  }
+  for (int i = 0; i < 3; ++i) {map.insert(far, {0.0, 0.0, 6.0});}
+  const CollisionWorld w(map.snapshot(), Eigen::Vector3d(0.9, 0.9, 0.6));
+  EXPECT_FALSE(uav_nav_core::firstUnseenOverObstacle(w, over, 0.5, 4.0, 0.1, 0.6).has_value());
+}
+
+TEST(CollisionWorld, ShortcutKeepsTheEndsAndStaysFree)
+{
+  // The wall at x = 5 spans y in [-3, 3]: a wiggly path round its end, past y = 4.
+  OccupancyMap map(MapOptions{});
+  for (int i = 0; i < 3; ++i) {map.insert(wall(5.05), kOrigin);}
+  const CollisionWorld w(map.snapshot(), Eigen::Vector3d(0.9, 0.9, 0.6));
+  const std::vector<Eigen::Vector3d> wiggly{
+    {0.0, 0.0, 2.0}, {1.0, 0.5, 2.0}, {2.0, 1.5, 2.0}, {2.5, 3.0, 2.0}, {4.0, 4.2, 2.0},
+    {5.0, 4.5, 2.0}, {6.0, 4.2, 2.0}, {7.5, 3.0, 2.0}, {9.0, 1.0, 2.0}, {10.0, 0.0, 2.0}};
+  for (size_t i = 1; i < wiggly.size(); ++i) {ASSERT_TRUE(w.isSegmentFree(wiggly[i - 1], wiggly[i], 0.1));}
+  const auto out = uav_nav_core::shortcut(w, wiggly, 0.1);
+  EXPECT_EQ(out.front(), wiggly.front());
+  EXPECT_EQ(out.back(), wiggly.back());
+  EXPECT_LT(out.size(), wiggly.size());
+  EXPECT_LT(uav_nav_core::polylineLength(out), uav_nav_core::polylineLength(wiggly));
+  for (size_t i = 1; i < out.size(); ++i) {EXPECT_TRUE(w.isSegmentFree(out[i - 1], out[i], 0.1));}
+  // Nothing in the way: one straight leg.
+  const std::vector<Eigen::Vector3d> open{{0.0, 0.0, 2.0}, {1.0, 0.3, 2.0}, {2.0, 0.0, 2.0}};
+  EXPECT_EQ(uav_nav_core::shortcut(w, open, 0.1).size(), 2u);
 }
 
 TEST(CollisionWorld, WayOutOfAnObstacle)
