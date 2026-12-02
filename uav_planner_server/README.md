@@ -71,6 +71,19 @@ paths go around where they are heading; a request logs "Planning around N moving
   (`uav_nav_core::shortcut`: from each point straight to the farthest one the robot box can
   fly to; for local paths over the path cut every 0.5 m, so the cuts land between the tree's
   random vertices, and only where they clear obstacles by `shortcut_clearance` more), and every local path is re-sampled every `waypoint_spacing` (1 m).
+  First, every local path (the planner's, a straight line or the route fallback) is moved
+  off the obstacles it runs along (`keep_clear`, `uav_nav_core::keepClear`): an elastic
+  band of points every 0.3 m, each pushed away from the nearest obstacle along the gradient
+  of a distance field of the map (by up to `step` 0.1 m per iteration, less the clearer it
+  is) while the planning box clears it by less than `distance` (1 m), and pulled towards its
+  neighbours' middle (`smoothing` 0.3), for `iterations` (30), only to where the path stays
+  free; then the points a straight cut can replace within 5 cm are dropped. A search or a
+  straight line runs along a wall at whatever clearance the planning box leaves (0.1 m in
+  the unit test); the band moves it to 0.69 m, 0.13 m longer, in 3.5 ms. In a passage
+  narrower than that it ends up in the middle. AIT\* with a clearance cost of its own was
+  tried first: once it has the straight line, its informed samples cover nearly the whole
+  window and it found the way round in 1–2 of 10 solves of 0.5 s. `distance: 0` turns it
+  off.
   Before that, its corners become arcs (`smoothing.max_radius` 2 m, halved until the
   planning box can fly them, kept sharp below `min_radius` 0.3 m, sampled every `step`
   0.2 m; `uav_nav_core::roundCorners`): the path follower takes an arc of radius r at

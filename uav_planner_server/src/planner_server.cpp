@@ -68,6 +68,10 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("smoothing.max_radius", 0.0);  // 0: off
   declare_parameter<double>("smoothing.min_radius", 0.3);
   declare_parameter<double>("smoothing.step", 0.2);
+  declare_parameter<double>("keep_clear.distance", 0.0);  // 0: off
+  declare_parameter<int>("keep_clear.iterations", 30);
+  declare_parameter<double>("keep_clear.step", 0.1);
+  declare_parameter<double>("keep_clear.smoothing", 0.3);
   declare_parameter<double>("collision_check_resolution", 0.1);
   declare_parameter<double>("diagnostics.map_timeout", 3.0);
 }
@@ -115,6 +119,16 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     rounding_.min_radius = get_parameter("smoothing.min_radius").as_double();
     rounding_.step = get_parameter("smoothing.step").as_double();
     rounding_.check_step = check_resolution_;
+    keep_clear_.distance = std::max(0.0, get_parameter("keep_clear.distance").as_double());
+    keep_clear_.iterations = static_cast<int>(get_parameter("keep_clear.iterations").as_int());
+    keep_clear_.step = get_parameter("keep_clear.step").as_double();
+    keep_clear_.smoothing = get_parameter("keep_clear.smoothing").as_double();
+    keep_clear_.check_step = check_resolution_;
+    if (keep_clear_.distance > 0.0 && (!(keep_clear_.step > 0.0) ||
+      !(keep_clear_.smoothing >= 0.0) || !(keep_clear_.smoothing <= 0.5)))
+    {
+      throw std::invalid_argument("keep_clear.step must be > 0 and keep_clear.smoothing in [0, 0.5]");
+    }
     if (rounding_.max_radius > 0.0 && (!(rounding_.min_radius > 0.0) || !(rounding_.step > 0.0))) {
       throw std::invalid_argument("smoothing.min_radius and smoothing.step must be > 0");
     }
@@ -517,7 +531,7 @@ PlannerServer::Plan PlannerServer::plan(
 
   if (!use_global_) {
     const auto t0 = std::chrono::steady_clock::now();
-    out.path = finish(*w, local_->plan(w, bounds, start, goal, solve_time, cancelled));
+    out.path = finish(*w, local_->plan(w, bounds, start, goal, solve_time, cancelled), bounds);
     t_local(t0);
     if (out.path.empty()) {
       out.error = cancelled() ? ComputePath::Result::CANCELED : ComputePath::Result::NO_LOCAL_PATH;
@@ -632,13 +646,36 @@ PlannerServer::Plan PlannerServer::plan(
     out.error_msg = "local planner found no path along the route";
     return out;
   }
-  out.path = finish(*w, path);
+  out.path = finish(*w, path, window);
   return out;
 }
 
 std::vector<Eigen::Vector3d> PlannerServer::finish(
-  const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path) const
+  const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path_in,
+  const uav_nav_core::Bounds & bounds) const
 {
+  auto path = path_in;
+  if (keep_clear_.distance > 0.0 && path.size() >= 2 && world.map() && world.map()->size() > 0) {
+    // A distance field of the map around the path (at the voxel size), as far out as the
+    // band looks.
+    const auto t0 = std::chrono::steady_clock::now();
+    const double half = 0.5 * std::min(world.boxSize().x(), world.boxSize().y());
+    const double reach = keep_clear_.distance + half;
+    Eigen::Vector3d lo = path.front(), hi = path.front();
+    for (const auto & p : path) {
+      lo = lo.cwiseMin(p);
+      hi = hi.cwiseMax(p);
+    }
+    lo = (lo - Eigen::Vector3d::Constant(reach)).cwiseMax(bounds.min);
+    hi = (hi + Eigen::Vector3d::Constant(reach)).cwiseMin(bounds.max);
+    const uav_nav_core::DistanceField field(
+      world.map().get(), world.obstacles(), lo, hi.cwiseMax(lo), world.map()->resolution(), reach);
+    const double before = uav_nav_core::polylineLength(path);
+    path = uav_nav_core::keepClear(world, field, path, bounds.min, bounds.max, keep_clear_);
+    RCLCPP_INFO(
+      get_logger(), "Kept clear: %.2f -> %.2f m, %zu points, %.1f ms", before,
+      uav_nav_core::polylineLength(path), path.size(), 1e3 * secondsSince(t0));
+  }
   // Arcs at the corners first: densifying first would leave them only half a waypoint
   // spacing of room.
   return uav_nav_core::densify(
