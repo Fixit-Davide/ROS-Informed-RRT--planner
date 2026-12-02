@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 #include "uav_nav_core/collision_world.hpp"
@@ -221,4 +222,71 @@ TEST(AStar, GoalInAnObstacleBoxIsMovedUpRatherThanDown)
   const auto down = AStar(o).plan(world, kMin, kMax, s, g);
   ASSERT_TRUE(down.success);
   EXPECT_NEAR(down.path.back().z(), 0.5, 1e-9);
+}
+
+namespace
+{
+
+// A 2 x 2 m pillar at the origin, from the ground to 4.6 m.
+std::shared_ptr<const OccupancySnapshot> pillarMap()
+{
+  OccupancyMap map(MapOptions{});
+  std::vector<Eigen::Vector3d> pts;
+  for (double z = 0.3; z <= 4.6; z += 0.05) {
+    for (double t = -1.0; t <= 1.0; t += 0.05) {
+      pts.emplace_back(t, -1.0, z);
+      pts.emplace_back(t, 1.0, z);
+      pts.emplace_back(-1.0, t, z);
+      pts.emplace_back(1.0, t, z);
+    }
+  }
+  for (int i = 0; i < 3; ++i) {map.insert(pts, {0.0, -5.0, 2.0});}
+  return map.snapshot();
+}
+
+// Least clearance of the robot box along the route, sampled every 5 cm.
+double leastClearance(const CollisionWorld & world, const std::vector<Eigen::Vector3d> & path)
+{
+  double least = std::numeric_limits<double>::infinity();
+  for (size_t i = 1; i < path.size(); ++i) {
+    const Eigen::Vector3d d = path[i] - path[i - 1];
+    const int n = std::max(1, static_cast<int>(std::ceil(d.norm() / 0.05)));
+    for (int k = 0; k <= n; ++k) {
+      least = std::min(least, world.clearance(path[i - 1] + d * (static_cast<double>(k) / n)));
+    }
+  }
+  return least;
+}
+
+}  // namespace
+
+TEST(AStar, ClearanceWeightKeepsTheRouteOffObstacles)
+{
+  // Past a pillar standing just off the straight line: the shortest route grazes its corner;
+  // with the clearance cost it keeps about half a metre off (clearance_distance less the
+  // 0.4 m lattice's rounding), a little longer.
+  const auto map = pillarMap();
+  const CollisionWorld world(map, kBox);
+  const Eigen::Vector3d start(-7.0, 0.6, 1.5), goal(7.0, 0.6, 1.5);
+  AStarOptions plain;
+  plain.climb_weight = 1.0;
+  const auto shortest = AStar(plain).plan(world, kMin, kMax, start, goal);
+  AStarOptions clear = plain;
+  clear.clearance_weight = 2.0;
+  clear.clearance_distance = 1.0;
+  const auto kept = AStar(clear).plan(world, kMin, kMax, start, goal);
+  ASSERT_TRUE(shortest.success);
+  ASSERT_TRUE(kept.success);
+  const double c0 = leastClearance(world, shortest.path);
+  const double c1 = leastClearance(world, kept.path);
+  std::printf(
+    "least clearance %.2f m -> %.2f m, length %.2f m -> %.2f m, field %.1f ms\n", c0, c1,
+    shortest.length, kept.length, kept.field_ms);
+  EXPECT_LT(c0, 0.3);
+  EXPECT_GT(c1, 0.45);
+  EXPECT_LT(kept.length, shortest.length + 1.5);
+  // Every point of it is still free.
+  for (size_t i = 1; i < kept.path.size(); ++i) {
+    EXPECT_TRUE(world.isSegmentFree(kept.path[i - 1], kept.path[i], 0.05));
+  }
 }

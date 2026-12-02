@@ -35,20 +35,26 @@ void AStarPlanner::configure(
   options_.climb_weight = declareOrGet<double>(*node, name + ".climb_weight", 0.0);
   options_.descent_weight = declareOrGet<double>(*node, name + ".descent_weight", 0.0);
   options_.unseen_weight = declareOrGet<double>(*node, name + ".unseen_weight", 0.0);
+  options_.clearance_weight = declareOrGet<double>(*node, name + ".clearance_weight", 0.0);
+  options_.clearance_distance = declareOrGet<double>(*node, name + ".clearance_distance", 1.0);
+  options_.clearance_window = declareOrGet<double>(*node, name + ".clearance_window", 8.0);
   if (!(options_.resolution > 0.0) || !(options_.shortcut_step > 0.0)) {
     throw std::invalid_argument(name + ".resolution and .shortcut_step must be > 0");
   }
   if (!(options_.climb_weight >= 0.0) || !(options_.descent_weight >= 0.0) ||
-    !(options_.unseen_weight >= 0.0))
+    !(options_.unseen_weight >= 0.0) || !(options_.clearance_weight >= 0.0) ||
+    !(options_.clearance_distance > 0.0) || !(options_.clearance_window >= 0.0))
   {
     throw std::invalid_argument(
-      name + ".climb_weight, .descent_weight and .unseen_weight must be >= 0");
+      name + ".climb_weight, .descent_weight, .unseen_weight, .clearance_weight and "
+      ".clearance_window must be >= 0, .clearance_distance > 0");
   }
   RCLCPP_INFO(
     logger_, "A*: %.2f m lattice, snap %.2f m, %zu expansions max, climb / descent / unseen "
-    "weight %.2f / %.2f / %.2f", options_.resolution, options_.snap_radius,
-    options_.max_expansions, options_.climb_weight, options_.descent_weight,
-    options_.unseen_weight);
+    "weight %.2f / %.2f / %.2f, clearance weight %.2f within %.2f m", options_.resolution,
+    options_.snap_radius, options_.max_expansions, options_.climb_weight,
+    options_.descent_weight, options_.unseen_weight, options_.clearance_weight,
+    options_.clearance_distance);
 }
 
 std::vector<Eigen::Vector3d> AStarPlanner::plan(
@@ -72,8 +78,8 @@ std::vector<Eigen::Vector3d> AStarPlanner::plan(
     return {};
   }
   RCLCPP_INFO(
-    logger_, "Route: %zu points, %.1f m, %zu nodes expanded, %.0f ms", res.path.size(),
-    res.length, res.expansions, ms);
+    logger_, "Route: %zu points, %.1f m, %zu nodes expanded, %.0f ms (distance field %.0f ms)",
+    res.path.size(), res.length, res.expansions, ms, res.field_ms);
   return res.path;
 }
 

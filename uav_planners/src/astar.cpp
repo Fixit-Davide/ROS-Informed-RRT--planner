@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -111,40 +112,77 @@ private:
 
 }  // namespace
 
+uav_nav_core::ClearancePenalty AStar::clearancePenalty(
+  const CollisionWorld & world, const uav_nav_core::DistanceField * field) const
+{
+  uav_nav_core::ClearancePenalty p;
+  if (options_.clearance_weight > 0.0) {p.field = field;}
+  p.distance = options_.clearance_distance;
+  p.half_width = 0.5 * std::min(world.boxSize().x(), world.boxSize().y());
+  return p;
+}
+
 double AStar::segmentCost(
-  const CollisionWorld & world, const Eigen::Vector3d & a, const Eigen::Vector3d & b) const
+  const CollisionWorld & world, const Eigen::Vector3d & a, const Eigen::Vector3d & b,
+  const uav_nav_core::DistanceField * field) const
 {
   const Eigen::Vector3d d = b - a;
   const double len = d.norm();
   double cost = len + (d.z() > 0.0 ? options_.climb_weight * d.z() : -options_.descent_weight * d.z());
-  if (options_.unseen_weight > 0.0 && len > 0.0) {
+  if (len <= 0.0) {return cost;}
+  double factor = 1.0;
+  if (options_.unseen_weight > 0.0) {
     // Mean unseen fraction at points every lattice step along it, its end included.
     const int n = std::max(1, static_cast<int>(std::ceil(len / options_.resolution)));
     double unseen = 0.0;
     for (int i = 1; i <= n; ++i) {
       unseen += 1.0 - world.seenFraction(a + d * (static_cast<double>(i) / n));
     }
-    cost *= 1.0 + options_.unseen_weight * unseen / n;
+    factor += options_.unseen_weight * unseen / n;
   }
-  return cost;
+  const auto penalty = clearancePenalty(world, field);
+  if (penalty.active()) {
+    factor += options_.clearance_weight * penalty.mean(a, b, options_.resolution);
+  }
+  return cost * factor;
 }
 
 std::vector<Eigen::Vector3d> AStar::shortcutByCost(
-  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & chain) const
+  const CollisionWorld & world, const std::vector<Eigen::Vector3d> & chain,
+  const uav_nav_core::DistanceField * field) const
 {
   if (chain.size() < 3) {return chain;}
   // cost_to[k]: cost along the chain from its start to point k.
   std::vector<double> cost_to(chain.size(), 0.0);
   for (size_t k = 1; k < chain.size(); ++k) {
-    cost_to[k] = cost_to[k - 1] + segmentCost(world, chain[k - 1], chain[k]);
+    cost_to[k] = cost_to[k - 1] + segmentCost(world, chain[k - 1], chain[k], field);
   }
+  // With the clearance cost, a shortcut also must not pass closer to an obstacle than the
+  // chain it replaces: by cost alone, grazing a pillar's corner for a short stretch is cheaper
+  // than keeping clear along its whole side. worst[k]: the highest clearance penalty along
+  // chain segment k-1 -> k, sampled every shortcut_step.
+  const auto penalty = clearancePenalty(world, field);
+  const bool clear_on = penalty.active();
+  const auto worstAlong = [&](const Eigen::Vector3d & a, const Eigen::Vector3d & b) {
+      return penalty.worst(a, b, options_.shortcut_step);
+    };
+  std::vector<double> worst(chain.size(), 0.0);
+  if (clear_on) {
+    for (size_t k = 1; k < chain.size(); ++k) {worst[k] = worstAlong(chain[k - 1], chain[k]);}
+  }
+  const auto keepsClear = [&](size_t i, size_t j) {
+      if (!clear_on) {return true;}
+      double replaced = 0.0;
+      for (size_t k = i + 1; k <= j; ++k) {replaced = std::max(replaced, worst[k]);}
+      return worstAlong(chain[i], chain[j]) <= replaced + 1e-6;
+    };
   std::vector<Eigen::Vector3d> out{chain.front()};
   size_t i = 0;
   while (i + 1 < chain.size()) {
     size_t next = i + 1;
     for (size_t j = chain.size() - 1; j > i + 1; --j) {
-      if (segmentCost(world, chain[i], chain[j]) <= cost_to[j] - cost_to[i] + 1e-6 &&
-        world.isSegmentFree(chain[i], chain[j], options_.shortcut_step))
+      if (segmentCost(world, chain[i], chain[j], field) <= cost_to[j] - cost_to[i] + 1e-6 &&
+        keepsClear(i, j) && world.isSegmentFree(chain[i], chain[j], options_.shortcut_step))
       {
         next = j;
         break;
@@ -171,6 +209,32 @@ AStarResult AStar::plan(
   if (!s_cell || !g_cell) {return out;}
   const int32_t s_idx = lat.index(*s_cell), g_idx = lat.index(*g_cell);
   const Eigen::Vector3d g_pos = lat.position(*g_cell);
+
+  // Distance field on the lattice's own nodes, around the start and the goal.
+  std::optional<uav_nav_core::DistanceField> field;
+  std::vector<float> penalty;
+  if (options_.clearance_weight > 0.0 && world.map() && world.map()->size() > 0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const Eigen::Vector3d grow = Eigen::Vector3d::Constant(options_.clearance_window);
+    Eigen::Vector3d lo = (start.cwiseMin(goal) - grow).cwiseMax(bounds_min);
+    const Eigen::Vector3d hi = (start.cwiseMax(goal) + grow).cwiseMin(bounds_max);
+    lo = bounds_min + ((lo - bounds_min) / res).array().floor().matrix() * res;
+    const double half = 0.5 * std::min(world.boxSize().x(), world.boxSize().y());
+    field.emplace(
+      world.map().get(), world.obstacles(), lo, hi.cwiseMax(lo), res,
+      options_.clearance_distance + half);
+    penalty.assign(lat.size(), -1.0f);
+    out.field_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  const auto node_penalty = clearancePenalty(world, field ? &*field : nullptr);
+  const auto clearanceFactor = [&](int32_t idx) {
+      if (!field) {return 0.0f;}
+      if (penalty[idx] < 0.0f) {
+        penalty[idx] = static_cast<float>(node_penalty.at(lat.position(lat.cell(idx))));
+      }
+      return static_cast<float>(options_.clearance_weight) * penalty[idx];
+    };
 
   // A diagonal move sweeps the box across the cube spanned by its two nodes. When the
   // lattice step is at most the box size, the boxes at the cube's corners cover that whole
@@ -238,8 +302,11 @@ AStarResult AStar::plan(
         if (!lat.inside(cc) || !lat.valid(lat.index(cc))) {swept_free = false; break;}
       }
       if (!swept_free) {continue;}
-      const float ng = g[idx] + (options_.unseen_weight > 0.0 ?
-        m.cost * (1.0f + static_cast<float>(options_.unseen_weight) * lat.unseen(nidx)) : m.cost);
+      float factor = 1.0f + clearanceFactor(nidx);
+      if (options_.unseen_weight > 0.0) {
+        factor += static_cast<float>(options_.unseen_weight) * lat.unseen(nidx);
+      }
+      const float ng = g[idx] + m.cost * factor;
       if (ng < g[nidx]) {
         g[nidx] = ng;
         parent[nidx] = idx;
@@ -258,8 +325,9 @@ AStarResult AStar::plan(
   if (world.isFree(goal) && (chain.back() - goal).norm() > 1e-9) {chain.push_back(goal);}
 
   // Line-of-sight shortcutting: from each kept point jump to the farthest visible one (and,
-  // with unseen_weight, not costlier than the chain it replaces).
-  out.path = options_.unseen_weight > 0.0 ? shortcutByCost(world, chain) :
+  // with unseen or clearance weight, not costlier than the chain it replaces).
+  out.path = options_.unseen_weight > 0.0 || field ?
+    shortcutByCost(world, chain, field ? &*field : nullptr) :
     uav_nav_core::shortcut(world, chain, options_.shortcut_step);
   out.length = uav_nav_core::polylineLength(out.path);
   out.success = true;

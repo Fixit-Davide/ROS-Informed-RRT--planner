@@ -49,6 +49,18 @@ plugin.
   along them, is not higher than the chain they replace. In the unit test, with only a
   detour seen, the route takes the detour with weight 3 and goes straight with 0. A map
   without a seen layer changes nothing; 0 turns it off.
+- **Keeping off obstacles** (`clearance_weight` 2.0, `clearance_distance` 1 m): by length
+  alone a route grazes every wall and pillar it passes, and each voxel newly mapped on that
+  face blocks it again. A move into a node whose planning box clears the nearest obstacle by
+  c < `clearance_distance` now costs up to (1 + `clearance_weight` · (1 − c / distance)²)
+  times as much. The clearance comes from a distance field
+  (`uav_nav_core::DistanceField`, an exact distance transform on the lattice's own nodes)
+  over the start and goal grown by `clearance_window` (8 m) on each side: over all of
+  mixed_field's 104 × 104 m it takes 50–90 ms, around a 20 m route a few. A shortcut must also
+  pass no closer to an obstacle than the lattice path it replaces: by cost alone, grazing a
+  pillar's corner for a short stretch is cheaper than keeping clear along its whole side. In
+  the unit test the route past a pillar keeps 0.52 m off it instead of 0.00 m, 0.37 m
+  longer (the 0.4 m lattice rounds the rest). 0 turns it off.
 
 ## Local path: AIT\* or ABIT\*
 
