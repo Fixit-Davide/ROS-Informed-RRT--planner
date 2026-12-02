@@ -353,6 +353,21 @@ controller_server:
       descent_rate: 0.4               # [m/s] back to the path
       hold_time: 1.0                  # [s]
       reaction_delay: 0.3             # [s] PX4 starting to move after the setpoint does
+    # On top of the follower and the dodge, every tick: the velocity sent is changed as little
+    # as possible so that the vehicle's distance h to each moving object within range (its box
+    # grown by the vehicle's half size and margin; with the map's nearest voxels as still
+    # boxes) cannot shrink faster than alpha * h, the object's own velocity counted. What it
+    # changes moves the position sent too (like the dodge), back to the path at return_rate
+    # per metre off it once nothing is in the way.
+    safety_filter:
+      enabled: true
+      alpha: 1.0                      # [1/s]
+      range: 3.0                      # [m] of h
+      margin: 0.2                     # [m] per side
+      max_speed: 2.0                  # [m/s] per axis
+      return_rate: 0.5                # [1/s]
+      max_offset: 3.0                 # [m]
+      static_obstacles: true
     # Hovering with something in the vehicle's own box in the map (an object too large to be
     # tracked as moving, like a turning bar, that came into it): the hold point moves out the
     # shortest way, up or aside, to free space plus margin.
