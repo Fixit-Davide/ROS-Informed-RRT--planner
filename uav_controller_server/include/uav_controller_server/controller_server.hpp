@@ -162,6 +162,11 @@ private:
   double min_altitude_{0.5};   // bounds.min z: above this the vehicle counts as airborne
   double control_rate_{20.0}, block_check_rate_{2.0}, check_resolution_{0.1};
   double acceptance_radius_{0.3}, takeoff_altitude_{2.0}, stop_margin_{0.5};
+  // clearance_speed.*: the follower's speed at a path vertex at most min_speed + per_metre *
+  // the robot box's clearance there (per_metre 0: off). Close to a wall the vehicle's
+  // tracking error (PX4's overshoot, a gust) has less room.
+  double clearance_min_speed_{0.6}, clearance_per_metre_{0.0};
+  double clearance_cap_{std::numeric_limits<double>::infinity()};  // lowest cap on the path
   std::string follower_type_;
   bool auto_arm_{false}, reset_map_on_takeoff_{true};
   int target_system_{1}, target_component_{1};

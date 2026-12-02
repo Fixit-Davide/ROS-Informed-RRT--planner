@@ -35,6 +35,11 @@ follower without touching any of that: `uav_controllers::MpcFollower` does
 - **Splicing:** a new `follow_path` goal replaces the running one without stopping
   (`REPLACED`). The new path is joined onto the current reference, so position and speed
   stay continuous.
+- **Slower close to obstacles** (`clearance_speed`): at each path vertex the follower's
+  speed is capped at `min_speed` + `per_metre` · the robot box's clearance there (0.6 m/s +
+  1.5 per metre: 0.9 m/s at 0.2 m, the full 1.5 m/s from 0.6 m), computed when the path
+  starts. Close to a wall the vehicle's tracking error (PX4's overshoot, ~0.2 m at speed)
+  has less room. "Following path: ..." reports the lowest cap. `per_metre: 0` turns it off.
 - **Cancel:** cancelling the goal brakes along the path, then hovers.
 - **Replan start** (`~/get_replan_start`): where the next plan must start: the hold point
   when hovering, the end of the current segment for the next segment, or the point the
