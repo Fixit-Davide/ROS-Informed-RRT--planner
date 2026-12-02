@@ -335,10 +335,11 @@ class MpcFollowerSolver : public ::testing::TestWithParam<double> {};
 
 TEST_P(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
 {
-  // 60 random paths spliced one after the other (climbs, stops short, uneven ticks): the
-  // QP solver fails now and then (qpOASES, a degenerate active set). It used to refuse every
-  // problem after its first failure; it is now restarted, and at most a few ticks fall back.
-  // Without and with a dead time (the plan ahead of the setpoints, restarted on splices).
+  // 60 random paths spliced one after the other (climbs, stops short, uneven ticks). The QP
+  // solver used to fail now and then here (qpOASES, a degenerate active set), and refused
+  // every problem after its first failure until restarted; with its full linear
+  // independence tests it does not fail. Without and with a dead time (the plan ahead of
+  // the setpoints, restarted on splices).
   uav_controllers::MpcFollower f(
     uav_controllers::FollowerParams{}, uav_controllers::MpcParams{}, {}, 0.8, 0.4, GetParam());
   std::mt19937 rng(1);
@@ -369,7 +370,8 @@ TEST_P(MpcFollowerSolver, KeepsSolvingAfterTheSolverFails)
   std::printf("%zu solves, %zu solver restarts, %zu fallbacks, worst %.1f ms\n", f.solves(),
     f.restarts(), f.fallbacks(), f.maxSolveSeconds() * 1e3);
   EXPECT_GT(f.solves(), 3000u);
-  EXPECT_LE(f.fallbacks(), 5u);
+  EXPECT_EQ(f.restarts(), 0u);
+  EXPECT_EQ(f.fallbacks(), 0u);
   EXPECT_LT(f.maxSolveSeconds(), 0.05);  // within a 20 Hz tick, restarts included
 }
 
@@ -509,6 +511,51 @@ TEST(MpcFollowerDeadTime, AHardBrakeAheadDoesNotStartThePlanBackwards)
     "past the stop\n", worst_back, worst_past);
   EXPECT_LT(worst_back, 0.15);
   EXPECT_LT(worst_past, 0.15);
+  EXPECT_EQ(f.fallbacks(), 0u);
+}
+
+TEST(MpcFollowerSolver, BrakingForBlocksThatJumpCloseKeepsTheSolverWorking)
+{
+  // As in SITL around a moving object: paths cut short by a stop point that jumps close
+  // while braking, then a new path spliced on, with nav.yaml's settings. qpOASES used to
+  // fail on ~0.3 % of these solves, even restarted cold ("abnormal termination due to TQ
+  // factorisation": a degenerate active set); with its full linear independence tests, not
+  // once.
+  uav_controllers::FollowerParams fp;
+  uav_controllers::MpcParams mp;
+  mp.accel_lag = 0.05;
+  uav_controllers::MpcFollower f(fp, mp, {}, 0.8, 0.4, 0.2);
+  std::mt19937 rng(1);
+  std::uniform_real_distribution<double> u(-1.0, 1.0);
+  Vector3d vehicle(0.0, 0.0, 2.0);
+  Reference ref;
+  for (int seg = 0; seg < 60; ++seg) {
+    std::vector<Vector3d> pts{vehicle};
+    Vector3d p = vehicle;
+    const Vector3d dir = Vector3d(u(rng), u(rng), 0.2 * u(rng)).normalized();
+    for (int i = 0; i < 6; ++i) {
+      p += 2.0 * dir + Vector3d(0.8 * u(rng), 0.8 * u(rng), 0.3 * u(rng));
+      pts.push_back(p);
+    }
+    const auto path = polyline(pts);
+    f.setPath(path);
+    ref.s = 0.0;
+    double stop = path->length();
+    const int ticks = 15 + static_cast<int>(30 * (1.0 + u(rng)));
+    const int block_at = static_cast<int>(ticks * (0.3 + 0.25 * (1.0 + u(rng))));
+    for (int t = 0; t < ticks; ++t) {
+      if (t == block_at || (t > block_at && u(rng) > 0.8)) {
+        stop = std::max(ref.s, ref.s + 1.5 * (1.0 + u(rng)) - 0.5);
+      }
+      const auto sp = f.update(ref, std::min(stop, path->length()), vehicle, kDt + 0.005 * u(rng));
+      ASSERT_TRUE(sp.position.allFinite() && sp.acceleration.allFinite());
+      vehicle = sp.position;
+    }
+  }
+  std::printf("%zu solves: %zu restarts, %zu fallbacks, worst %.1f ms\n", f.solves(),
+    f.restarts(), f.fallbacks(), f.maxSolveSeconds() * 1e3);
+  EXPECT_GT(f.solves(), 2000u);
+  EXPECT_EQ(f.restarts(), 0u);
   EXPECT_EQ(f.fallbacks(), 0u);
 }
 

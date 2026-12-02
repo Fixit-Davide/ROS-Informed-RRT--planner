@@ -197,6 +197,12 @@ PointMassMpc::PointMassMpc(const MpcParams & params)
   opts["error_on_fail"] = false;
   if (params_.solver == "qpoases") {
     opts["printLevel"] = "none";
+    // The constraints come in groups that share one slack (and the polygons' sides are
+    // near-parallel), so the active set is often degenerate: without the full linear
+    // independence tests qpOASES failed ~0.3 % of the solves when braking hard ("abnormal
+    // termination due to TQ factorisation"), even started cold; with them, none in 26500,
+    // at the same cost.
+    opts["enableFullLITests"] = true;
   } else {
     opts["print_iter"] = false;
     opts["print_header"] = false;
