@@ -10,6 +10,7 @@
 #define UAV_NAV_CORE__PATH_FOLLOWER_HPP_
 
 #include <memory>
+#include <vector>
 #include <string>
 
 #include <Eigen/Core>
@@ -57,6 +58,11 @@ public:
   // starts at s = 0 with the speed, acceleration and yaw the vehicle already has, so a
   // spliced path continues without a jump.
   virtual void setPath(const std::shared_ptr<const ArcLengthPath> & path) = 0;
+
+  // Highest speed [m/s] at each vertex of the current path (one per vertex, set after
+  // setPath: the server's clearance limit), on top of the follower's own limits. Empty: none.
+  // A follower without a speed profile may ignore it.
+  virtual void setSpeedCaps(const std::vector<double> & /*caps*/) {}
 
   // Moves `ref` along the current path for dt [s] and returns the setpoint for it. The
   // reference must not pass s_stop (end of the path, or the braking point) and should reach
