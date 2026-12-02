@@ -209,12 +209,31 @@ drone gets there (5-16 replans per leg, either follower); none of the ten aborte
 flyer runs and the first door run were flown before that fix, the others after it); every
 other run stayed within 1.62 m/s.
 
-**If the solver fails,** a new qpOASES instance solves the tick again from cold (qpOASES
-otherwise refuses every later problem after one failure: it hot-starts from the last one it
-solved). If that fails too, the tick sends the jerk-limited setpoint, the MPC restarts from
-it, and a warning counts the failures. On 60 random spliced paths (3563 solves, unit test)
-qpOASES failed twice (a degenerate active set) and one tick fell back; a cold solve takes up
-to ~30 ms. A new path that does not continue the current motion
+The closest passes to the ball in this table are off: the test driver put the ball 0.24 m
+too high. PX4's local frame, which the stack's map uses, starts at the x500's `base_link`
+as spawned, 0.24 m above the world's ground, and the driver compared the drone in that
+frame with the ball in the world's. Measured again with the frame fixed, as the gap between
+the drone's 0.9 x 0.9 x 0.6 m box and the ball, 4 of 6 later runs came within 0.13 m. The
+cause is not the follower: the controller server's dodge lifts the drone past the ball as
+it arrives.
+
+**When a solve fails.** qpOASES runs with its full linear independence tests
+(`enableFullLITests`). The QP's constraints come in groups that share one slack, and the
+polygons' sides are nearly parallel, so its active set is often degenerate. Without the
+tests, qpOASES failed on about 0.3 % of the solves while braking hard ("abnormal termination
+due to TQ factorisation"), even when started again from cold. That was 3 runs in `mixed_field`
+SITL, all while braking for the flying ball. With the tests it failed on none of 26,500
+solves in a braking stress test (paths cut short by a stop point that jumps close, then
+spliced), at the same cost. A solve that still fails, or that `mpc.max_iterations` (150 in
+`nav.yaml`, about 30 ms) cuts short, does not jump to the jerk-limited setpoint. The tick
+goes on with the last plan's jerks for up to 0.3 s, so the acceleration sent still changes
+by at most the jerk limit per tick. After 0.3 s, or with no plan yet, the tick sends the
+jerk-limited setpoint and the MPC starts again from it. A failed solve still gets a new
+qpOASES instance: after one failure qpOASES refuses every later problem, because it
+hot-starts from the last one it solved. A solve cut short keeps its instance and goes on
+from where it stopped. Warnings count all three cases. qpOASES' own CPU-time limit does
+nothing in CasADi's build, because its clock always reads -1 s; hence an iteration limit.
+A new path that does not continue the current motion
 (more than 1.5 x `max_deviation` or 0.5 m/s away from it) also starts from the reference.
 A plan that starts from the reference takes its acceleration only within what the MPC can
 take back under `max_jerk` (along the path within [-2, 1] x `max_accel`, braking within
@@ -222,8 +241,10 @@ sqrt(2 `max_jerk` v)): the reference can stop within a tick when the stop point 
 close, and a plan started inside that brake (`dead_time` ahead) flew 2 m/s backwards once
 in SITL.
 
-**Cost:** about 1 ms per solve on a desktop CPU (63 variables, 1080 constraints, qpOASES
-hot-started), at most ~15 ms for the first one. CPU only.
+**Cost:** about 1.5 ms per solve on a desktop CPU (63 variables, 1080 constraints, qpOASES
+hot-started). A solve after the stop point jumps close takes up to about 126 working-set
+changes of about 0.2 ms each, so 1 in 100 takes over 12 ms and the slowest about 30 ms.
+CPU only.
 
 The `mpc.*` parameters are read at configure; the shared limits (`max_speed` and the rest)
 can still be changed at runtime. The QP's matrices do not depend on the state or the
@@ -259,7 +280,8 @@ jerk-limited one (straight leg, corner, drag feed-forward, the lead of the accel
 with a lag, stop point, spliced path), with a dead time (the acceleration sent leads the
 motion by it; a vehicle with PX4-like gains, 0.2 s dead time and 0.05 s lag tracked
 closer than with the lag model; a spliced path; a hard brake just ahead; a new path after
-a hover), and solving on after the QP solver fails, with and without a dead time:
+a hover), and the solver: no failure on spliced paths, with and without a dead time, nor
+while braking for blocks that jump close; solves cut short go on with the last plan:
 
 ```bash
 colcon test --packages-select uav_controllers && colcon test-result --verbose
