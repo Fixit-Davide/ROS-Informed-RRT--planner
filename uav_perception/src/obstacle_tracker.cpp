@@ -17,6 +17,24 @@ Eigen::AlignedBox3d Track::trailBox() const
   return b;
 }
 
+PublishedObstacle publishedObstacle(
+  const Track & tr, double t, double coast_growth, double vertical_deadband)
+{
+  PublishedObstacle o;
+  o.velocity = tr.velocity;
+  if (std::abs(o.velocity.z()) < vertical_deadband) {o.velocity.z() = 0.0;}
+  const double unseen = std::max(0.0, t - tr.last_time);
+  Eigen::AlignedBox3d box = tr.box();
+  const Eigen::Vector3d c = tr.centre + o.velocity * unseen;
+  box.extend(Eigen::AlignedBox3d(c - 0.5 * tr.size, c + 0.5 * tr.size));
+  const double unsure = coast_growth * tr.velocity.head<2>().norm() * unseen;
+  box.min().head<2>().array() -= unsure;
+  box.max().head<2>().array() += unsure;
+  o.centre = box.center();
+  o.size = box.sizes();
+  return o;
+}
+
 ObstacleTracker::ObstacleTracker(const TrackerOptions & options)
 : options_(options)
 {}
@@ -277,10 +295,12 @@ std::vector<uint8_t> ObstacleTracker::update(
     const int below = emptyBelow(cl, points, sensor);
     if (below > 0) {
       ++tr.floating_scans;
+      tr.grounded_scans = 0;
       tr.floating = tr.floating || tr.floating_scans >= options_.floating_confirm;
     } else if (below < 0) {
+      ++tr.grounded_scans;
       tr.floating_scans = 0;
-      tr.floating = false;
+      tr.floating = tr.floating && tr.grounded_scans < options_.floating_confirm;
     }
     const bool vote = tr.velocity.head<2>().norm() >= options_.min_speed &&
       (tr.position - tr.first_position).head<2>().norm() >= options_.min_displacement &&

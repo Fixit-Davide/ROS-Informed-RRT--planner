@@ -55,6 +55,7 @@ PerceptionNode::PerceptionNode(const rclcpp::NodeOptions & options)
   declare_parameter<double>("tracker.partial_view_fraction", d.partial_view_fraction);
   declare_parameter<double>("tracker.max_accel", d.max_accel);
   declare_parameter<double>("coast_growth", 0.5);
+  declare_parameter<double>("vertical_deadband", 0.5);  // [m/s] slower vertical speeds: 0
   declare_parameter<double>("steady.max_turn_rate", 0.6);      // [rad/s]
   declare_parameter<double>("steady.max_vertical_speed", 0.8);  // [m/s]
   declare_parameter<double>("tracker.trail_time", d.trail_time);
@@ -116,6 +117,7 @@ PerceptionNode::CallbackReturn PerceptionNode::on_configure(const rclcpp_lifecyc
   o.partial_view_fraction = get_parameter("tracker.partial_view_fraction").as_double();
   o.max_accel = get_parameter("tracker.max_accel").as_double();
   coast_growth_ = get_parameter("coast_growth").as_double();
+  vertical_deadband_ = std::max(0.0, get_parameter("vertical_deadband").as_double());
   max_turn_rate_ = get_parameter("steady.max_turn_rate").as_double();
   max_vertical_speed_ = get_parameter("steady.max_vertical_speed").as_double();
   o.trail_time = get_parameter("tracker.trail_time").as_double();
@@ -351,23 +353,20 @@ void PerceptionNode::cloudCallback(const sensor_msgs::msg::PointCloud2::ConstSha
   for (const auto & track : moving) {
     uav_nav_msgs::msg::DynamicObstacle o;
     o.id = track.id;
-    const Eigen::Vector3d c = track.predicted(t);  // out of view: where it should be now
-    // The longer it is predicted rather than seen, the less sure where it is (it may turn):
-    // the box grows by coast_growth * speed * time since it was last fully seen, per side.
-    const double unsure = coast_growth_ * track.velocity.head<2>().norm() * std::max(0.0, t - track.last_time);
-    const Eigen::Vector3d size = track.size + Eigen::Vector3d(2.0 * unsure, 2.0 * unsure, 0.0);
-    o.position.x = c.x();
-    o.position.y = c.y();
-    o.position.z = c.z();
-    o.velocity.x = track.velocity.x();
-    o.velocity.y = track.velocity.y();
-    o.velocity.z = track.velocity.z();
-    o.size.x = size.x();
-    o.size.y = size.y();
-    o.size.z = size.z();
+    // Out of view: from where it was last seen to where it should be now (publishedObstacle).
+    const auto p = uav_perception::publishedObstacle(track, t, coast_growth_, vertical_deadband_);
+    o.position.x = p.centre.x();
+    o.position.y = p.centre.y();
+    o.position.z = p.centre.z();
+    o.velocity.x = p.velocity.x();
+    o.velocity.y = p.velocity.y();
+    o.velocity.z = p.velocity.z();
+    o.size.x = p.size.x();
+    o.size.y = p.size.y();
+    o.size.z = p.size.z();
     o.floating = track.floating;
     auto trail = track.trailBox();
-    trail.extend(Eigen::AlignedBox3d(c - 0.5 * track.size, c + 0.5 * track.size));
+    trail.extend(Eigen::AlignedBox3d(p.centre - 0.5 * p.size, p.centre + 0.5 * p.size));
     o.trail_min.x = trail.min().x();
     o.trail_min.y = trail.min().y();
     o.trail_min.z = trail.min().z();

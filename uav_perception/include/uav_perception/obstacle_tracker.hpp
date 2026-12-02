@@ -119,7 +119,12 @@ struct Track
   double free_fraction{0.0};  // of the last cluster, see TrackerOptions::min_free_fraction
   bool near_structure{false};  // its box touched the map's occupied voxels (last scan)
   int floating_scans{0};       // scans in a row that showed empty space under it
-  bool floating{false};        // floating_confirm of them: an object flying
+  int grounded_scans{0};       // scans in a row that showed something under it (or too low)
+  // floating_confirm scans in a row with empty space under it: an object flying; and as many
+  // in a row with something under it before it is not any more (a stray point under a
+  // flying ball turned it into an object from the ground up for one scan, and the drone,
+  // dodging over what then reached the ground, climbed through the ball).
+  bool floating{false};
   // The map when the track started (used when it is older than the lagged one).
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> birth_map;
   double birth_map_time{0.0};
@@ -142,6 +147,25 @@ inline int nextVotes(int votes, bool vote, bool steady)
   if (!steady) {return votes;}
   return vote ? votes + 1 : std::max(0, votes - 1);
 }
+
+// What is published for a moving track at time t.
+struct PublishedObstacle
+{
+  Eigen::Vector3d centre{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d size{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d velocity{Eigen::Vector3d::Zero()};
+};
+
+// The track's box at t. Seen in this scan: its box and velocity. Out of view since
+// last_time: from where it was last seen to where its velocity predicts it (it may have
+// stopped or turned back: a ball near the end of its swing, under the drone and out of the
+// lidar's view, was published where it would have been had it flown on, and the drone came
+// back down onto it), grown horizontally by coast_growth * speed * time unseen per side.
+// A vertical speed under vertical_deadband is taken as 0: a few lidar rows (2 degrees
+// apart) across a flying object make up +-0.5 m/s as the drone climbs or sinks past it, and
+// its box swept along that reached down to the floor.
+PublishedObstacle publishedObstacle(
+  const Track & tr, double t, double coast_growth, double vertical_deadband);
 
 class ObstacleTracker
 {

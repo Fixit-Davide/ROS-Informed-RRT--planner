@@ -4,7 +4,7 @@
 // server, braking before a newly blocked section and reporting it in the action feedback.
 // Moving objects from the perception node (dynamic_obstacles.topic) count as blocks too, as
 // boxes swept along their velocity over dynamic_obstacles.prediction_time. One coming at the
-// vehicle itself (braking does not help then) makes it rise out of the way: the dodge.
+// vehicle itself (braking does not help then) moves it out of the way: the dodge.
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
 //
@@ -112,9 +112,11 @@ private:
 
   // ---- PX4 ----
   void publishOffboardControlMode();
-  // Dodge: a moving object predicted to reach the vehicle within dodge.horizon lifts the
-  // commanded position over it (through free space, below bounds.ceiling); back down once
-  // nothing has come at it for dodge.hold_time.
+  // Dodge: when staying put does not keep the vehicle clear of the moving objects over
+  // dodge.horizon (each where it will be then), the commanded position moves aside, up or
+  // down, whichever move stays clearest (chooseDodge: through free space, within bounds.min
+  // z and bounds.ceiling); back to the path once nothing has come at it for
+  // dodge.hold_time and the way back stays clear.
   void updateDodge(const rclcpp::Time & t, double dt);
   // Hovering with something in the vehicle's own box (the map: a large object that moved into
   // it, too big to be tracked as moving, like a turning bar): move the hold point out the
@@ -175,6 +177,7 @@ private:
   bool dodge_enabled_{true};
   double dodge_ceiling_{0.0}, dodge_horizon_{1.5}, dodge_margin_{0.3};
   double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};
+  double dodge_delay_{0.3};
   bool escape_enabled_{true};
   double escape_max_distance_{2.0}, escape_margin_{0.3}, escape_trigger_margin_{0.15};
   // The hold point last checked, and whether its box has been free there since.
@@ -221,7 +224,9 @@ private:
   size_t blocks_by_moving_objects_{0};
   std::optional<double> unseen_s_;         // arc length of the first unseen part ahead, if any
   size_t ticks_following_{0}, ticks_unseen_limited_{0};  // diagnostics: how often it slowed
-  double dodge_offset_{0.0};               // [m] added to the commanded altitude
+  Eigen::Vector3d dodge_offset_{Eigen::Vector3d::Zero()};    // [m] added to the position sent
+  Eigen::Vector3d dodge_target_{Eigen::Vector3d::Zero()};    // [m] where the dodge is going
+  Eigen::Vector3d dodge_velocity_{Eigen::Vector3d::Zero()};  // [m/s] of the offset, last tick
   std::optional<rclcpp::Time> last_threat_;
   size_t dodges_{0};
   size_t escapes_{0};

@@ -1,4 +1,5 @@
 #include "uav_controller_server/controller_server.hpp"
+#include "uav_controller_server/dodge.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -138,6 +139,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dodge.climb_rate", 1.0);
   declare_parameter<double>("dodge.descent_rate", 0.4);
   declare_parameter<double>("dodge.hold_time", 1.0);
+  declare_parameter<double>("dodge.reaction_delay", 0.3);  // [s] PX4 starting to move
   declare_parameter<bool>("escape.enabled", true);
   declare_parameter<double>("escape.max_distance", 2.0);  // [m] farthest way out tried
   declare_parameter<double>("escape.margin", 0.3);        // [m] beyond the first free point
@@ -230,6 +232,7 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   dodge_climb_rate_ = get_parameter("dodge.climb_rate").as_double();
   dodge_descent_rate_ = get_parameter("dodge.descent_rate").as_double();
   dodge_hold_time_ = get_parameter("dodge.hold_time").as_double();
+  dodge_delay_ = std::max(0.0, get_parameter("dodge.reaction_delay").as_double());
   escape_enabled_ = get_parameter("escape.enabled").as_bool();
   escape_max_distance_ = get_parameter("escape.max_distance").as_double();
   escape_margin_ = get_parameter("escape.margin").as_double();
@@ -881,7 +884,8 @@ void ControllerServer::followPath(double dt)
     return;
   }
   const double s_stop = stopBeforeUnseen(std::min(stopArcLength(), path_->length()));
-  const auto sp = follower_->update(ref_, s_stop, position_, dt);
+  // Where the vehicle is without the dodge: a dodge aside is not the vehicle lagging.
+  const auto sp = follower_->update(ref_, s_stop, position_ - dodge_offset_, dt);
   publishSetpoint(sp.position, sp.yaw, sp.velocity, sp.acceleration);
   hold_position_ = sp.position;
   hold_yaw_ = sp.yaw;
@@ -1074,7 +1078,8 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
       "slowed for unseen space [% of path time]", "%.1f",
       100.0 * static_cast<double>(ticks_unseen_limited_) / static_cast<double>(ticks_following_));
   }
-    stat.addf("dodge height now [m]", "%.2f", dodge_offset_);
+    stat.addf(
+      "dodge now [m]", "%.2f %.2f %.2f", dodge_offset_.x(), dodge_offset_.y(), dodge_offset_.z());
   }
   stat.addf("position", "%.2f %.2f %.2f", position_.x(), position_.y(), position_.z());
   stat.addf("hold position", "%.2f %.2f %.2f", hold_position_.x(), hold_position_.y(), hold_position_.z());
@@ -1198,7 +1203,7 @@ void ControllerServer::publishOffboardControlMode()
 void ControllerServer::escapeIfOccupied()
 {
   // A dodge is already moving the vehicle out of a moving object's way.
-  if (!escape_enabled_ || !map_ || dodge_offset_ > 0.05) {return;}
+  if (!escape_enabled_ || !map_ || dodge_offset_.norm() > 0.05) {return;}
   // The robot box grown by the trigger margin: react before the object touches the vehicle.
   // Only what is in the map: unseen space under an overhang (the planner's rule) has not come
   // into the vehicle's space.
@@ -1235,48 +1240,71 @@ void ControllerServer::escapeIfOccupied()
 
 void ControllerServer::updateDodge(const rclcpp::Time & t, double dt)
 {
+  const Eigen::Vector3d before = dodge_offset_;
   const bool flying = state_ == State::HOVER || state_ == State::FOLLOW_PATH;
+  auto back = [&](double speed) {
+      const double n = dodge_offset_.norm();
+      dodge_offset_ *= n > 1e-9 ? std::max(0.0, n - speed * dt) / n : 0.0;
+    };
   if (!dodge_enabled_ || !flying || !obstacles_sub_ || !obstacles_sub_->enabled()) {
-    // Back down gently if a dodge was cut short (landing, pilot takeover: then it is reset).
-    if (!flying) {dodge_offset_ = 0.0;}
-    dodge_offset_ = std::max(0.0, dodge_offset_ - dodge_descent_rate_ * dt);
+    // Back gently if a dodge was cut short (landing, pilot takeover: then it is reset).
+    if (!flying) {dodge_offset_.setZero();}
+    back(dodge_descent_rate_);
+    dodge_velocity_ = dt > 0.0 ? Eigen::Vector3d((dodge_offset_ - before) / dt) : Eigen::Vector3d::Zero();
     return;
   }
   // Where the vehicle is told to be without the dodge.
   const Eigen::Vector3d base = state_ == State::FOLLOW_PATH && following() ?
     path_->position(ref_.s) : hold_position_;
-  const Eigen::Vector3d half = 0.5 * robot_size_ + Eigen::Vector3d::Constant(dodge_margin_);
-  // How high it must be to clear every moving object that reaches it within the horizon.
-  double need = 0.0;
-  for (const auto & box : obstacles_sub_->boxes(t, obstacles_timeout_, dodge_horizon_, obstacle_margin_)) {
-    const Eigen::Vector3d at(base.x(), base.y(), base.z() + dodge_offset_);
-    const bool hits = ((at + half).array() > box.min().array()).all() &&
-      ((at - half).array() < box.max().array()).all();
-    // Also when it is only under the current dodge height: keep clearing it.
-    const bool below = ((base + half).head<2>().array() > box.min().head<2>().array()).all() &&
-      ((base - half).head<2>().array() < box.max().head<2>().array()).all() &&
-      base.z() - half.z() < box.max().z();
-    if (hits || below) {need = std::max(need, box.max().z() + half.z() - base.z());}
+  double age = 0.0;
+  std::vector<DodgeObject> objects;
+  for (const auto & o : obstacles_sub_->latest(t, obstacles_timeout_, &age)) {
+    DodgeObject d;
+    d.centre = o.position + o.velocity * age;
+    d.half = 0.5 * o.size.cwiseAbs() + Eigen::Vector3d::Constant(std::max(obstacle_margin_, 0.0));
+    d.velocity = o.velocity;
+    d.floating = o.floating;
+    objects.push_back(d);
   }
-  if (need > 0.0) {
-    // Only up through free space (the map), and not above the ceiling.
-    const double top = std::min(base.z() + need, dodge_ceiling_);
-    const uav_nav_core::CollisionWorld world(map_, robot_size_);
-    double reach = base.z() + dodge_offset_;
-    for (double z = reach; z <= top + 1e-9; z += 0.1) {
-      if (!world.isFree({base.x(), base.y(), std::min(z, top)})) {break;}
-      reach = std::min(z, top);
-    }
-    const double want = std::max(0.0, reach - base.z());
-    if (want > dodge_offset_ + 0.05 && dodge_offset_ < 0.05) {
+  DodgeSettings ds;
+  ds.half = 0.5 * robot_size_ + Eigen::Vector3d::Constant(dodge_margin_);
+  ds.horizon = dodge_horizon_;
+  ds.speed = dodge_climb_rate_;
+  ds.return_speed = dodge_descent_rate_;
+  ds.delay = dodge_delay_;
+  ds.floor = min_altitude_;
+  ds.ceiling = dodge_ceiling_;
+  std::optional<uav_nav_core::CollisionWorld> world;
+  if (map_) {world.emplace(map_, robot_size_);}
+  const auto c = chooseDodge(
+    base, dodge_offset_, dodge_target_, objects, ds,
+    [&](const Eigen::Vector3d & p) {return !world || world->isFree(p);});
+  if (c.threat) {
+    if (dodge_offset_.norm() < 0.05 && (c.target - dodge_offset_).norm() > 0.05) {
       ++dodges_;
-      RCLCPP_WARN(get_logger(), "Moving object coming at the vehicle: rising %.1f m out of its way", want);
+      const Eigen::Vector3d m = c.target - dodge_offset_;
+      RCLCPP_WARN(
+        get_logger(), "Moving object coming at the vehicle: moving %.1f m %s out of its way "
+        "(clearance %.2f m)", m.norm(),
+        std::abs(m.z()) >= m.head<2>().norm() ? (m.z() > 0.0 ? "up" : "down") : "aside",
+        c.clearance);
     }
-    dodge_offset_ = std::min(want, dodge_offset_ + dodge_climb_rate_ * dt);
+    dodge_target_ = c.target;
+    const Eigen::Vector3d step = c.target - dodge_offset_;
+    const double n = step.norm(), most = dodge_climb_rate_ * dt;
+    dodge_offset_ += n > most ? Eigen::Vector3d(step * (most / n)) : step;
     last_threat_ = t;
+  } else if (!c.here_free) {
+    // The path moved on to where the vehicle, kept aside, would hit something: back now.
+    dodge_target_.setZero();
+    back(dodge_climb_rate_);
+  } else if (!c.back_ok) {
+    dodge_target_ = dodge_offset_;  // hold: going back would meet it
   } else if (!last_threat_ || (t - *last_threat_).seconds() > dodge_hold_time_) {
-    dodge_offset_ = std::max(0.0, dodge_offset_ - dodge_descent_rate_ * dt);
+    dodge_target_.setZero();
+    back(dodge_descent_rate_);
   }
+  dodge_velocity_ = dt > 0.0 ? Eigen::Vector3d((dodge_offset_ - before) / dt) : Eigen::Vector3d::Zero();
 }
 
 void ControllerServer::publishSetpoint(
@@ -1284,18 +1312,23 @@ void ControllerServer::publishSetpoint(
   const std::optional<Eigen::Vector3d> & vel_world,
   const std::optional<Eigen::Vector3d> & acc_world)
 {
-  // A dodge lifts whatever is commanded while airborne (hold point or path reference).
+  // A dodge moves whatever is commanded while airborne (hold point or path reference), and
+  // its own speed adds to the velocity sent.
   Eigen::Vector3d pos_world = pos_in;
-  if (state_ == State::HOVER || state_ == State::FOLLOW_PATH) {pos_world.z() += dodge_offset_;}
+  std::optional<Eigen::Vector3d> vel = vel_world;
+  if (state_ == State::HOVER || state_ == State::FOLLOW_PATH) {
+    pos_world += dodge_offset_;
+    if (vel) {*vel += dodge_velocity_;}
+  }
   const Eigen::Vector3d ned = worldToNed(pos_world, world_frame_);
   const float nan = std::numeric_limits<float>::quiet_NaN();
   TrajectorySetpoint msg{};
   msg.position = {static_cast<float>(ned.x()), static_cast<float>(ned.y()),
     static_cast<float>(ned.z())};
   msg.velocity = {nan, nan, nan};
-  if (vel_world) {
+  if (vel) {
     // worldToNed only swaps and negates axes, so it maps velocities as well.
-    const Eigen::Vector3d v = worldToNed(*vel_world, world_frame_);
+    const Eigen::Vector3d v = worldToNed(*vel, world_frame_);
     msg.velocity = {static_cast<float>(v.x()), static_cast<float>(v.y()), static_cast<float>(v.z())};
   }
   msg.acceleration = {nan, nan, nan};
