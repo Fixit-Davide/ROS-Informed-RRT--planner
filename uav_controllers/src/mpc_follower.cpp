@@ -13,6 +13,10 @@ namespace
 {
 
 constexpr double kGravity = 9.81;
+// [s] a failed solve goes on with the last plan for at most this long: long enough for a
+// solve stopped at max_iterations to finish on the next ticks, short enough that a plan made
+// before a stop point jumped close is not flown for long.
+constexpr double kMaxHold = 0.3;
 
 // Thrust to hover over the most thrust.
 double hoverRatio(const VehicleParams & v)
@@ -90,7 +94,7 @@ void MpcFollower::setup(const MpcParams & mpc)
   MpcParams p = mpc;
   p.drag = vehicle_.drag();
   mpc_ = std::make_unique<PointMassMpc>(p);
-  solves_ = fallbacks_ = restarts_ = 0;
+  solves_ = fallbacks_ = held_ = restarts_ = limited_ = 0;
   max_solve_s_ = 0.0;
 }
 
@@ -119,6 +123,9 @@ void MpcFollower::configure(
     *node, m + "max_deviation", p.max_deviation, "[m] from the jerk-limited reference");
   p.max_tilt = declareOrGet(*node, m + "max_tilt", p.max_tilt, "[rad] of the thrust from vertical");
   p.max_jerk = declareOrGet(*node, m + "max_jerk", p.max_jerk, "[m/s^3] per axis");
+  p.max_iterations = static_cast<int>(declareOrGet<int64_t>(
+      *node, m + "max_iterations", p.max_iterations,
+      "working-set changes per solve at most (qpOASES, ~0.2 ms each); 0: the solver's own"));
   p.accel_lag = declareOrGet(
     *node, m + "accel_lag", p.accel_lag,
     "[s] time constant of the vehicle reaching the acceleration sent; 0: none");
@@ -151,10 +158,10 @@ void MpcFollower::configure(
   RCLCPP_INFO(
     logger_, "MPC follower: %d steps of %.2f s, within %.2f m of the reference, tilt %.2f rad, "
     "jerk %.1f m/s^3, thrust %.2f-%.2f of %.1f N (hover %.2f), drag %.3f 1/s, "
-    "dead time %.3f s, lag %.3f s",
+    "dead time %.3f s, lag %.3f s, %d iterations at most",
     p.horizon_steps, p.step, p.max_deviation, p.max_tilt, p.max_jerk, min_thrust_ratio_,
     max_thrust_ratio_, vehicle_.maxThrust(), hoverRatio(vehicle_), vehicle_.drag(), dead_time_,
-    p.accel_lag);
+    p.accel_lag, p.max_iterations);
 }
 
 void MpcFollower::cleanup()
@@ -164,6 +171,7 @@ void MpcFollower::cleanup()
   state_.reset();
   planned_.clear();
   predicted_.clear();
+  plan_jerks_.clear();
 }
 
 void MpcFollower::setPath(const std::shared_ptr<const uav_nav_core::ArcLengthPath> & path)
@@ -280,13 +288,17 @@ uav_nav_core::Setpoint MpcFollower::update(
     if (!near) {state_.reset();}
   }
   check_continuity_ = false;
-  if (!state_) {seed(refs);}
+  if (!state_) {
+    seed(refs);
+    plan_jerks_.clear();  // a plan from another start
+  }
 
   const auto reference = rollout(refs.back(), s_stop);
   const auto sp_nominal = nominal_.update(ref, s_stop, vehicle_position, dt);
 
   Eigen::Vector3d jerk;
   ++solves_;
+  const PointState from_state = *state_;
   const bool ok = mpc_->solve(*state_, reference, b, jerk, &predicted_);
   max_solve_s_ = std::max(max_solve_s_, mpc_->lastSolveSeconds());
   if (mpc_->restarts() != restarts_) {
@@ -295,17 +307,42 @@ uav_nav_core::Setpoint MpcFollower::update(
       logger_, "MPC solver failed and was restarted cold (%zu times in %zu solves), %.1f ms",
       restarts_, solves_, mpc_->lastSolveSeconds() * 1e3);
   }
-  if (!ok) {
-    ++fallbacks_;
-    predicted_.clear();
-    // The next tick starts again from the jerk-limited reference (this setpoint).
-    state_.reset();
-    planned_.clear();
-    now_ += dt;
-    RCLCPP_WARN(logger_, "MPC failed (%zu of %zu solves): jerk-limited setpoint", fallbacks_,
-      solves_);
-    return sp_nominal;
+  if (mpc_->limited() != limited_) {
+    limited_ = mpc_->limited();
+    RCLCPP_WARN(
+      logger_, "MPC solve stopped at %d iterations (%zu times in %zu solves), %.1f ms",
+      mpc_->params().max_iterations, limited_, solves_, mpc_->lastSolveSeconds() * 1e3);
   }
+  const double step = mpc_->params().step;
+  if (ok) {
+    // The plan's jerks, to go on with if a later solve fails.
+    plan_jerks_.clear();
+    PointState prev = from_state;
+    for (const auto & x : predicted_) {
+      plan_jerks_.push_back((x.c - prev.c) / step);
+      prev = x;
+    }
+    plan_age_ = 0.0;
+  } else {
+    // Go on with the last plan: its jerk at this time (constant over each of its steps).
+    const auto k = static_cast<size_t>(std::floor(plan_age_ / step + 1e-9));
+    if (plan_age_ + dt <= kMaxHold + 1e-9 && k < plan_jerks_.size()) {
+      jerk = plan_jerks_[k];
+      ++held_;
+    } else {
+      ++fallbacks_;
+      predicted_.clear();
+      plan_jerks_.clear();
+      // The next tick starts again from the jerk-limited reference (this setpoint).
+      state_.reset();
+      planned_.clear();
+      now_ += dt;
+      RCLCPP_WARN(logger_, "MPC failed (%zu of %zu solves): jerk-limited setpoint", fallbacks_,
+        solves_);
+      return sp_nominal;
+    }
+  }
+  plan_age_ += dt;
   const double lag = mpc_->params().accel_lag;
   planned_.push_back({now_ + dead_time_, *state_, jerk});
   state_ = integrate(*state_, jerk, dt, lag);
