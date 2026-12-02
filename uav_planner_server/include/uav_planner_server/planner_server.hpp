@@ -1,8 +1,10 @@
 // Planner server: serves the compute_path action with a global route plugin (A* by default)
 // and a local path plugin (OMPL AIT* by default) along the first local.horizon metres of
 // the route. The map arrives as zero-copy uav_nav_core::VoxelMap snapshots from the map server.
-// Moving objects from the perception node (dynamic_obstacles.topic) are planned around as
-// boxes swept along their velocity over dynamic_obstacles.prediction_time. A request can raise
+// Moving objects from the perception node (dynamic_obstacles.topic) are planned around where
+// they will be while the vehicle may be at each point (dynamic_obstacles.timed, from the
+// distance to the start: uav_nav_core::MovingObjects), or as boxes swept along their velocity
+// over all of dynamic_obstacles.prediction_time (timed: false). A request can raise
 // the top of the planning volume (ComputePath max_altitude, up to bounds.ceiling): after a
 // recovery climbed, or for a goal set above bounds.max. The server raises it itself when the
 // route below bounds.max is a long detour (route.raise_on_detour) and going over is cheaper.
@@ -72,7 +74,8 @@ private:
 
   void mapCallback(std::shared_ptr<const uav_nav_core::VoxelMap> map);
   // The latest map with the moving objects as they are predicted now, for the planning box.
-  std::shared_ptr<const uav_nav_core::CollisionWorld> world() const;
+  // The map and the moving objects, timed from `start`.
+  std::shared_ptr<const uav_nav_core::CollisionWorld> world(const Eigen::Vector3d & start) const;
   void worker();
   // Newest goal waiting, or the server is stopping: the running plan should give up.
   bool superseded() const;
@@ -116,6 +119,8 @@ private:
   double ceiling_{0.0};              // [m] bounds.ceiling: highest a request may raise the top
   std::string obstacles_topic_;      // dynamic_obstacles.topic (empty: off)
   double obstacles_timeout_{0.5}, prediction_time_{2.0}, obstacle_margin_{0.1};
+  bool timed_obstacles_{true};       // dynamic_obstacles.timed
+  uav_nav_core::Arrival arrival_;    // dynamic_obstacles.arrival.*
   double raise_on_detour_{1.5};      // route.raise_on_detour
   double over_seen_fraction_{0.6};   // route.over_seen_fraction
   double climb_weight_{0.0}, descent_weight_{0.0};  // of the global planner, for routeCost

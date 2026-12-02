@@ -60,8 +60,11 @@ flying over the wall at [x, y]: its top is not seen up to z m"), and a request w
 already above the volume (after a climb) then plans no higher than the vehicle is. 0 turns
 it off.
 
-**Moving objects:** the planning world includes them (each as its swept box), so routes and
-paths go around where they are heading; a request logs "Planning around N moving objects".
+**Moving objects:** the planning world includes them, each where it will be while the vehicle
+may be at a point (from the point's distance to the start; see
+[uav_nav_core](../uav_nav_core/README.md)), so routes and paths go around where they are
+heading, not around every place they pass in the next 2 s; a request logs "Planning around
+N moving objects".
 
 **Common to both levels:**
 
