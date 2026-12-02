@@ -55,8 +55,15 @@ wraps it.
 - **Out of view:** a moving track is kept for `coast_time` (2 s) after it was last seen, at
   the position its velocity predicts, and for `hidden_coast_time` (8 s) while that position
   is in the blind zone below the lidar's view (`fov_down`, 15°): a person close under the
-  drone. The prediction is a straight line and people turn, so the published box grows per
-  side by `coast_growth` (0.5) × speed × the time since the object was last fully seen.
+  drone. The prediction is a straight line and objects stop and turn, so the published box
+  reaches from where the object was last fully seen to where it is predicted, grown per side
+  by `coast_growth` (0.5) × speed × the time since. A box only at the predicted spot left
+  behind a ball that slowed at the end of its swing under the drone: the dodge then brought
+  the drone back down onto it.
+- **Vertical speed:** a few lidar rows (2° apart) across a flying object make up a vertical
+  speed of up to ±0.5 m/s as the drone climbs or sinks past it, and a box swept along that
+  for 2 s reached down to the floor. Vertical speeds under `vertical_deadband` (0.5 m/s) are
+  published as 0.
 - **Unsteady pose:** a scan taken while the sensor turns faster than `steady.max_turn_rate`
   (0.6 rad/s) or climbs faster than `steady.max_vertical_speed` (0.8 m/s) neither adds to nor
   takes away a track's votes. Those are the moments the pose, and so where the scan lands in
@@ -94,7 +101,8 @@ margins.
 In `mixed_field`, crossing the line of the flying ball (0.7 m across, at 2.2 m) with goals at
 1.2 m, one SITL run each: with its box a column to the ground the leg took 52 s, 30 blocked
 paths, and the closest pass to the ball was 0.25 m; with the flag (278 of the 298 messages
-near it floating) 46 s, 16 blocked paths, closest pass 1.08 m.
+near it floating) 46 s, 16 blocked paths, closest pass 1.08 m. (Those passes were measured
+with the ball 0.24 m too high: the drone's frame starts at the x500's base_link as spawned.)
 
 ## Who uses the moving objects
 
@@ -110,7 +118,7 @@ static scan:
   around where it is going, the controller's path check brakes before it and the navigator
   replans.
 - **behavior_server** waits for them to leave (the `Wait` recovery).
-- **controller_server** also rises out of the way of one that comes at the vehicle itself
+- **controller_server** also moves out of the way (aside, down or up) of one that comes at the vehicle itself
   (the [dodge](../uav_controller_server/README.md#avoiding-what-comes-at-the-vehicle)).
 
 `~/markers` shows the tracked boxes in RViz (grey) and the moving ones (orange, with their

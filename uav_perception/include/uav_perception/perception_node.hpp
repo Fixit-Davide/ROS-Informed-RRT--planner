@@ -6,8 +6,10 @@
 //  - topics.obstacles: the moving objects (uav_nav_msgs/DynamicObstacleArray, map frame), for
 //    the planner and controller (collision boxes swept along their velocity), the behavior
 //    server (wait until they pass) and the map server (clears where they were). An object out
-//    of view or seen only in part is published where its velocity predicts it, its box grown
-//    by coast_growth * speed * the time since it was last fully seen (it may have turned).
+//    of view or seen only in part is published as a box from where it was last fully seen to
+//    where its velocity predicts it, grown by coast_growth * speed * the time since (it may
+//    have stopped or turned). Vertical speeds under vertical_deadband go out as 0 (a few
+//    lidar rows across an object make them up as the drone climbs past it).
 // Its "seen free" test uses the map server's map (map_source, as for the other servers).
 // topics.extra_clouds (the front depth camera's cloud) have a tracker of their own
 // (camera_tracking.*, on every stride-th pixel of each row and column): the camera sees what
@@ -84,6 +86,7 @@ private:
   TrackerOptions tracker_options_;
   double max_turn_rate_{0.6}, max_vertical_speed_{0.8};  // steady.*: above, scans do not vote
   double coast_growth_{0.5};  // a predicted (not seen) object's box grows by this * speed * time
+  double vertical_deadband_{0.5};  // [m/s] vertical speeds published as 0 below this
 
   // The scan callbacks come through tf2 MessageFilters, which call them from whichever thread
   // makes the scan transformable: the executor's, or the tf listener's own when the tf

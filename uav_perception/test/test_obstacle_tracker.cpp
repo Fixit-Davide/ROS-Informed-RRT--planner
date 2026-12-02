@@ -478,6 +478,34 @@ TEST(ObstacleTracker, AStrayPointUnderAFlyingObjectDoesNotGroundIt)
   EXPECT_FALSE(floating());  // three (floating_confirm) in a row: from the ground up
 }
 
+TEST(ObstacleTracker, AnObjectOutOfViewIsPublishedFromWhereItWasLastSeen)
+{
+  uav_perception::Track tr;
+  tr.centre = {5.0, 0.0, 2.0};
+  tr.size = {0.6, 0.6, 0.6};
+  tr.velocity = {0.0, 1.5, 0.3};
+  tr.last_time = 10.0;
+  // Seen now: its box and velocity, the 0.3 m/s vertical speed taken as 0.
+  auto p = uav_perception::publishedObstacle(tr, 10.0, 0.5, 0.5);
+  EXPECT_LT((p.centre - tr.centre).norm(), 1e-9);
+  EXPECT_LT((p.size - tr.size).norm(), 1e-9);
+  EXPECT_LT((p.velocity - Eigen::Vector3d(0.0, 1.5, 0.0)).norm(), 1e-9);
+  // Unseen for 1 s: from y -0.3 (last seen) to 1.8 (predicted), grown by 0.5 * 1.5 * 1 m per
+  // side horizontally; height as it was (no vertical speed).
+  p = uav_perception::publishedObstacle(tr, 11.0, 0.5, 0.5);
+  const Eigen::AlignedBox3d box(p.centre - 0.5 * p.size, p.centre + 0.5 * p.size);
+  EXPECT_NEAR(box.min().y(), -0.3 - 0.75, 1e-9);
+  EXPECT_NEAR(box.max().y(), 1.8 + 0.75, 1e-9);
+  EXPECT_NEAR(box.min().x(), 4.7 - 0.75, 1e-9);
+  EXPECT_NEAR(box.min().z(), 1.7, 1e-9);
+  EXPECT_NEAR(box.max().z(), 2.3, 1e-9);
+  // A vertical speed above the dead band is kept, and the box reaches up to where it goes.
+  tr.velocity.z() = 0.8;
+  p = uav_perception::publishedObstacle(tr, 11.0, 0.5, 0.5);
+  EXPECT_NEAR(p.velocity.z(), 0.8, 1e-9);
+  EXPECT_NEAR(p.centre.z() + 0.5 * p.size.z(), 2.3 + 0.8, 1e-9);
+}
+
 TEST(ObstacleTracker, ThePartOfAPersonAboveTheViewIsNotFloating)
 {
   // 3 m away the lower edge of the view is at 2 - 3 tan(15 deg) = 1.2 m: only the top of a

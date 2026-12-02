@@ -17,6 +17,24 @@ Eigen::AlignedBox3d Track::trailBox() const
   return b;
 }
 
+PublishedObstacle publishedObstacle(
+  const Track & tr, double t, double coast_growth, double vertical_deadband)
+{
+  PublishedObstacle o;
+  o.velocity = tr.velocity;
+  if (std::abs(o.velocity.z()) < vertical_deadband) {o.velocity.z() = 0.0;}
+  const double unseen = std::max(0.0, t - tr.last_time);
+  Eigen::AlignedBox3d box = tr.box();
+  const Eigen::Vector3d c = tr.centre + o.velocity * unseen;
+  box.extend(Eigen::AlignedBox3d(c - 0.5 * tr.size, c + 0.5 * tr.size));
+  const double unsure = coast_growth * tr.velocity.head<2>().norm() * unseen;
+  box.min().head<2>().array() -= unsure;
+  box.max().head<2>().array() += unsure;
+  o.centre = box.center();
+  o.size = box.sizes();
+  return o;
+}
+
 ObstacleTracker::ObstacleTracker(const TrackerOptions & options)
 : options_(options)
 {}
