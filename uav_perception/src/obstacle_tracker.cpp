@@ -277,10 +277,12 @@ std::vector<uint8_t> ObstacleTracker::update(
     const int below = emptyBelow(cl, points, sensor);
     if (below > 0) {
       ++tr.floating_scans;
+      tr.grounded_scans = 0;
       tr.floating = tr.floating || tr.floating_scans >= options_.floating_confirm;
     } else if (below < 0) {
+      ++tr.grounded_scans;
       tr.floating_scans = 0;
-      tr.floating = false;
+      tr.floating = tr.floating && tr.grounded_scans < options_.floating_confirm;
     }
     const bool vote = tr.velocity.head<2>().norm() >= options_.min_speed &&
       (tr.position - tr.first_position).head<2>().norm() >= options_.min_displacement &&

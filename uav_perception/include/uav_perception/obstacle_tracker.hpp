@@ -119,7 +119,12 @@ struct Track
   double free_fraction{0.0};  // of the last cluster, see TrackerOptions::min_free_fraction
   bool near_structure{false};  // its box touched the map's occupied voxels (last scan)
   int floating_scans{0};       // scans in a row that showed empty space under it
-  bool floating{false};        // floating_confirm of them: an object flying
+  int grounded_scans{0};       // scans in a row that showed something under it (or too low)
+  // floating_confirm scans in a row with empty space under it: an object flying; and as many
+  // in a row with something under it before it is not any more (a stray point under a
+  // flying ball turned it into an object from the ground up for one scan, and the drone,
+  // dodging over what then reached the ground, climbed through the ball).
+  bool floating{false};
   // The map when the track started (used when it is older than the lagged one).
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> birth_map;
   double birth_map_time{0.0};

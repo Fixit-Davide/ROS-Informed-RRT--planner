@@ -439,6 +439,45 @@ TEST(ObstacleTracker, AnObjectFlyingWithNothingUnderItIsFloating)
   EXPECT_FALSE(floatingAfterFlight(10.0, {0.6, 0.6, 0.4}, 1.0));
 }
 
+TEST(ObstacleTracker, AStrayPointUnderAFlyingObjectDoesNotGroundIt)
+{
+  // The ball-sized box flying at 2.2 m, 10 m away. One scan with a point under it (noise, a
+  // bird) leaves it flying; floating_confirm scans in a row with something under it do not.
+  const Eigen::Vector3d eye(0.0, 0.0, 2.0);
+  const auto map = emptyFieldMap(eye);
+  ObstacleTracker tracker;
+  const Eigen::Vector3d size(0.6, 0.6, 0.6);
+  auto scan = [&](int k, bool under) {
+      const double t = 0.1 * k;
+      const Eigen::Vector3d c(10.0, -1.5 + t, 2.2);
+      std::vector<Eigen::Vector3d> pts;
+      visibleFaces(c, size, eye, pts);
+      if (under) {
+        // A post from the ground to 0.6 m under the box (not one cluster with it).
+        const double top = c.z() - 0.5 * size.z() - 0.6;
+        visibleFaces(Eigen::Vector3d(c.x(), c.y(), 0.5 * (0.3 + top)), {0.3, 0.3, top - 0.3}, eye, pts);
+      }
+      tracker.update(t, pts, eye, map);
+    };
+  auto floating = [&]() {
+      for (const auto & tr : tracker.tracks()) {
+        if (tr.floating) {return true;}
+      }
+      return false;
+    };
+  int k = 0;
+  for (; k < 20; ++k) {scan(k, false);}
+  ASSERT_TRUE(floating());
+  scan(k++, true);
+  EXPECT_TRUE(floating());  // one scan: still flying
+  for (int i = 0; i < 2; ++i) {scan(k++, false);}
+  scan(k++, true);
+  scan(k++, true);
+  EXPECT_TRUE(floating());  // two in a row: still flying
+  scan(k++, true);
+  EXPECT_FALSE(floating());  // three (floating_confirm) in a row: from the ground up
+}
+
 TEST(ObstacleTracker, ThePartOfAPersonAboveTheViewIsNotFloating)
 {
   // 3 m away the lower edge of the view is at 2 - 3 tan(15 deg) = 1.2 m: only the top of a

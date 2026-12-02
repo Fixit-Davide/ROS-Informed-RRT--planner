@@ -85,8 +85,11 @@ the ground up. The tracker calls a track `floating` (published in the message) o
   cannot tell, and leaves the flag as it is;
 - no point of the scan lies under its footprint between that edge and its bottom.
 
-A scan with something under it, or with the bottom too low, clears the flag. Floating boxes
-keep their own height, so the planner may route under them, with the usual margins.
+As many scans in a row with something under it, or with the bottom too low, clear the flag.
+It used to take one, and a stray point under the flying ball made its box a column to the
+ground for that scan: the dodge then took the ball for something it could only go over.
+Floating boxes keep their own height, so the planner may route under them, with the usual
+margins.
 
 In `mixed_field`, crossing the line of the flying ball (0.7 m across, at 2.2 m) with goals at
 1.2 m, one SITL run each: with its box a column to the ground the leg took 52 s, 30 blocked
