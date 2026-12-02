@@ -86,7 +86,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("collision_check_resolution", 0.1);
   declare_parameter<double>("acceptance_radius", 0.3);
   declare_parameter<double>("takeoff_altitude", 2.0);
-  declare_parameter<std::string>("path_follower.plugin", "uav_controllers::JerkLimitedFollower");
+  declare_parameter<std::string>("path_follower.plugin", "uav_controllers::MpcFollower");
   declare_parameter<double>("stop_margin", 0.5);
   declare_parameter<bool>("auto_arm", false);
   declare_parameter<bool>("reset_map_on_takeoff", true);
@@ -246,7 +246,19 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   traj_pub_ = create_publisher<nav_msgs::msg::Path>("~/trajectory", rclcpp::QoS(1).transient_local());
   reset_client_ = create_client<std_srvs::srv::Empty>(reset_service_);
   try {
-    follower_ = follower_loader_.createSharedInstance(follower_type_);
+    try {
+      follower_ = follower_loader_.createSharedInstance(follower_type_);
+    } catch (const pluginlib::LibraryLoadException & e) {
+      // MpcFollower (the default) is only built where CasADi is installed: without it, the
+      // jerk-limited follower it smooths flies alone.
+      const std::string plain = "uav_controllers::JerkLimitedFollower";
+      if (follower_type_ == plain) {throw;}
+      RCLCPP_WARN(
+        get_logger(), "Path follower '%s' is not built here (%s): using %s", follower_type_.c_str(),
+        e.what(), plain.c_str());
+      follower_type_ = plain;
+      follower_ = follower_loader_.createSharedInstance(follower_type_);
+    }
     follower_->configure(shared_from_this(), "path_follower");
   } catch (const std::exception & e) {
     RCLCPP_ERROR(get_logger(), "Cannot load path follower '%s': %s", follower_type_.c_str(), e.what());

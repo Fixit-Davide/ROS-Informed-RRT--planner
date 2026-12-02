@@ -56,6 +56,11 @@ struct MpcParams
   double accel_lag{0.0};         // [s] time constant of a following c; 0: none
   double drag{0.0};              // [1/s] horizontal drag acceleration per m/s of speed
   std::string solver{"qpoases"};  // CasADi conic plugin
+  // qpOASES only: working-set changes per solve, at most (each takes ~0.2 ms here); a solve
+  // that needs more stops and fails as limited(). 0: qpOASES's own (5 x (variables +
+  // constraints), seconds). Its CPU-time limit is not used: CasADi's qpOASES is built
+  // without a clock (it always reads -1 s).
+  int max_iterations{0};
 };
 
 // Empty string if p is usable, otherwise what is wrong with it.
@@ -96,7 +101,8 @@ public:
   const MpcParams & params() const {return params_;}
 
   // `reference` holds the N states at step * (1..N) from now. On success fills the jerk to
-  // apply now and, if asked, the N predicted states; false if the solver failed.
+  // apply now and, if asked, the N predicted states; false if the solver failed or stopped
+  // at max_iterations (it then goes on from where it stopped on the next solve).
   bool solve(
     const PointState & x0, const std::vector<PointState> & reference, const MpcBounds & bounds,
     Eigen::Vector3d & jerk, std::vector<PointState> * predicted = nullptr);
@@ -104,6 +110,8 @@ public:
   double lastSolveSeconds() const {return last_solve_s_;}
   // Solves the solver failed and a new one, started cold, was asked.
   size_t restarts() const {return restarts_;}
+  // Solves stopped at max_iterations.
+  size_t limited() const {return limited_;}
 
 private:
   struct Impl;
@@ -111,6 +119,7 @@ private:
   std::unique_ptr<Impl> impl_;
   double last_solve_s_{0.0};
   size_t restarts_{0};
+  size_t limited_{0};
 };
 
 }  // namespace uav_controllers

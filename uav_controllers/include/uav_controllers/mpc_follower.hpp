@@ -27,12 +27,15 @@
 // arrive dead_time later. The position and velocity sent are where the vehicle will be now,
 // from the plan as it was dead_time ago (they lag the plan, the acceleration leads it).
 //
-// If the solver fails, the tick sends the jerk-limited setpoint and the MPC restarts from it.
+// If the solver fails (or stops at mpc.max_iterations), the tick goes on with the last plan's
+// jerks, for at most 0.3 s; after that it sends the jerk-limited setpoint and the MPC
+// restarts from it.
 //
 // Parameters (under "<name>."): all of JerkLimitedFollower's (runtime); under "<name>.mpc."
 // (read at configure): horizon_steps, step [s], weight_position, weight_velocity,
 // weight_accel, weight_jerk, terminal_weight, max_deviation [m], max_tilt [rad],
-// max_jerk [m/s^3], accel_lag [s], dead_time [s], max_thrust_ratio and min_thrust_ratio (of
+// max_jerk [m/s^3], accel_lag [s], dead_time [s], max_iterations, max_thrust_ratio and
+// min_thrust_ratio (of
 // the most thrust); under "<name>.vehicle." (read at configure): mass [kg], rotors,
 // motor_constant [N s^2], max_rotor_speed [rad/s], rotor_drag_coefficient [N s / m per
 // rad/s].
@@ -94,10 +97,15 @@ public:
 
   // Statistics since configure.
   size_t solves() const {return solves_;}
+  // Ticks sent the jerk-limited setpoint (the MPC failed with no plan to go on with).
   size_t fallbacks() const {return fallbacks_;}
+  // Ticks that went on with the last plan (the solve failed or stopped at max_iterations).
+  size_t held() const {return held_;}
   size_t restarts() const {return restarts_;}
+  size_t limited() const {return limited_;}
   double maxSolveSeconds() const {return max_solve_s_;}
-  // The last plan (horizon_steps states, from dead_time ahead), empty after a fallback.
+  // The last plan solved (horizon_steps states, from dead_time ahead, made held() ticks
+  // ago), empty after a fallback.
   const std::vector<PointState> & predicted() const {return predicted_;}
 
 private:
@@ -135,7 +143,9 @@ private:
   double now_{0.0};                  // [s] the follower's clock: summed dt
   bool check_continuity_{false};
   std::vector<PointState> predicted_;
-  size_t solves_{0}, fallbacks_{0}, restarts_{0};
+  std::vector<Eigen::Vector3d> plan_jerks_;  // the last plan's jerks, one per step
+  double plan_age_{0.0};  // [s] since the last plan's first step started
+  size_t solves_{0}, fallbacks_{0}, held_{0}, restarts_{0}, limited_{0};
   double max_solve_s_{0.0};
 };
 

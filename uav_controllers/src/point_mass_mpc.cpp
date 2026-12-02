@@ -94,6 +94,7 @@ std::string validate(const MpcParams & p)
   if (!(p.accel_lag >= 0.0) || !(p.accel_lag <= 1.0) || !(p.drag >= 0.0) || !(p.drag <= 2.0)) {
     return "accel_lag must be in [0, 1] s, drag in [0, 2] 1/s";
   }
+  if (p.max_iterations < 0) {return "max_iterations must be >= 0 (0: the solver's own)";}
   return {};
 }
 
@@ -197,6 +198,13 @@ PointMassMpc::PointMassMpc(const MpcParams & params)
   opts["error_on_fail"] = false;
   if (params_.solver == "qpoases") {
     opts["printLevel"] = "none";
+    // The constraints come in groups that share one slack (and the polygons' sides are
+    // near-parallel), so the active set is often degenerate: without the full linear
+    // independence tests qpOASES failed ~0.3 % of the solves when braking hard ("abnormal
+    // termination due to TQ factorisation"), even started cold; with them, none in 26500,
+    // at the same cost.
+    opts["enableFullLITests"] = true;
+    if (params_.max_iterations > 0) {opts["nWSR"] = params_.max_iterations;}
   } else {
     opts["print_iter"] = false;
     opts["print_header"] = false;
@@ -248,9 +256,16 @@ bool PointMassMpc::solve(
       {"h", impl_->h}, {"g", d[0]}, {"a", impl_->a},
       {"lba", DM(std::vector<double>(impl_->ng, -casadi::inf))}, {"uba", d[1]},
       {"lbx", DM(lbx)}, {"ubx", DM(ubx)}, {"x0", DM(impl_->warm)}};
+    bool stopped = false;
     auto attempt = [&]() {
         const auto res = impl_->solver(arg);
-        if (!impl_->solver.stats().at("success").as_bool()) {return false;}
+        const auto stats = impl_->solver.stats();
+        if (!stats.at("success").as_bool()) {
+          const auto st = stats.find("unified_return_status");
+          stopped = st != stats.end() && st->second.is_string() &&
+            st->second.as_string() == "SOLVER_RET_LIMITED";
+          return false;
+        }
         const std::vector<double> sol = res.at("x").nonzeros();
         for (double v : sol) {
           if (!std::isfinite(v)) {return false;}
@@ -259,7 +274,11 @@ bool PointMassMpc::solve(
         return true;
       };
     ok = attempt();
-    if (!ok) {
+    if (!ok && stopped) {
+      // Out of iterations: no time for another try. The solver keeps its working set and
+      // goes on from it on the next solve.
+      ++limited_;
+    } else if (!ok) {
       // qpOASES hot-starts from the last problem it solved; after a failure (a degenerate
       // active set: "abnormal termination due to TQ factorisation") it refuses every later
       // problem. A new solver, started cold, solves this one.

@@ -376,9 +376,11 @@ reports WARN `inactive`.
 - **Unknown space:** `controller_server.seen_space.*` (stop within seen space, crawl into
   the rest; `climb_lead` on steep climbs), `map_server.unsee_below_new` / `unsee_max_range` (the space under a new obstacle
   up close counts as unseen).
-- **Path follower:** `controller_server.path_follower.plugin` (default
-  `uav_controllers::JerkLimitedFollower`; `uav_controllers::MpcFollower` smooths that
-  reference with a point-mass MPC, see [uav_controllers](../uav_controllers/README.md#mpc-follower)).
+- **Path follower:** `controller_server.path_follower.plugin`. The default is
+  `uav_controllers::MpcFollower`: the jerk-limited reference smoothed with a point-mass MPC
+  that models PX4's delay (see [uav_controllers](../uav_controllers/README.md#mpc-follower)).
+  It needs CasADi; without it the controller server flies
+  `uav_controllers::JerkLimitedFollower` and warns.
 - **Planners:** `planner_server.global_planner.plugin`, `local_planner.plugin`.
 - **Known area:** `ros2 service call /map_server/save_map uav_nav_msgs/srv/SaveMap "{filename: /tmp/area.bonxai}"`,
   then start with `map_server.map_file: /tmp/area.bonxai` (reset on takeoff goes back to it).
