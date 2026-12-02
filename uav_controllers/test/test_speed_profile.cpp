@@ -148,3 +148,23 @@ TEST(SpeedProfile, RejectsNonPositiveLimitsAndHandlesEmptyPaths)
   EXPECT_TRUE(empty.empty());
   EXPECT_DOUBLE_EQ(empty.speedLimit(1.0), 0.0);
 }
+
+TEST(SpeedProfile, VertexCapsSlowItDownWhereTheyAreAndBrakeAheadOfThem)
+{
+  // 20 m straight at 1 m spacing, capped to 0.8 m/s at vertices 10 to 12 (a wall alongside).
+  const auto path = straight(20.0, 1.0);
+  std::vector<double> caps(path->points().size(), -1.0);
+  for (int i = 10; i <= 12; ++i) {caps[i] = 0.8;}
+  const SpeedProfile p(path, limits(), caps);
+  EXPECT_NEAR(p.speedLimit(10.0), 0.8, 1e-9);
+  EXPECT_NEAR(p.speedLimit(11.5), 0.8, 1e-9);
+  // The segment into a capped vertex holds its cap; before it, braking at max_accel to reach
+  // that at vertex 9: sqrt(0.8^2 + 2 * 1 * 1.5) half a metre before it.
+  EXPECT_NEAR(p.speedLimit(9.0), 0.8, 1e-9);
+  EXPECT_NEAR(p.speedLimit(8.5), std::sqrt(0.64 + 3.0), 1e-9);
+  EXPECT_DOUBLE_EQ(p.speedLimit(3.0), 2.0);
+  EXPECT_DOUBLE_EQ(p.speedLimit(15.0), 2.0);
+  // The wrong number of caps is ignored.
+  const SpeedProfile q(path, limits(), {0.1, 0.1});
+  EXPECT_DOUBLE_EQ(q.speedLimit(10.0), 2.0);
+}

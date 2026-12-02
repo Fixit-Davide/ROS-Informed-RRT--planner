@@ -30,6 +30,9 @@ Pick one with `controller_server.path_follower.plugin`.
     as one. The turn-angle curvature alone barely slowed a sharp corner between long legs
     (1.78 m/s at 90° with 5 m legs). `0` turns it off;
   - a stop at the goal;
+  - the server's caps per waypoint, if it sends any (`setSpeedCaps`: the controller
+    server's `clearance_speed`, slower close to obstacles), held along each segment at the
+    lower of its two ends;
   - all of it reachable by braking at `max_accel`.
 - **Reference:** every control tick (20 Hz) a reference point advances along the path. Its
   acceleration is limited to `max_accel` (braking up to twice that), and changes by at most

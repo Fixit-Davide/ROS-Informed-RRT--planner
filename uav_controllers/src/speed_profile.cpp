@@ -9,7 +9,8 @@ namespace uav_controllers
 {
 
 SpeedProfile::SpeedProfile(
-  std::shared_ptr<const uav_nav_core::ArcLengthPath> path, const Limits & limits)
+  std::shared_ptr<const uav_nav_core::ArcLengthPath> path, const Limits & limits,
+  const std::vector<double> & vertex_caps)
 : path_(std::move(path)), limits_(limits)
 {
   if (!(limits.max_speed > 0.0) || !(limits.max_accel > 0.0) || !(limits.max_lateral_accel > 0.0)) {
@@ -45,6 +46,13 @@ SpeedProfile::SpeedProfile(
       }
     }
   }
+  if (vertex_caps.size() == n) {
+    caps_.assign(n, limits.max_speed);
+    for (std::size_t i = 0; i < n; ++i) {
+      if (vertex_caps[i] >= 0.0) {caps_[i] = std::min(caps_[i], vertex_caps[i]);}
+      vmax_[i] = std::min(vmax_[i], caps_[i]);
+    }
+  }
   vmax_.back() = 0.0;
 
   // Backward pass: every vertex must be able to brake to the next one at max_accel.
@@ -62,7 +70,8 @@ double SpeedProfile::speedLimit(double s) const
   const double v_next = vmax_[i + 1];
   const double braking =
     std::sqrt(v_next * v_next + 2.0 * limits_.max_accel * (path_->vertexArcLength(i + 1) - s));
-  return std::min({limits_.max_speed, braking});
+  const double cap = caps_.empty() ? limits_.max_speed : std::min(caps_[i], caps_[i + 1]);
+  return std::min({limits_.max_speed, braking, cap});
 }
 
 }  // namespace uav_controllers
