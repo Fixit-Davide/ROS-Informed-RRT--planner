@@ -27,6 +27,7 @@ find_package(uav_nav_msgs REQUIRED)
 
 add_library(${PROJECT_NAME} SHARED
   src/controller_server.cpp
+  src/dodge.cpp
   src/px4_link.cpp
   src/px4_mode.cpp
 )
@@ -66,6 +67,8 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_px4_link test/test_px4_link.cpp)
   target_link_libraries(test_px4_link ${PROJECT_NAME})
+  ament_add_gtest(test_dodge test/test_dodge.cpp)
+  target_link_libraries(test_dodge ${PROJECT_NAME})
 endif()
 
 ament_package()

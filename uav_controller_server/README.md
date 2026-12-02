@@ -74,14 +74,38 @@ over a wall it has not seen the top of, or turns round a wall end; tour times we
 
 ## Avoiding what comes at the vehicle
 
-**Dodging.** Braking does not help against an object that comes at the vehicle. When a
-moving object's box, swept over `dodge.horizon` (1.5 s), reaches the vehicle where it is told
-to be (hovering, or the path reference), the controller lifts the commanded position over it
-(box top + half the robot box + `dodge.margin`, 0.3 m), at `dodge.climb_rate` (1 m/s), only
-through free space and not above `bounds.ceiling`; once nothing has come at it for
-`dodge.hold_time` (1 s) it goes back down at 0.4 m/s. It applies on top of whatever is
-commanded, so the path, its checks and the replans carry on underneath ("Moving object
-coming at the vehicle: rising N m out of its way").
+**Dodging.** Braking does not help against an object that comes at the vehicle. Each tick
+the controller checks whether staying where it is told to be would meet a moving object
+within `dodge.horizon` (2 s). It checks in time: the vehicle's box, grown by `dodge.margin`
+(0.3 m), against each object's box where that object will be at each 0.1 s step. The
+object moves on at its velocity, and an object that isn't flying reaches down to the
+ground. If staying would meet one, the controller tries these moves of the commanded
+position:
+- staying;
+- back to the path;
+- aside, in 8 directions, by 0.8 m or 1.6 m;
+- down by 0.5 m or 1 m, or up by 0.5 m to 2 m.
+
+Each move is flown in time, starting after PX4's `dodge.reaction_delay` (0.3 s), at
+`dodge.climb_rate` (1 m/s), and checked over the horizon plus 1.5 s. Backing away along
+the object's path only puts the meeting off, and the extra 1.5 s rules it out. A move must
+stay within `bounds.min` z and `bounds.ceiling`, through free space in the map. The move
+kept is the one that stays clearest, with a small cost for moving far. A dodge underway
+keeps its target while that stays clear.
+
+Going back to the path, at 0.4 m/s, waits until nothing has come at the vehicle for
+`dodge.hold_time` (1 s), and until the way back itself stays clear. A point kept aside
+that the moving path brings into the map's obstacles is left at once. The dodge applies on
+top of whatever is commanded, its speed added to the velocity sent, so the path, its
+checks and the replans carry on underneath. The follower is given the vehicle's position
+without the dodge, so a dodge aside does not count as the vehicle lagging. The warning
+reads "Moving object coming at the vehicle: moving N m aside|down|up out of its way".
+
+The dodge used to climb over the object's box swept along its path, and nothing else. In
+`mixed_field` a drone hovering under the flying ball's path climbed 2 m at 1 m/s past the
+ball's side as the ball arrived. Measured as the gap between the drone's 0.9 x 0.9 x 0.6 m
+box and the ball, 4 of 6 runs came within 0.13 m. Others came back down onto the ball once
+it was below the lidar's view.
 
 **Stepping out of the way.** An object too large to be tracked as moving (a turning bar, a
 sliding door) is only in the map, and the path check looks ahead. While hovering, the
