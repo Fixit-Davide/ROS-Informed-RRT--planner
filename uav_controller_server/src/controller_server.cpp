@@ -137,6 +137,14 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dodge.horizon", 1.5);
   declare_parameter<double>("dodge.margin", 0.3);
   declare_parameter<double>("dodge.climb_rate", 1.0);
+  declare_parameter<bool>("safety_filter.enabled", false);
+  declare_parameter<double>("safety_filter.alpha", 1.0);
+  declare_parameter<double>("safety_filter.range", 3.0);
+  declare_parameter<double>("safety_filter.margin", 0.2);
+  declare_parameter<double>("safety_filter.max_speed", 2.0);
+  declare_parameter<double>("safety_filter.return_rate", 0.5);
+  declare_parameter<double>("safety_filter.max_offset", 3.0);
+  declare_parameter<bool>("safety_filter.static_obstacles", true);
   declare_parameter<double>("dodge.descent_rate", 0.4);
   declare_parameter<double>("dodge.hold_time", 1.0);
   declare_parameter<double>("dodge.reaction_delay", 0.3);  // [s] PX4 starting to move
@@ -233,6 +241,19 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   dodge_descent_rate_ = get_parameter("dodge.descent_rate").as_double();
   dodge_hold_time_ = get_parameter("dodge.hold_time").as_double();
   dodge_delay_ = std::max(0.0, get_parameter("dodge.reaction_delay").as_double());
+  safety_enabled_ = get_parameter("safety_filter.enabled").as_bool();
+  safety_.alpha = get_parameter("safety_filter.alpha").as_double();
+  safety_.range = get_parameter("safety_filter.range").as_double();
+  safety_margin_ = std::max(0.0, get_parameter("safety_filter.margin").as_double());
+  safety_.max_speed = get_parameter("safety_filter.max_speed").as_double();
+  safety_return_rate_ = std::max(0.0, get_parameter("safety_filter.return_rate").as_double());
+  safety_max_offset_ = std::max(0.0, get_parameter("safety_filter.max_offset").as_double());
+  safety_static_ = get_parameter("safety_filter.static_obstacles").as_bool();
+  if (safety_enabled_ && (!(safety_.alpha > 0.0) || !(safety_.range > 0.0) ||
+    !(safety_.max_speed > 0.0)))
+  {
+    throw std::invalid_argument("safety_filter.alpha, .range and .max_speed must be > 0");
+  }
   escape_enabled_ = get_parameter("escape.enabled").as_bool();
   escape_max_distance_ = get_parameter("escape.max_distance").as_double();
   escape_margin_ = get_parameter("escape.margin").as_double();
@@ -582,6 +603,7 @@ void ControllerServer::controlLoop()
   const rclcpp::Time t_now = now();
   const double dt = last_tick_ ? std::clamp((t_now - *last_tick_).seconds(), 0.0, 0.2) : 0.0;
   last_tick_ = t_now;
+  tick_dt_ = dt;
 
   // The pilot (mode switch, disarm) or PX4's failsafe took over: stop commanding the path.
   if (state_ == State::LANDING) {updateLanding(t_now);}
@@ -884,8 +906,10 @@ void ControllerServer::followPath(double dt)
     return;
   }
   const double s_stop = stopBeforeUnseen(std::min(stopArcLength(), path_->length()));
-  // Where the vehicle is without the dodge: a dodge aside is not the vehicle lagging.
-  const auto sp = follower_->update(ref_, s_stop, position_ - dodge_offset_, dt);
+  // Where the vehicle is without the dodge and the safety filter: being moved aside is not the
+  // vehicle lagging.
+  const auto sp =
+    follower_->update(ref_, s_stop, position_ - dodge_offset_ - safety_offset_, dt);
   publishSetpoint(sp.position, sp.yaw, sp.velocity, sp.acceleration);
   hold_position_ = sp.position;
   hold_yaw_ = sp.yaw;
@@ -1072,6 +1096,13 @@ void ControllerServer::diagnose(diagnostic_updater::DiagnosticStatusWrapper & st
     stat.addf("moving objects now", "%zu", obstacles_sub_->latest(t, obstacles_timeout_).size());
     stat.addf("blocks by moving objects (total)", "%zu", blocks_by_moving_objects_);
     stat.addf("dodges (total)", "%zu", dodges_);
+    if (safety_enabled_) {
+      stat.addf("safety filter episodes (total)", "%zu", safety_episodes_);
+      stat.addf("safety filter ticks active / infeasible", "%zu / %zu", safety_ticks_, safety_infeasible_ticks_);
+      stat.addf(
+        "safety filter offset now [m]", "%.2f %.2f %.2f", safety_offset_.x(), safety_offset_.y(),
+        safety_offset_.z());
+    }
   stat.addf("escapes (total)", "%zu", escapes_);
   if (ticks_following_ > 0) {
     stat.addf(
@@ -1203,7 +1234,9 @@ void ControllerServer::publishOffboardControlMode()
 void ControllerServer::escapeIfOccupied()
 {
   // A dodge is already moving the vehicle out of a moving object's way.
-  if (!escape_enabled_ || !map_ || dodge_offset_.norm() > 0.05) {return;}
+  if (!escape_enabled_ || !map_ || dodge_offset_.norm() > 0.05 || safety_offset_.norm() > 0.05) {
+    return;
+  }
   // The robot box grown by the trigger margin: react before the object touches the vehicle.
   // Only what is in the map: unseen space under an overhang (the planner's rule) has not come
   // into the vehicle's space.
@@ -1307,6 +1340,89 @@ void ControllerServer::updateDodge(const rclcpp::Time & t, double dt)
   dodge_velocity_ = dt > 0.0 ? Eigen::Vector3d((dodge_offset_ - before) / dt) : Eigen::Vector3d::Zero();
 }
 
+Eigen::Vector3d ControllerServer::safetyFilter(const Eigen::Vector3d & v_base, double dt)
+{
+  // The moving objects, each grown by its margin, the vehicle's half size and the filter's
+  // margin; one not flying reaches down to the ground (as for the dodge).
+  std::vector<BarrierBox> boxes;
+  const Eigen::Vector3d grow = 0.5 * robot_size_ + Eigen::Vector3d::Constant(safety_margin_);
+  double age = 0.0;
+  if (obstacles_sub_) {
+    for (const auto & o : obstacles_sub_->latest(now(), obstacles_timeout_, &age)) {
+      BarrierBox b;
+      b.centre = o.position + o.velocity * age;
+      b.half = 0.5 * o.size.cwiseAbs() + Eigen::Vector3d::Constant(std::max(obstacle_margin_, 0.0)) + grow;
+      if (!o.floating && b.centre.z() - b.half.z() > 0.0) {
+        const double top = b.centre.z() + b.half.z(), bottom = -grow.z();
+        b.centre.z() = 0.5 * (top + bottom);
+        b.half.z() = 0.5 * (top - bottom);
+      }
+      b.velocity = o.velocity;
+      Eigen::Vector3d n;
+      if (boxDistance(position_, b.centre, b.half, &n) <= safety_.range) {boxes.push_back(b);}
+    }
+  }
+  // Nothing moving near, and back on the path: nothing to do.
+  if (boxes.empty() && safety_offset_.norm() < 1e-3) {
+    safety_offset_.setZero();
+    safety_was_active_ = false;
+    return v_base;
+  }
+  // The map's voxels around the vehicle as still boxes (grown by the vehicle's half size
+  // only: the planned path keeps planning_margin from them), so that backing away from an
+  // object does not run the vehicle into a wall. The nearest ones only.
+  if (safety_static_ && map_ && !boxes.empty()) {
+    const double res = map_->resolution();
+    const Eigen::Vector3d half = Eigen::Vector3d::Constant(0.5 * res) + 0.5 * robot_size_;
+    const double reach = 1.0;
+    std::vector<std::pair<double, Eigen::Vector3d>> near;
+    const Eigen::Vector3d lo = position_ - half - Eigen::Vector3d::Constant(reach);
+    const Eigen::Vector3d hi = position_ + half + Eigen::Vector3d::Constant(reach);
+    map_->forEachChunk([&](const uav_nav_core::OccupancyChunk & c) {
+        if ((c.max.array() < lo.array()).any() || (c.min.array() > hi.array()).any()) {return true;}
+        for (const auto & v : c.centres) {
+          if ((v.array() < lo.array()).any() || (v.array() > hi.array()).any()) {continue;}
+          near.emplace_back(boxDistance(position_, v, half, nullptr), v);
+        }
+        return true;
+      });
+    constexpr size_t kMostVoxels = 24;
+    if (near.size() > kMostVoxels) {
+      std::nth_element(
+        near.begin(), near.begin() + kMostVoxels, near.end(),
+        [](const auto & a, const auto & b) {return a.first < b.first;});
+      near.resize(kMostVoxels);
+    }
+    for (const auto & [d, v] : near) {
+      BarrierBox b;
+      b.centre = v;
+      b.half = half;
+      boxes.push_back(b);
+    }
+  }
+  // Back towards the path at return_rate per metre off it, through the filter too.
+  Eigen::Vector3d back = -safety_return_rate_ * safety_offset_;
+  if (back.norm() > 0.5) {back *= 0.5 / back.norm();}
+  const auto r = filterVelocity(position_, v_base + back, boxes, safety_);
+  if (r.active) {
+    ++safety_ticks_;
+    if (!r.feasible) {++safety_infeasible_ticks_;}
+    if (!safety_was_active_) {
+      ++safety_episodes_;
+      RCLCPP_WARN(
+        get_logger(), "Safety filter: moving object %.2f m away, velocity changed by %.2f m/s%s",
+        r.least_distance, (r.velocity - v_base - back).norm(), r.feasible ? "" : " (infeasible)");
+    }
+  }
+  safety_was_active_ = r.active;
+  safety_offset_ += (r.velocity - v_base) * dt;
+  if (safety_offset_.norm() > safety_max_offset_) {
+    safety_offset_ *= safety_max_offset_ / safety_offset_.norm();
+  }
+  if (boxes.empty() && safety_offset_.norm() < 0.02) {safety_offset_.setZero();}
+  return r.velocity;
+}
+
 void ControllerServer::publishSetpoint(
   const Eigen::Vector3d & pos_in, double yaw_world,
   const std::optional<Eigen::Vector3d> & vel_world,
@@ -1319,6 +1435,15 @@ void ControllerServer::publishSetpoint(
   if (state_ == State::HOVER || state_ == State::FOLLOW_PATH) {
     pos_world += dodge_offset_;
     if (vel) {*vel += dodge_velocity_;}
+    if (safety_enabled_) {
+      const Eigen::Vector3d v_base = (vel ? *vel : Eigen::Vector3d::Zero()) +
+        (vel ? Eigen::Vector3d::Zero() : dodge_velocity_);
+      const Eigen::Vector3d v = safetyFilter(v_base, tick_dt_);
+      pos_world += safety_offset_;
+      if (vel || safety_offset_.norm() > 1e-3) {vel = v;}
+    }
+  } else {
+    safety_offset_.setZero();
   }
   const Eigen::Vector3d ned = worldToNed(pos_world, world_frame_);
   const float nan = std::numeric_limits<float>::quiet_NaN();

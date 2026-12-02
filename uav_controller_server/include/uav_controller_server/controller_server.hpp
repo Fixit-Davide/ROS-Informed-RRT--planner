@@ -46,6 +46,7 @@
 
 #include "uav_controller_server/px4_frames.hpp"
 #include "uav_controller_server/px4_link.hpp"
+#include "uav_controller_server/safety_filter.hpp"
 #include "uav_controller_server/px4_mode.hpp"
 #include "uav_nav_core/arc_length_path.hpp"
 #include "uav_nav_core/collision_world.hpp"
@@ -118,6 +119,9 @@ private:
   // z and bounds.ceiling); back to the path once nothing has come at it for
   // dodge.hold_time and the way back stays clear.
   void updateDodge(const rclcpp::Time & t, double dt);
+  // The safety filter (safety_filter.hpp) on the velocity commanded with the dodge, v_base:
+  // returns the velocity to send and moves safety_offset_ by the difference.
+  Eigen::Vector3d safetyFilter(const Eigen::Vector3d & v_base, double dt);
   // Hovering with something in the vehicle's own box (the map: a large object that moved into
   // it, too big to be tracked as moving, like a turning bar): move the hold point out the
   // shortest way, up or to the side, through free space.
@@ -229,6 +233,15 @@ private:
   Eigen::Vector3d dodge_velocity_{Eigen::Vector3d::Zero()};  // [m/s] of the offset, last tick
   std::optional<rclcpp::Time> last_threat_;
   size_t dodges_{0};
+  // safety_filter.*: what it moved the vehicle off its path by (added to the position sent,
+  // like the dodge's), and how often it acted.
+  bool safety_enabled_{true}, safety_static_{true};
+  double safety_margin_{0.2}, safety_return_rate_{0.5}, safety_max_offset_{3.0};
+  SafetyFilterSettings safety_;
+  Eigen::Vector3d safety_offset_{Eigen::Vector3d::Zero()};
+  bool safety_was_active_{false};
+  size_t safety_episodes_{0}, safety_ticks_{0}, safety_infeasible_ticks_{0};
+  double tick_dt_{0.0};
   size_t escapes_{0};
 
   // ---- vehicle state ----
