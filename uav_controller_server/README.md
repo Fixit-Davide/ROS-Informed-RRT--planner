@@ -43,8 +43,9 @@ follower without touching any of that: `uav_controllers::MpcFollower` does
 ## Blocked paths
 
 At `block_check_rate_hz` (5 Hz) the controller rechecks the rest of the path against the
-newest map and the moving objects' swept boxes. When newly mapped obstacles or a moving
-object block it:
+newest map and the moving objects, each where it will be while the reference may get to each
+point of the path (by the arc length from the reference; while a dodge has the vehicle off
+the path, where the vehicle is). When newly mapped obstacles or a moving object block it:
 
 - **The drone keeps flying.** It brakes along the path only if the blocked section is within
   reach, stopping `stop_margin` (0.5 m) before it, and reports `blocked` in the feedback.
