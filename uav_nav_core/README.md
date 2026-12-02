@@ -8,7 +8,7 @@ interfaces of the planner and controller servers. Nothing in it is a node.
 |-|-|
 | `occupancy_map.hpp` | Bonxai lidar map + incremental, chunked snapshots (occupied, seen), forgetting, clearing, save / load; see [uav_map_server](../uav_map_server/README.md) |
 | `collision_world.hpp` | robot box collision and clearance queries on a snapshot + extra boxes, the way out of an obstacle |
-| `dynamic_obstacles.hpp` | moving objects as swept boxes, their subscription |
+| `dynamic_obstacles.hpp` | moving objects as swept boxes or checked in time, their subscription |
 | `voxel_map.hpp` | `VoxelMap` + its `rclcpp::TypeAdapter` (zero-copy map transport) |
 | `voxel_map_update.hpp` | change stream: `VoxelMapAssembler`, `MapSubscription` (`full` / `updates`) |
 | `polyline.hpp` | length, point at arc length, truncate, densify |
@@ -58,10 +58,18 @@ A new voxel therefore has to intrude more than the margin into a path's clearanc
 path counts as blocked. Without this hysteresis, every scan near a wall would trigger a
 replan, because RRT* paths hug the boundary they are planned with.
 
-Both worlds also hold the moving objects as extra boxes: each object swept along its
-velocity over `dynamic_obstacles.prediction_time`, and reaching down to the ground (what the
-lidar saw of a person far off is a floating slice, and a planner routed under it). Only an
-object the perception node saw flying, with the space under it empty
+Both worlds also hold the moving objects, checked in time (`MovingObjects`,
+`dynamic_obstacles.timed`): a point `d` metres along the vehicle's way (along the path from
+the reference in the controller, the straight line from the plan's start in the planner) meets
+only the box each object sweeps while the vehicle may be there, from
+`d / arrival.fast_speed - slack` to `d / arrival.slow_speed + slack` seconds, within
+`dynamic_obstacles.prediction_time`. A point the vehicle cannot reach within the prediction
+time is not blocked by them; it is checked again as the vehicle comes closer. With
+`timed: false` every point meets each box swept over all of the prediction time, which blocked
+points the object had left long before the vehicle came, and left the planner no route when
+the start was in such a box. The boxes reach down to the ground (what the lidar saw of a
+person far off is a floating slice, and a planner routed under it). Only an object the
+perception node saw flying, with the space under it empty
 ([`floating`](../uav_perception/README.md#flying-objects)), keeps its own height, so the drone
 may pass under it. A state is free when the robot box overlaps neither an occupied voxel nor
 one of those boxes.

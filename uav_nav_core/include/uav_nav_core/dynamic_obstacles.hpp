@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <Eigen/Core>
@@ -42,6 +43,42 @@ std::vector<Eigen::AlignedBox3d> sweptBoxes(
   const std::vector<DynamicObstacle> & obstacles, double from, double horizon, double margin,
   double ground_z = -std::numeric_limits<double>::infinity());
 
+// When the vehicle can be at a point `d` metres along its way: not before d / fast_speed (the
+// fastest it flies) and not after d / slow_speed, each widened by `slack` (timing errors: the
+// plan's latency, the follower's lag, accelerating from rest).
+struct Arrival
+{
+  double fast_speed{1.5};   // [m/s]
+  double slow_speed{0.75};  // [m/s]
+  double slack{0.5};        // [s]
+  // [earliest, latest] [s], earliest >= 0.
+  std::pair<double, double> window(double d) const;
+};
+
+// Moving objects checked in time. A box swept over the whole prediction horizon blocks every
+// point the object will cross in the next seconds, however long the vehicle takes to get
+// there: a ball crossing the path 6 m ahead blocked it although it was gone 3 s before the
+// vehicle arrived, and a start inside the swept box left the planner no route at all. Here a
+// point `d` metres along the way meets only the boxes the objects sweep while the vehicle may
+// be there (arrival.window(d)), cut to [0, horizon]: a point the vehicle cannot reach within
+// the horizon is not blocked by them (it is checked again as the vehicle comes closer).
+struct MovingObjects
+{
+  std::vector<DynamicObstacle> objects;
+  double age{0.0};          // [s] since the observation, at t = 0
+  Arrival arrival;
+  double horizon{2.0};      // [s] predicted no further than this
+  double margin{0.1};       // [m] per side
+  double ground_z{-std::numeric_limits<double>::infinity()};  // see sweptBoxes
+  // Where the way starts: a check by position alone takes d = |p - origin| (the shortest way
+  // there, so the earliest arrival is never too late).
+  Eigen::Vector3d origin{Eigen::Vector3d::Zero()};
+
+  bool empty() const {return objects.empty();}
+  // The boxes for a point `d` metres along the way (empty when it is out of the horizon).
+  std::vector<Eigen::AlignedBox3d> boxesAt(double d) const;
+};
+
 // The latest DynamicObstacleArray of a topic, readable from any thread.
 class DynamicObstacleSubscription
 {
@@ -59,6 +96,10 @@ public:
   // to the ground level.
   std::vector<Eigen::AlignedBox3d> boxes(
     const rclcpp::Time & now, double timeout, double horizon, double margin) const;
+  // The same objects checked in time (MovingObjects), from where the way starts.
+  MovingObjects moving(
+    const rclcpp::Time & now, double timeout, double horizon, double margin,
+    const Arrival & arrival, const Eigen::Vector3d & origin = Eigen::Vector3d::Zero()) const;
   size_t received() const;
   // [m] in the message frame (default 0: the map frame's ground); -inf keeps boxes as seen.
   void setGroundLevel(double z) {ground_z_ = z;}
