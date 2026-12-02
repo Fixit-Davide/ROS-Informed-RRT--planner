@@ -121,10 +121,13 @@ perception:
     max_range: 20.0                   # [m] farther points are left alone
     extra_clouds_margin: 0.2          # [m] around moving objects' boxes in the depth cloud
     markers: true                     # ~/markers: tracked (grey) and moving (orange) boxes
-    # An object out of view (or seen only in part) is published where its velocity predicts
-    # it, its box grown per side by this * its speed * the time since it was last fully seen:
-    # it may have turned meanwhile.
+    # An object out of view (or seen only in part) is published as a box from where it was
+    # last fully seen to where its velocity predicts it, grown per side by this * its speed *
+    # the time since: it may have stopped or turned meanwhile.
     coast_growth: 0.5
+    # [m/s] vertical speeds under this are published as 0: a few lidar rows (2 deg apart)
+    # across a flying object make up +-0.5 m/s as the drone climbs or sinks past it.
+    vertical_deadband: 0.5
     tracker:
       cluster_resolution: 0.25        # [m] points in touching cells of this size are one object
       min_points: 6
@@ -149,7 +152,8 @@ perception:
       # An object flying, with the space under it seen empty on floating_confirm scans in a
       # row (its bottom floating_clearance above ground_z and view_margin above the lower edge
       # of the lidar's view, no point under it), keeps its own height: the drone may pass
-      # under it. Other moving objects reach down to the ground.
+      # under it; as many scans in a row with something under it make it reach down to the
+      # ground again. Other moving objects reach down to the ground.
       ground_z: 0.0                   # [m]
       floating_clearance: 1.0         # [m]
       view_margin: 0.3                # [m]
@@ -335,16 +339,20 @@ controller_server:
         motor_constant: 8.54858e-06   # [N s^2] thrust of a rotor = motor_constant * omega^2
         max_rotor_speed: 1000.0       # [rad/s]
         rotor_drag_coefficient: 8.06428e-05  # drag [N] = this * omega * horizontal speed
-    # A moving object predicted to reach the vehicle within horizon (braking does not help
-    # then: it comes at the vehicle) lifts the commanded position over it, through free
-    # space and below bounds.ceiling; back down once nothing has come for hold_time.
+    # When staying put would meet a moving object within horizon (braking does not help
+    # then: it comes at the vehicle), the commanded position moves aside, down or up: the
+    # move that stays clearest of each object where it will be over horizon + 1.5 s, the
+    # vehicle starting after reaction_delay, through free space, within bounds.min z and
+    # bounds.ceiling. Back to the path once nothing has come for hold_time and the way back
+    # stays clear.
     dodge:
       enabled: true
-      horizon: 1.5                    # [s]
-      margin: 0.3                     # [m] clearance above the object's box
-      climb_rate: 1.0                 # [m/s]
-      descent_rate: 0.4               # [m/s]
+      horizon: 2.0                    # [s]
+      margin: 0.3                     # [m] around the vehicle's box, beyond the object's
+      climb_rate: 1.0                 # [m/s] of a dodge, any way
+      descent_rate: 0.4               # [m/s] back to the path
       hold_time: 1.0                  # [s]
+      reaction_delay: 0.3             # [s] PX4 starting to move after the setpoint does
     # Hovering with something in the vehicle's own box in the map (an object too large to be
     # tracked as moving, like a turning bar, that came into it): the hold point moves out the
     # shortest way, up or aside, to free space plus margin.
