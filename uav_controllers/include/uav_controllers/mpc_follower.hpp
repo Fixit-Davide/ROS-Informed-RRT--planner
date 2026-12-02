@@ -20,20 +20,26 @@
 // thrust it has, so the acceleration limits are the motors' (a thrust range, coupled with the
 // tilt) rather than fixed per axis, and the rotor drag at a given speed. PX4 is sent the
 // acceleration plus that drag as feed-forward, so its velocity integrator does not have to
-// find it. The MPC also models PX4's lag in reaching an acceleration (mpc.accel_lag): the
-// position and velocity sent are where the vehicle will be, the acceleration sent leads.
+// find it. The MPC also models PX4's delay in reaching an acceleration: a dead time
+// (mpc.dead_time), then a first-order lag (mpc.accel_lag). The plan runs dead_time ahead of
+// the setpoints: each tick the MPC plans from where the vehicle will be once the
+// accelerations already sent have reached it, and the acceleration it picks is sent now, to
+// arrive dead_time later. The position and velocity sent are where the vehicle will be now,
+// from the plan as it was dead_time ago (they lag the plan, the acceleration leads it).
 //
 // If the solver fails, the tick sends the jerk-limited setpoint and the MPC restarts from it.
 //
 // Parameters (under "<name>."): all of JerkLimitedFollower's (runtime); under "<name>.mpc."
 // (read at configure): horizon_steps, step [s], weight_position, weight_velocity,
 // weight_accel, weight_jerk, terminal_weight, max_deviation [m], max_tilt [rad],
-// max_jerk [m/s^3], accel_lag [s], max_thrust_ratio and min_thrust_ratio (of the most
-// thrust); under "<name>.vehicle." (read at configure): mass [kg], rotors, motor_constant
-// [N s^2], max_rotor_speed [rad/s], rotor_drag_coefficient [N s / m per rad/s].
+// max_jerk [m/s^3], accel_lag [s], dead_time [s], max_thrust_ratio and min_thrust_ratio (of
+// the most thrust); under "<name>.vehicle." (read at configure): mass [kg], rotors,
+// motor_constant [N s^2], max_rotor_speed [rad/s], rotor_drag_coefficient [N s / m per
+// rad/s].
 #ifndef UAV_CONTROLLERS__MPC_FOLLOWER_HPP_
 #define UAV_CONTROLLERS__MPC_FOLLOWER_HPP_
 
+#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -75,7 +81,7 @@ public:
   // Without ROS (tests): fixed parameters. mpc.drag is set from the vehicle.
   MpcFollower(
     const FollowerParams & follower, const MpcParams & mpc, const VehicleParams & vehicle = {},
-    double max_thrust_ratio = 0.8, double min_thrust_ratio = 0.4);
+    double max_thrust_ratio = 0.8, double min_thrust_ratio = 0.4, double dead_time = 0.0);
 
   void configure(
     const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, const std::string & name) override;
@@ -91,7 +97,7 @@ public:
   size_t fallbacks() const {return fallbacks_;}
   size_t restarts() const {return restarts_;}
   double maxSolveSeconds() const {return max_solve_s_;}
-  // The last plan (horizon_steps states), empty after a fallback.
+  // The last plan (horizon_steps states, from dead_time ahead), empty after a fallback.
   const std::vector<PointState> & predicted() const {return predicted_;}
 
 private:
@@ -100,14 +106,33 @@ private:
   // The jerk-limited reference over the horizon, from `ref` (not moved).
   std::vector<PointState> rollout(const uav_nav_core::Reference & ref, double s_stop);
   PointState nominalState(const uav_nav_core::Reference & ref) const;
+  // nominalState with an acceleration the MPC can start from (see the source).
+  PointState seedState(const uav_nav_core::Reference & ref) const;
+  // `ref` moved dead_time ahead along the jerk-limited reference, in steps of at most
+  // mpc.step; each step's reference, `ref` first and the end last.
+  std::vector<uav_nav_core::Reference> ahead(
+    const uav_nav_core::Reference & ref, double s_stop);
+  // Starts the plan on the jerk-limited reference: the setpoints over the dead time follow it.
+  void seed(const std::vector<uav_nav_core::Reference> & refs);
+
+  // A state of the plan and the jerk applied from it (to send it again, dead_time later).
+  struct Planned
+  {
+    double t;  // [s] on the follower's clock
+    PointState x;
+    Eigen::Vector3d jerk;
+  };
 
   rclcpp::Logger logger_{rclcpp::get_logger("MpcFollower")};
   JerkLimitedFollower nominal_;  // also rolls the reference out (update() only moves the ref)
   std::unique_ptr<PointMassMpc> mpc_;
   VehicleParams vehicle_;
   double max_thrust_ratio_{0.8}, min_thrust_ratio_{0.4};
+  double dead_time_{0.0};  // [s]
   std::shared_ptr<const uav_nav_core::ArcLengthPath> path_;
-  std::optional<PointState> state_;  // the trajectory sent to PX4, where it is now
+  std::optional<PointState> state_;  // the plan, dead_time ahead of now
+  std::deque<Planned> planned_;      // the plan over the last dead_time (the setpoints to send)
+  double now_{0.0};                  // [s] the follower's clock: summed dt
   bool check_continuity_{false};
   std::vector<PointState> predicted_;
   size_t solves_{0}, fallbacks_{0}, restarts_{0};
