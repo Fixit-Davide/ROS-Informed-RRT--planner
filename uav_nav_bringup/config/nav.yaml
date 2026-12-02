@@ -272,9 +272,12 @@ controller_server:
     # without stopping. Its limits can be changed in flight, e.g.
     #   ros2 param set /controller_server path_follower.max_speed 1.0
     path_follower:
-      # uav_controllers::MpcFollower: the same reference smoothed in 3D by a point-mass MPC
-      # (needs CasADi, see the uav_controllers README; its settings are under mpc: below).
-      plugin: uav_controllers::JerkLimitedFollower
+      # uav_controllers::MpcFollower: the jerk-limited reference (the settings below) smoothed
+      # in 3D by a point-mass MPC that models PX4's delay; its settings are under mpc: below.
+      # In SITL it tracks about twice as close as uav_controllers::JerkLimitedFollower alone.
+      # It needs CasADi (see the uav_controllers README); without it the controller server
+      # flies the jerk-limited follower and warns.
+      plugin: uav_controllers::MpcFollower
       max_speed: 1.5                  # [m/s]
       max_accel: 1.0                  # [m/s^2] along the path (braking uses up to 2x)
       max_lateral_accel: 1.0          # [m/s^2] sets the corner speeds
@@ -317,6 +320,10 @@ controller_server:
         # vehicle's acceleration against the one sent); 0, 0: the vehicle follows at once.
         dead_time: 0.2
         accel_lag: 0.05
+        # Working-set changes per solve, at most (qpOASES, ~0.2 ms each here): a solve cut
+        # short goes on with the last plan. The most a solve took in a braking stress test
+        # was 126 (30 ms); 0: no limit.
+        max_iterations: 150
       # The vehicle, as in its Gazebo model (MulticopterMotorModel constants): sets the thrust
       # the MPC may use and the rotor drag it sends PX4 as feed-forward (0.117 1/s here:
       # 0.18 m/s^2 at 1.5 m/s). Values: PX4's x500 (Tools/simulation/gz/models/x500*) with
