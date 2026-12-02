@@ -37,13 +37,23 @@
     map_source: full
     collision_check_resolution: 0.1   # [m]
     # Moving objects from the perception node: the map server clears them from the map, the
-    # planner and controller treat each as its box swept along its velocity over
-    # prediction_time, the behavior server waits for them to pass. Empty topic: off.
+    # planner and controller check each where it will be while the vehicle may be at each
+    # point (timed), the behavior server waits for them to pass. Empty topic: off.
     dynamic_obstacles:
       topic: dynamic_obstacles
       timeout: 0.5                    # [s] older messages: no moving objects
-      prediction_time: 2.0            # [s]
+      prediction_time: 2.0            # [s] predicted no further than this
       margin: 0.1                     # [m] added around each box
+      # true: a point d m along the way (the path from the reference, or the straight line
+      # from the plan's start) meets only the boxes the objects sweep between
+      # d / arrival.fast_speed - slack and d / arrival.slow_speed + slack (within
+      # prediction_time). false: every point meets each box swept over all of
+      # prediction_time, which blocked paths the object had left long before the vehicle came.
+      timed: true
+      arrival:
+        fast_speed: 1.5               # [m/s] the follower's max_speed
+        slow_speed: 0.75              # [m/s]
+        slack: 0.5                    # [s] plan latency, the follower's lag, starting from rest
 
 map_server:
   ros__parameters:
