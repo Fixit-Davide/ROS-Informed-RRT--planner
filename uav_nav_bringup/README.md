@@ -107,6 +107,30 @@ ros2 launch uav_nav_bringup bringup.launch.py use_sim_time:=true auto_arm:=true 
 `make_mixed_field.py --movers` also writes each moving object's motion as JSON, to measure
 how close the drone came to them.
 
+### Benchmark
+
+`sim/bench/` flies a tour many times and measures it, to tell a change from the run-to-run
+spread (the same setup has varied by 30 % in tour time):
+
+```bash
+B=uav_nav_bringup/sim/bench
+$B/run_bench.sh /tmp/bench/main dynamic_field uav_nav_bringup/config/nav.yaml 10
+$B/run_bench.sh /tmp/bench/obstacles obstacle_course uav_nav_bringup/config/nav.yaml 10 \
+  --goals 8,13,2.24 0,0,2.24 0,-17,2.24 0,0,2.24      # ENU goals, Gazebo's frame
+$B/summarize.py /tmp/bench/main /tmp/bench/other    # one column per configuration
+```
+
+- `run_bench.sh OUT WORLD PARAMS N`: N fresh SITL runs (PX4 and Gazebo headless, the stack)
+  with a copy of PARAMS that hovers at each goal; results are appended to `OUT/results.jsonl`,
+  each run's logs and a 10 Hz-plus trace are kept in OUT.
+- `bench.py`: per leg the result, sim time, distance flown, and the closest approach to the
+  world's static obstacles and to its moving objects (where they are at that sim time, from
+  `dynamic_field.json`); contacts (the drone's centre within 0.35 m of a surface: its arms and
+  propellers) and near misses (0.7 m) are counted as episodes.
+- `summarize.py`: tours completed, tour time (median and range), clearances, contacts, and the
+  stack's events per run (blocked paths, by moving objects, replans, recoveries, dodges,
+  safety-filter episodes, unseen-space slowdowns, crashed processes).
+
 ### On a real drone
 
 ```bash
@@ -444,6 +468,7 @@ sim/models/x500_lidar_3d/     PX4 x500 + 16-channel 3D lidar + front depth camer
 sim/worlds/                   obstacle_course, recovery_course, mixed_field, dynamic_field (+ its .json)
 sim/make_mixed_field.py       generates mixed_field.sdf (and the movers' motion, --movers)
 sim/make_dynamic_field.py     generates dynamic_field.sdf and .json (tour, obstacles, movers' motion)
+sim/bench/                    benchmark: run_bench.sh, bench.py (measures a tour), summarize.py
 sim/sdf_parts.py              the parts of the generated worlds; where each moving object is at a sim time
 sim/run_px4_sitl.sh           starts PX4 SITL with that model and those parameters
 ```
