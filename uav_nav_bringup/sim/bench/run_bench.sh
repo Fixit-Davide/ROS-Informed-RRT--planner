@@ -34,7 +34,7 @@ stop_all() {
 
 count() { grep -cE "$1" "$2" || true; }
 
-start=$(( $(wc -l < "$OUT/results.jsonl" 2>/dev/null || echo 0) + 1 ))
+start=1; [ -f "$OUT/results.jsonl" ] && start=$(( $(wc -l < "$OUT/results.jsonl") + 1 ))
 for i in $(seq "$start" $((start + N - 1))); do
   tag=$(printf 'run_%03d' "$i")
   echo "== $OUT/$tag"
