@@ -37,7 +37,12 @@ public:
 
   SpeedProfile() = default;
   // Throws std::invalid_argument unless max_speed, max_accel and max_lateral_accel are > 0.
-  SpeedProfile(std::shared_ptr<const uav_nav_core::ArcLengthPath> path, const Limits & limits);
+  // vertex_caps: a highest speed at each vertex of the path, on top of the limits, held
+  // along each segment at the lower of its two ends' (empty: none; another size is ignored;
+  // a negative cap is no cap).
+  SpeedProfile(
+    std::shared_ptr<const uav_nav_core::ArcLengthPath> path, const Limits & limits,
+    const std::vector<double> & vertex_caps = {});
 
   bool empty() const {return !path_ || path_->empty();}
   double speedLimit(double s) const;
@@ -45,6 +50,7 @@ public:
 private:
   std::shared_ptr<const uav_nav_core::ArcLengthPath> path_;
   std::vector<double> vmax_;  // speed limit at each vertex (after the backward pass)
+  std::vector<double> caps_;  // vertex caps (empty: none); a segment keeps the lower of its two
   Limits limits_;
 };
 

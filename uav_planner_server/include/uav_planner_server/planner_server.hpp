@@ -8,6 +8,8 @@
 // the top of the planning volume (ComputePath max_altitude, up to bounds.ceiling): after a
 // recovery climbed, or for a goal set above bounds.max. The server raises it itself when the
 // route below bounds.max is a long detour (route.raise_on_detour) and going over is cheaper.
+// Every local path is moved off the obstacles it runs along (keep_clear: an elastic band over
+// a distance field of the map, uav_nav_core::keepClear) before its corners are rounded.
 #ifndef UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 #define UAV_PLANNER_SERVER__PLANNER_SERVER_HPP_
 
@@ -32,6 +34,7 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "uav_nav_core/collision_world.hpp"
+#include "uav_nav_core/distance_field.hpp"
 #include "uav_nav_core/dynamic_obstacles.hpp"
 #include "uav_nav_core/global_planner.hpp"
 #include "uav_nav_core/local_planner.hpp"
@@ -87,9 +90,11 @@ private:
   std::vector<Eigen::Vector3d> reuseRoute(
     const uav_nav_core::CollisionWorld & world, const Eigen::Vector3d & start,
     const Eigen::Vector3d & goal) const;
-  // The path handed out: corners rounded (smoothing.*), then densified (waypoint_spacing).
+  // The path handed out: kept off obstacles (keep_clear.*, inside `bounds`), corners rounded
+  // (smoothing.*), then densified (waypoint_spacing).
   std::vector<Eigen::Vector3d> finish(
-    const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path) const;
+    const uav_nav_core::CollisionWorld & world, const std::vector<Eigen::Vector3d> & path,
+    const uav_nav_core::Bounds & bounds) const;
   nav_msgs::msg::Path toPath(const std::vector<Eigen::Vector3d> & pts) const;
   // Length plus the global planner's climb / descent weights.
   double routeCost(const std::vector<Eigen::Vector3d> & route) const;
@@ -113,6 +118,7 @@ private:
   double horizon_{10.0}, window_margin_{2.0}, waypoint_spacing_{1.0}, solve_time_{0.5};
   double check_resolution_{0.1};
   uav_nav_core::CornerRounding rounding_;  // smoothing.*
+  uav_nav_core::KeepClearOptions keep_clear_;  // keep_clear.*
   double map_timeout_{3.0};  // [s] diagnostics: WARN when no map arrived for this long
   bool reuse_route_{true};
   double route_max_deviation_{2.0};  // [m] route_reuse.max_deviation

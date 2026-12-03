@@ -178,7 +178,7 @@ void JerkLimitedFollower::applyChange(const std::vector<rclcpp::Parameter> & cha
     return;  // rejected by validateChange
   }
   params_ = p;
-  if (path_) {profile_ = SpeedProfile(path_, params_.limits);}
+  if (path_) {profile_ = SpeedProfile(path_, params_.limits, caps_);}
   const auto & l = params_.limits;
   RCLCPP_INFO(
     logger_, "Limits changed: %.2f m/s, %.2f m/s^2 (lateral %.2f), %.2f m/s^3, yaw %.2f rad/s, "
@@ -189,7 +189,14 @@ void JerkLimitedFollower::applyChange(const std::vector<rclcpp::Parameter> & cha
 void JerkLimitedFollower::setPath(const std::shared_ptr<const uav_nav_core::ArcLengthPath> & path)
 {
   path_ = path;
+  caps_.clear();
   profile_ = SpeedProfile(path_, params_.limits);
+}
+
+void JerkLimitedFollower::setSpeedCaps(const std::vector<double> & caps)
+{
+  caps_ = caps;
+  if (path_) {profile_ = SpeedProfile(path_, params_.limits, caps_);}
 }
 
 double JerkLimitedFollower::stoppingDistance(const uav_nav_core::Reference & ref) const

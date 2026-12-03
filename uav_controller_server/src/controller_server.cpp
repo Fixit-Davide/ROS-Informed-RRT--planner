@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <stdexcept>
 
@@ -89,6 +90,8 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("takeoff_altitude", 2.0);
   declare_parameter<std::string>("path_follower.plugin", "uav_controllers::MpcFollower");
   declare_parameter<double>("stop_margin", 0.5);
+  declare_parameter<double>("clearance_speed.min_speed", 0.6);
+  declare_parameter<double>("clearance_speed.per_metre", 0.0);  // 0: off
   declare_parameter<bool>("auto_arm", false);
   declare_parameter<bool>("reset_map_on_takeoff", true);
   declare_parameter<std::string>("map_reset_service", "/map_server/reset_map");
@@ -181,6 +184,12 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   acceptance_radius_ = get_parameter("acceptance_radius").as_double();
   takeoff_altitude_ = get_parameter("takeoff_altitude").as_double();
   stop_margin_ = get_parameter("stop_margin").as_double();
+  clearance_min_speed_ = get_parameter("clearance_speed.min_speed").as_double();
+  clearance_per_metre_ = get_parameter("clearance_speed.per_metre").as_double();
+  if (!(clearance_min_speed_ > 0.0) || !(clearance_per_metre_ >= 0.0)) {
+    throw std::invalid_argument(
+      "clearance_speed.min_speed must be > 0 and clearance_speed.per_metre >= 0");
+  }
   seen_enabled_ = get_parameter("seen_space.enabled").as_bool();
   seen_min_fraction_ = std::clamp(get_parameter("seen_space.min_fraction").as_double(), 0.0, 1.0);
   seen_lead_ = std::max(0.05, get_parameter("seen_space.lead").as_double());
@@ -850,12 +859,30 @@ bool ControllerServer::startPath(const std::vector<Eigen::Vector3d> & waypoints)
   if (path->empty()) {return false;}
   path_ = std::move(path);
   follower_->setPath(path_);
+  clearance_cap_ = std::numeric_limits<double>::infinity();
+  if (clearance_per_metre_ > 0.0 && map_) {
+    // Slower where the path runs close to obstacles.
+    const uav_nav_core::CollisionWorld world(map_, robot_size_, {}, 0.0);
+    std::vector<double> caps;
+    caps.reserve(path_->points().size());
+    double lowest = std::numeric_limits<double>::infinity();
+    for (const auto & p : path_->points()) {
+      caps.push_back(clearance_min_speed_ + clearance_per_metre_ * world.clearance(p));
+      lowest = std::min(lowest, caps.back());
+    }
+    follower_->setSpeedCaps(caps);
+    clearance_cap_ = lowest;
+  }
   state_ = State::FOLLOW_PATH;
   publishTrajectory();
   publishState(true);
+  char cap[64] = "";
+  if (std::isfinite(clearance_cap_)) {
+    std::snprintf(cap, sizeof(cap), ", near obstacles down to %.2f m/s", clearance_cap_);
+  }
   RCLCPP_INFO(
-    get_logger(), "Following path: %.1f m, %zu points, entry speed %.2f m/s%s", path_->length(),
-    path_->points().size(), ref_.v, goal_final_ ? "" : " (more segments follow)");
+    get_logger(), "Following path: %.1f m, %zu points, entry speed %.2f m/s%s%s", path_->length(),
+    path_->points().size(), ref_.v, cap, goal_final_ ? "" : " (more segments follow)");
   return true;
 }
 

@@ -8,6 +8,7 @@ interfaces of the planner and controller servers. Nothing in it is a node.
 |-|-|
 | `occupancy_map.hpp` | Bonxai lidar map + incremental, chunked snapshots (occupied, seen), forgetting, clearing, save / load; see [uav_map_server](../uav_map_server/README.md) |
 | `collision_world.hpp` | robot box collision and clearance queries on a snapshot + extra boxes, the way out of an obstacle |
+| `distance_field.hpp` | distance to the nearest obstacle over a grid (exact distance transform), the planners' clearance penalty, the keep-clear band |
 | `dynamic_obstacles.hpp` | moving objects as swept boxes or checked in time, their subscription |
 | `voxel_map.hpp` | `VoxelMap` + its `rclcpp::TypeAdapter` (zero-copy map transport) |
 | `voxel_map_update.hpp` | change stream: `VoxelMapAssembler`, `MapSubscription` (`full` / `updates`) |

@@ -26,6 +26,7 @@ find_package(bonxai_ros REQUIRED)   # Bonxai: bonxai_core + bonxai_map (Probabil
 add_library(${PROJECT_NAME} SHARED
   src/arc_length_path.cpp
   src/collision_world.cpp
+  src/distance_field.cpp
   src/dynamic_obstacles.cpp
   src/occupancy_map.cpp
   src/polyline.cpp
@@ -65,6 +66,8 @@ if(BUILD_TESTING)
   target_link_libraries(test_incremental_map ${PROJECT_NAME})
   ament_add_gtest(test_occupancy_map test/test_occupancy_map.cpp)
   target_link_libraries(test_occupancy_map ${PROJECT_NAME})
+  ament_add_gtest(test_distance_field test/test_distance_field.cpp)
+  target_link_libraries(test_distance_field ${PROJECT_NAME})
   ament_add_gtest(test_dynamic_obstacles test/test_dynamic_obstacles.cpp)
   target_link_libraries(test_dynamic_obstacles ${PROJECT_NAME})
   ament_add_gtest(test_polyline test/test_polyline.cpp)

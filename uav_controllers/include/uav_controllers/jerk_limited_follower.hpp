@@ -64,6 +64,7 @@ public:
     const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, const std::string & name) override;
   void cleanup() override;
   void setPath(const std::shared_ptr<const uav_nav_core::ArcLengthPath> & path) override;
+  void setSpeedCaps(const std::vector<double> & caps) override;
   uav_nav_core::Setpoint update(
     uav_nav_core::Reference & ref, double s_stop, const Eigen::Vector3d & vehicle_position,
     double dt) override;
@@ -84,6 +85,7 @@ private:
   FollowerParams params_;
   std::shared_ptr<const uav_nav_core::ArcLengthPath> path_;
   SpeedProfile profile_;
+  std::vector<double> caps_;  // setSpeedCaps, for the current path
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr on_set_handle_;
   rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr post_set_handle_;
 };
