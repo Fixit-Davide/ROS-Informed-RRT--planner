@@ -126,10 +126,13 @@ $B/summarize.py /tmp/bench/main /tmp/bench/other    # one column per configurati
 - `bench.py`: per leg the result, sim time, distance flown, and the closest approach to the
   world's static obstacles and to its moving objects (where they are at that sim time, from
   `dynamic_field.json`); contacts (the drone's centre within 0.35 m of a surface: its arms and
-  propellers) and near misses (0.7 m) are counted as episodes.
-- `summarize.py`: tours completed, tour time (median and range), clearances, contacts, and the
-  stack's events per run (blocked paths, by moving objects, replans, recoveries, dodges,
-  safety-filter episodes, unseen-space slowdowns, crashed processes).
+  propellers) and near misses (0.7 m) are counted as episodes. Within 0.7 m of a moving object
+  it also checks `/dynamic_obstacles`: whether perception reported a box within 1 m of the
+  object's true centre (tracked), and how far off its position and speed were.
+- `summarize.py`: tours completed, tour time (median and range), clearances, contacts, the
+  share of close samples in which the object was tracked, and the stack's events per run
+  (blocked paths, by moving objects, replans, recoveries, dodges, safety-filter episodes,
+  unseen-space slowdowns, crashed processes).
 
 ### On a real drone
 

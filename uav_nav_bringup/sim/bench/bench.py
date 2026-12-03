@@ -14,6 +14,12 @@ reach about that far from its centre), a near miss one below NEAR (0.7 m). Only 
 airborne (0.8 m up) for obstacles; moving objects are visual only in the generated worlds, so a
 contact is measured, not crashed into.
 
+Perception at close encounters: while a moving object is within NEAR, every odometry sample
+checks the latest /dynamic_obstacles message (at most STALE old) for a box centred within
+MATCH of the object's true centre: the share of those samples it was reported (tracked), and
+how far off its reported position and speed were. Low tracking points at the perception,
+good tracking with contacts at the planning and control.
+
 Frames: Gazebo is ENU with the drone spawned at the origin; PX4's odometry is NED from where
 the x500's base_link spawned, 0.24 m above the ground; the stack's map frame is NWU
 (map x = ENU y, map y = -ENU x).
@@ -32,6 +38,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rosgraph_msgs.msg import Clock
+from uav_nav_msgs.msg import DynamicObstacleArray
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from sdf_parts import mover_position  # noqa: E402
@@ -39,6 +46,7 @@ from sdf_parts import mover_position  # noqa: E402
 CONTACT, NEAR = 0.35, 0.7
 SPAWN_Z = 0.24
 AIRBORNE = 0.8
+MATCH, STALE = 1.0, 0.5
 
 
 def statics_from_sdf(path):
@@ -94,6 +102,16 @@ def static_distance(p, s):
     return cylinder_distance(p, s['center'], s['radius'], s['height'])
 
 
+def mover_center(m, t):
+    """True centre of a mover's shape and its velocity (ENU, world) at sim time t."""
+    x, y, _ = mover_position(m, t)
+    x2, y2, _ = mover_position(m, t + 0.02)
+    shape = m['shape']
+    dz = 0.0 if shape['type'] == 'sphere' else (
+        shape['height'] if shape['type'] == 'cylinder' else shape['size'][2]) / 2
+    return (x, y, m['z'] + dz), ((x2 - x) / 0.02, (y2 - y) / 0.02)
+
+
 def mover_distance(p, m, t):
     x, y, yaw = mover_position(m, t)
     shape = m['shape']
@@ -129,15 +147,36 @@ class Bench(Node):
         self.create_subscription(VehicleOdometry, '/fmu/out/vehicle_odometry', self.odom,
                                  qos_profile_sensor_data)
         self.create_subscription(Clock, '/clock', self.clock, 10)
+        self.create_subscription(DynamicObstacleArray, '/dynamic_obstacles', self.obstacles, 10)
+        self.seen = None   # (sim time, [(centre ENU world, velocity ENU)]) of the last message
+        self.by_name = {m['name']: m for m in movers}
         self.t = None
         self.leg = None
         self.last = None
         self.trace = open(trace, 'w') if trace else None
         if self.trace:
-            self.trace.write('t,x,y,z,speed,mover_clear,mover,static_clear,static\n')
+            self.trace.write('t,x,y,z,speed,mover_clear,mover,static_clear,static,'
+                             'seen_pos_err,seen_vel_err\n')
 
     def clock(self, msg):
         self.t = msg.clock.sec + 1e-9 * msg.clock.nanosec
+
+    def obstacles(self, msg):
+        if self.t is None:
+            return
+        # map (NWU, from the spawned base_link) to Gazebo ENU
+        self.seen = (self.t, [((-o.position.y, o.position.x, o.position.z + SPAWN_Z),
+                               (-o.velocity.y, o.velocity.x)) for o in msg.obstacles])
+
+    def perceived(self, name):
+        """Error of the reported box of mover `name` now: (position [m], speed [m/s]) or None."""
+        if self.seen is None or self.t - self.seen[0] > STALE:
+            return None
+        c, v = mover_center(self.by_name[name], self.t)
+        best = min(self.seen[1], key=lambda o: math.dist(o[0], c), default=None)
+        if best is None or math.dist(best[0], c) > MATCH:
+            return None
+        return math.dist(best[0], c), math.hypot(best[1][0] - v[0], best[1][1] - v[1])
 
     def odom(self, msg):
         if self.leg is None or self.t is None:
@@ -162,9 +201,18 @@ class Bench(Node):
             L['mover_clear'], L['mover_near'], L['speed_then'] = mc, mn, speed
         for ep, v in ((L['_mc'], mc), (L['_mn'], mc), (L['_sc'], sc), (L['_sn'], sc)):
             ep.update(v)
+        err = None
+        if mc < NEAR:
+            err = self.perceived(mn)
+            L['_close'] += 1
+            if err is not None:
+                L['_tracked'] += 1
+                L['_pos_err'] += err[0]
+                L['_vel_err'] += err[1]
         if self.trace:
+            e = ('', '') if err is None else (f'{err[0]:.2f}', f'{err[1]:.2f}')
             self.trace.write(f'{self.t:.2f},{p[0]:.2f},{p[1]:.2f},{p[2]:.2f},{speed:.2f},'
-                             f'{mc:.2f},{mn},{sc:.2f},{sn}\n')
+                             f'{mc:.2f},{mn},{sc:.2f},{sn},{e[0]},{e[1]}\n')
 
     def fly(self, goal_enu, timeout):
         goal = NavigateToPose.Goal()
@@ -177,7 +225,8 @@ class Bench(Node):
         self.leg = {'distance_m': 0.0, 'vmax': 0.0, 'static_clear': 1e9, 'static_near': None,
                     'mover_clear': 1e9, 'mover_near': None, 'speed_then': None,
                     '_mc': Episodes(CONTACT), '_mn': Episodes(NEAR), '_sc': Episodes(CONTACT),
-                    '_sn': Episodes(NEAR)}
+                    '_sn': Episodes(NEAR), '_close': 0, '_tracked': 0, '_pos_err': 0.0,
+                    '_vel_err': 0.0}
         t0 = self.t
         f = self.nav.send_goal_async(goal)
         rclpy.spin_until_future_complete(self, f)
@@ -197,7 +246,10 @@ class Bench(Node):
                'speed_then': None if L['speed_then'] is None else round(L['speed_then'], 2),
                'static_clear_m': round(L['static_clear'], 2), 'static_near': L['static_near'],
                'mover_contacts': L['_mc'].count, 'mover_near_misses': L['_mn'].count,
-               'static_contacts': L['_sc'].count, 'static_near_misses': L['_sn'].count}
+               'static_contacts': L['_sc'].count, 'static_near_misses': L['_sn'].count,
+               'close_samples': L['_close'], 'close_tracked': L['_tracked'],
+               'close_pos_err_m': round(L['_pos_err'] / L['_tracked'], 2) if L['_tracked'] else None,
+               'close_vel_err_ms': round(L['_vel_err'] / L['_tracked'], 2) if L['_tracked'] else None}
         for _ in range(20):
             rclpy.spin_once(self, timeout_sec=0.05)
         return out
@@ -233,7 +285,8 @@ def main():
            'distance_m': round(sum(L['distance_m'] for L in legs), 1),
            'mover_clear_m': min(L['mover_clear_m'] for L in legs),
            'static_clear_m': min(L['static_clear_m'] for L in legs)}
-    for k in ('mover_contacts', 'mover_near_misses', 'static_contacts', 'static_near_misses'):
+    for k in ('mover_contacts', 'mover_near_misses', 'static_contacts', 'static_near_misses',
+              'close_samples', 'close_tracked'):
         run[k] = sum(L[k] for L in legs)
     print(json.dumps({'run': run}), flush=True)
     if node.trace:

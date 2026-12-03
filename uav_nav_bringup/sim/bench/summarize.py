@@ -27,6 +27,14 @@ def med(values, fmt='{:.1f}'):
     return f'{fmt.format(m)} [{fmt.format(min(values))}-{fmt.format(max(values))}]'
 
 
+def tracked(runs):
+    """Share of the samples within 0.7 m of a mover in which perception reported it."""
+    close = sum(r.get('close_samples', 0) for r in runs)
+    if not close:
+        return '-'
+    return f"{100 * sum(r.get('close_tracked', 0) for r in runs) / close:.0f} % of {close}"
+
+
 def column(d):
     rows, ok = load(d)
     runs = [r['run'] for r in ok]
@@ -38,12 +46,14 @@ def column(d):
         'tours completed': f'{len(full)}/{len(runs)}',
         'tour time [s]': med([r['time_s'] for r in full]),
         'distance [m]': med([r['distance_m'] for r in full]),
-        'closest mover [m]': med([r['mover_clear_m'] for r in runs], '{:.2f}'),
+        'closest mover [m]': med([r['mover_clear_m'] for r in runs if r['mover_clear_m'] < 1e8],
+                                 '{:.2f}'),
         'closest static [m]': med([r['static_clear_m'] for r in runs], '{:.2f}'),
         'mover contacts': sum(r['mover_contacts'] for r in runs),
         'mover near misses': sum(r['mover_near_misses'] for r in runs),
         'static contacts': sum(r['static_contacts'] for r in runs),
         'static near misses': sum(r['static_near_misses'] for r in runs),
+        'tracked when close': tracked(runs),
     }
     for k in ('blocks', 'blocks_by_moving', 'replans', 'recoveries', 'no_path', 'dodges',
               'filter_episodes', 'filter_infeasible', 'unseen_slowdowns'):
