@@ -2,8 +2,10 @@
 // rate_hz (hold, takeoff, hover, path following), serves the follow_path action and the
 // get_replan_start service, and checks the path ahead against the zero-copy map from the map
 // server, braking before a newly blocked section and reporting it in the action feedback.
-// Moving objects from the perception node (dynamic_obstacles.topic) count as blocks too, as
-// boxes swept along their velocity over dynamic_obstacles.prediction_time. One coming at the
+// Moving objects from the perception node (dynamic_obstacles.topic) count as blocks too where
+// they will be while the reference may get to each point of the path (dynamic_obstacles.timed:
+// uav_nav_core::MovingObjects, by the arc length from the reference), or as boxes swept along
+// their velocity over all of dynamic_obstacles.prediction_time (timed: false). One coming at the
 // vehicle itself (braking does not help then) moves it out of the way: the dodge.
 // How the reference moves along the path is up to the path follower plugin
 // (uav_nav_core::PathFollower, loaded with pluginlib from path_follower.plugin).
@@ -179,6 +181,8 @@ private:
   double odom_timeout_{0.5}, status_timeout_{3.0}, map_timeout_{3.0};  // [s] diagnostics
   std::string obstacles_topic_;  // dynamic_obstacles.topic (empty: off)
   double obstacles_timeout_{0.5}, prediction_time_{2.0}, obstacle_margin_{0.1};
+  bool timed_obstacles_{true};      // dynamic_obstacles.timed
+  uav_nav_core::Arrival arrival_;   // dynamic_obstacles.arrival.*
   bool dodge_enabled_{true};
   double dodge_ceiling_{0.0}, dodge_horizon_{1.5}, dodge_margin_{0.3};
   double dodge_climb_rate_{1.0}, dodge_descent_rate_{0.4}, dodge_hold_time_{1.0};

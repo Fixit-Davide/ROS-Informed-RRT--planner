@@ -112,11 +112,11 @@ static scan:
 
 - **map_server** clears each object's box and trail from the map (what was mapped of it
   before it was recognised).
-- **planner_server** and **controller_server** add each object to their collision world as
-  its box swept along its velocity over `dynamic_obstacles.prediction_time` (2 s), plus
-  `margin`, reaching down to the ground unless it is floating (above): the planner plans
-  around where it is going, the controller's path check brakes before it and the navigator
-  replans.
+- **planner_server** and **controller_server** add each object to their collision world:
+  its box plus `margin`, where it will be while the vehicle may be at each point (within
+  `dynamic_obstacles.prediction_time`, 2 s), reaching down to the ground unless it is
+  floating (above): the planner plans around where it is going, the controller's path check
+  brakes before it and the navigator replans.
 - **behavior_server** waits for them to leave (the `Wait` recovery).
 - **controller_server** also moves out of the way (aside, down or up) of one that comes at the vehicle itself
   (the [dodge](../uav_controller_server/README.md#avoiding-what-comes-at-the-vehicle)).

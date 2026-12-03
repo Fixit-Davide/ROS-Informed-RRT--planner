@@ -53,6 +53,10 @@ PlannerServer::PlannerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dynamic_obstacles.timeout", 0.5);
   declare_parameter<double>("dynamic_obstacles.prediction_time", 2.0);
   declare_parameter<double>("dynamic_obstacles.margin", 0.1);
+  declare_parameter<bool>("dynamic_obstacles.timed", true);
+  declare_parameter<double>("dynamic_obstacles.arrival.fast_speed", 1.5);
+  declare_parameter<double>("dynamic_obstacles.arrival.slow_speed", 0.75);
+  declare_parameter<double>("dynamic_obstacles.arrival.slack", 0.5);
   declare_parameter<bool>("use_global", true);
   declare_parameter<std::string>("global_planner.plugin", "uav_planners::AStarPlanner");
   declare_parameter<std::string>("local_planner.plugin", "uav_planners::OmplLocalPlanner");
@@ -103,6 +107,10 @@ PlannerServer::CallbackReturn PlannerServer::on_configure(const rclcpp_lifecycle
     obstacles_timeout_ = get_parameter("dynamic_obstacles.timeout").as_double();
     prediction_time_ = get_parameter("dynamic_obstacles.prediction_time").as_double();
     obstacle_margin_ = get_parameter("dynamic_obstacles.margin").as_double();
+    timed_obstacles_ = get_parameter("dynamic_obstacles.timed").as_bool();
+    arrival_.fast_speed = get_parameter("dynamic_obstacles.arrival.fast_speed").as_double();
+    arrival_.slow_speed = get_parameter("dynamic_obstacles.arrival.slow_speed").as_double();
+    arrival_.slack = get_parameter("dynamic_obstacles.arrival.slack").as_double();
     raise_on_detour_ = get_parameter("route.raise_on_detour").as_double();
     over_seen_fraction_ = get_parameter("route.over_seen_fraction").as_double();
     use_global_ = get_parameter("use_global").as_bool();
@@ -320,12 +328,20 @@ std::vector<Eigen::Vector3d> PlannerServer::reuseRoute(
   return out;
 }
 
-std::shared_ptr<const uav_nav_core::CollisionWorld> PlannerServer::world() const
+std::shared_ptr<const uav_nav_core::CollisionWorld> PlannerServer::world(
+  const Eigen::Vector3d & start) const
 {
   std::shared_ptr<const uav_nav_core::OccupancySnapshot> snap;
   {
     std::lock_guard<std::mutex> lk(world_mutex_);
     snap = last_snapshot_;
+  }
+  if (obstacles_sub_ && timed_obstacles_) {
+    auto w = std::make_shared<uav_nav_core::CollisionWorld>(snap, plan_box_);
+    w->setMoving(
+      obstacles_sub_->moving(
+        now(), obstacles_timeout_, prediction_time_, obstacle_margin_, arrival_, start));
+    return w;
   }
   auto boxes = obstacles_sub_ ?
     obstacles_sub_->boxes(now(), obstacles_timeout_, prediction_time_, obstacle_margin_) :
@@ -503,8 +519,8 @@ PlannerServer::Plan PlannerServer::plan(
   const std::function<bool()> & cancelled, double top)
 {
   Plan out;
-  const auto w = world();
-  out.obstacles = w->obstacles().size();
+  const auto w = world(start_in);
+  out.obstacles = w->obstacles().size() + w->moving().objects.size();
   if (!w->hasMap()) {
     RCLCPP_WARN(get_logger(), "Map is empty (no lidar scan yet): planning in free space");
   }
