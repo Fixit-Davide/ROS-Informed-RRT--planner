@@ -442,5 +442,6 @@ sim/models/x500_lidar_3d/     PX4 x500 + 16-channel 3D lidar + front depth camer
                               and x500_lidar_3d.urdf.xacro (sensor frames)
 sim/worlds/                   obstacle_course, recovery_course, mixed_field
 sim/make_mixed_field.py       generates mixed_field.sdf (and the movers' motion, --movers)
+sim/sdf_parts.py              the parts of the generated worlds; where each moving object is at a sim time
 sim/run_px4_sitl.sh           starts PX4 SITL with that model and those parameters
 ```
