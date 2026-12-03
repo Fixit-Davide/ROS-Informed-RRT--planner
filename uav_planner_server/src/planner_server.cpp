@@ -338,9 +338,16 @@ std::shared_ptr<const uav_nav_core::CollisionWorld> PlannerServer::world(
   }
   if (obstacles_sub_ && timed_obstacles_) {
     auto w = std::make_shared<uav_nav_core::CollisionWorld>(snap, plan_box_);
-    w->setMoving(
-      obstacles_sub_->moving(
-        now(), obstacles_timeout_, prediction_time_, obstacle_margin_, arrival_, start));
+    auto moving = obstacles_sub_->moving(
+      now(), obstacles_timeout_, prediction_time_, obstacle_margin_, arrival_, start);
+    if (const size_t n = moving.dropCovering(start, plan_box_)) {
+      // No way out of an object the vehicle starts in: every plan would fail at once. The
+      // controller's dodge and safety filter keep clear of it; the plan goes round the rest.
+      RCLCPP_INFO(
+        get_logger(), "Starting inside %zu moving object%s: left out of this plan", n,
+        n > 1 ? "s" : "");
+    }
+    w->setMoving(std::move(moving));
     return w;
   }
   auto boxes = obstacles_sub_ ?

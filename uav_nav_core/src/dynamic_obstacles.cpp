@@ -58,6 +58,27 @@ std::vector<Eigen::AlignedBox3d> MovingObjects::boxesAt(double d) const
   return sweptBoxes(objects, age + from, end - from, margin, ground_z);
 }
 
+size_t MovingObjects::dropCovering(const Eigen::Vector3d & p, const Eigen::Vector3d & box_size)
+{
+  const Eigen::AlignedBox3d vehicle(p - 0.5 * box_size, p + 0.5 * box_size);
+  const size_t before = objects.size();
+  MovingObjects one = *this;
+  std::vector<DynamicObstacle> kept;
+  kept.reserve(objects.size());
+  for (const auto & o : objects) {
+    one.objects = {o};
+    bool covers = false;
+    for (const auto & b : one.boxesAt(0.0)) {
+      // Overlapping, not only touching.
+      covers = covers || ((b.min().array() < vehicle.max().array()).all() &&
+        (vehicle.min().array() < b.max().array()).all());
+    }
+    if (!covers) {kept.push_back(o);}
+  }
+  objects = std::move(kept);
+  return before - objects.size();
+}
+
 DynamicObstacleSubscription::DynamicObstacleSubscription(
   rclcpp_lifecycle::LifecycleNode & node, const std::string & topic)
 : topic_(topic)

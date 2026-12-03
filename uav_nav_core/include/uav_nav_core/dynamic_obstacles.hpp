@@ -77,6 +77,11 @@ struct MovingObjects
   bool empty() const {return objects.empty();}
   // The boxes for a point `d` metres along the way (empty when it is out of the horizon).
   std::vector<Eigen::AlignedBox3d> boxesAt(double d) const;
+  // Leaves out the objects whose boxes at the start (d = 0: while the vehicle is still
+  // there) overlap the vehicle's box of `box_size` centred at `p`. No way leads out of an
+  // object the vehicle starts in, so a plan around it fails at once (no route at all); the
+  // controller's dodge and safety filter keep clear of it. Returns how many were left out.
+  size_t dropCovering(const Eigen::Vector3d & p, const Eigen::Vector3d & box_size);
 };
 
 // The latest DynamicObstacleArray of a topic, readable from any thread.
