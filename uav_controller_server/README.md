@@ -113,6 +113,23 @@ ball's side as the ball arrived. Measured as the gap between the drone's 0.9 x 0
 box and the ball, 4 of 6 runs came within 0.13 m. Others came back down onto the ball once
 it was below the lidar's view.
 
+**Safety filter.** On top of the follower and the dodge, every tick
+(`safety_filter`, a control barrier function): for each moving object whose box, grown by
+the vehicle's half size and `margin` (0.2 m), is within `range` (3 m), h is the vehicle
+centre's signed distance to that box and n its direction. The velocity sent is changed as
+little as possible so that n · (v − u) ≥ −`alpha` · h, u being the object's velocity: the
+distance may shrink at most at `alpha` (1/s) times itself, so it never reaches zero (with
+an ideal velocity tracker). The map's nearest voxels count as still boxes, so that backing
+away from an object does not run the vehicle into a wall. The constrained velocity (a few
+half-spaces and the `max_speed` box) is found exactly by Hildreth's dual coordinate ascent,
+in microseconds. What the filter changes moves the position sent too, like the dodge's
+offset; once nothing is in the way it goes back to the path at `return_rate` (0.5 / s) per
+metre off it, through the filter as well. Where the dodge chooses among fixed moves after a
+threat, the filter acts continuously, from the first moment something within range
+approaches, and only by as much as needed; trapped between an object and a wall it does the
+best it can and reports it. The warning reads "Safety filter: moving object N m away,
+velocity changed by M m/s".
+
 **Stepping out of the way.** An object too large to be tracked as moving (a turning bar, a
 sliding door) is only in the map, and the path check looks ahead. While hovering, the
 controller checks its hold point with the robot box grown by `escape.trigger_margin`
