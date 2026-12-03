@@ -132,6 +132,10 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   declare_parameter<double>("dynamic_obstacles.timeout", 0.5);
   declare_parameter<double>("dynamic_obstacles.prediction_time", 2.0);
   declare_parameter<double>("dynamic_obstacles.margin", 0.1);
+  declare_parameter<bool>("dynamic_obstacles.timed", true);
+  declare_parameter<double>("dynamic_obstacles.arrival.fast_speed", 1.5);
+  declare_parameter<double>("dynamic_obstacles.arrival.slow_speed", 0.75);
+  declare_parameter<double>("dynamic_obstacles.arrival.slack", 0.5);
   declare_parameter<double>("bounds.ceiling", 0.0);  // highest a dodge may go (0: no dodge)
   declare_parameter<bool>("dodge.enabled", true);
   declare_parameter<double>("dodge.horizon", 1.5);
@@ -225,6 +229,10 @@ ControllerServer::CallbackReturn ControllerServer::on_configure(const rclcpp_lif
   obstacles_timeout_ = get_parameter("dynamic_obstacles.timeout").as_double();
   prediction_time_ = get_parameter("dynamic_obstacles.prediction_time").as_double();
   obstacle_margin_ = get_parameter("dynamic_obstacles.margin").as_double();
+  timed_obstacles_ = get_parameter("dynamic_obstacles.timed").as_bool();
+  arrival_.fast_speed = get_parameter("dynamic_obstacles.arrival.fast_speed").as_double();
+  arrival_.slow_speed = get_parameter("dynamic_obstacles.arrival.slow_speed").as_double();
+  arrival_.slack = get_parameter("dynamic_obstacles.arrival.slack").as_double();
   dodge_ceiling_ = get_parameter("bounds.ceiling").as_double();
   dodge_enabled_ = get_parameter("dodge.enabled").as_bool() && dodge_ceiling_ > 0.0;
   dodge_horizon_ = get_parameter("dodge.horizon").as_double();
@@ -754,13 +762,28 @@ void ControllerServer::blockCheck()
   if (state_ != State::FOLLOW_PATH || !following() || !goal_ || blocked_ || stop_and_hover_) {
     return;
   }
-  // The map plus the moving objects where they will be over the prediction horizon.
-  auto boxes = obstacles_sub_ ?
-    obstacles_sub_->boxes(now(), obstacles_timeout_, prediction_time_, obstacle_margin_) :
-    std::vector<Eigen::AlignedBox3d>{};
-  if (!map_ && boxes.empty()) {return;}
-  const uav_nav_core::CollisionWorld static_world(map_, robot_size_);
-  const uav_nav_core::CollisionWorld world(map_, robot_size_, std::move(boxes));
+  // The map plus the moving objects: where they will be while the reference may get to each
+  // point (timed), or swept over the whole prediction horizon.
+  std::vector<Eigen::AlignedBox3d> boxes;
+  uav_nav_core::MovingObjects moving;
+  if (obstacles_sub_ && timed_obstacles_) {
+    moving = obstacles_sub_->moving(
+      now(), obstacles_timeout_, prediction_time_, obstacle_margin_, arrival_);
+  } else if (obstacles_sub_) {
+    boxes = obstacles_sub_->boxes(now(), obstacles_timeout_, prediction_time_, obstacle_margin_);
+  }
+  if (!map_ && boxes.empty() && moving.empty()) {return;}
+  uav_nav_core::CollisionWorld world(map_, robot_size_, std::move(boxes));
+  world.setMoving(std::move(moving));
+  // While a dodge has the vehicle off the path, the moving objects are checked where it is:
+  // the dodge keeps it clear of them there, and the path itself may run through one (the
+  // ball it dodged under) without the vehicle being in its way.
+  const Eigen::Vector3d off = dodge_offset_;
+  const auto free_at = [&](double s) {
+      const Eigen::Vector3d p = path_->position(s);
+      if (off.norm() < 0.05) {return world.isFreeAt(p, s - ref_.s);}
+      return world.isStaticFree(p) && world.isFreeAt(p + off, s - ref_.s);
+    };
   // Sample the rest of the path from the reference. Right after a replan next to a wall the
   // reference can lie inside the inflated robot box while the path leads out of it: up to
   // stop_margin of such leading in-collision path is tolerated. A block is a collision after
@@ -769,7 +792,7 @@ void ControllerServer::blockCheck()
   std::optional<double> s_block;
   bool seen_free = false;
   for (double s = ref_.s; s <= path_->length() + 1e-9; s += step) {
-    if (world.isFree(path_->position(s))) {
+    if (free_at(s)) {
       seen_free = true;
     } else if (seen_free || s - ref_.s > stop_margin_) {
       s_block = seen_free ? s : ref_.s;
@@ -781,7 +804,7 @@ void ControllerServer::blockCheck()
     brake_s_ = brake_s_ ? std::min(*brake_s_, brake) : brake;
     blocked_ = true;
     blocked_s_ = *s_block;
-    const bool by_moving = static_world.isFree(path_->position(*s_block));
+    const bool by_moving = world.isStaticFree(path_->position(*s_block));
     blocks_by_moving_objects_ += by_moving;
     RCLCPP_WARN(
       get_logger(), "Path blocked %.1f m ahead%s: braking, replan needed",

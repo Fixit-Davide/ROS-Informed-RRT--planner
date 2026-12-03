@@ -16,16 +16,42 @@ CollisionWorld::CollisionWorld(
 {
 }
 
+CollisionWorld CollisionWorld::withBoxSize(const Eigen::Vector3d & box_size) const
+{
+  CollisionWorld w(map_, box_size, obstacles_, overhang_reach_);
+  w.moving_ = moving_;
+  return w;
+}
+
+bool CollisionWorld::overlaps(
+  const Eigen::Vector3d & p, const std::vector<Eigen::AlignedBox3d> & boxes) const
+{
+  for (const auto & o : boxes) {
+    // Strict overlap: touching faces are free, as for voxels.
+    if (((p + half_).array() > o.min().array()).all() && ((p - half_).array() < o.max().array()).all()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CollisionWorld::isFree(const Eigen::Vector3d & p) const
+{
+  return isFreeAt(p, moving_.empty() || !p.allFinite() ? 0.0 : (p - moving_.origin).norm());
+}
+
+bool CollisionWorld::isFreeAt(const Eigen::Vector3d & p, double travelled) const
+{
+  if (!p.allFinite()) {return false;}
+  if (!moving_.empty() && overlaps(p, moving_.boxesAt(travelled))) {return false;}
+  return isStaticFree(p);
+}
+
+bool CollisionWorld::isStaticFree(const Eigen::Vector3d & p) const
 {
   // A NaN position would turn into an INT_MIN..INT_MAX voxel loop; FCL just said "free".
   if (!p.allFinite()) {return false;}
-  for (const auto & o : obstacles_) {
-    // Strict overlap: touching faces are free, as for voxels.
-    if (((p + half_).array() > o.min().array()).all() && ((p - half_).array() < o.max().array()).all()) {
-      return false;
-    }
-  }
+  if (overlaps(p, obstacles_)) {return false;}
   if (!map_ || map_->size() == 0) {return true;}
   Bonxai::CoordT c_lo, c_hi;
   if (!voxelRange(p, c_lo, c_hi)) {return false;}
@@ -236,13 +262,18 @@ double CollisionWorld::clearance(const Eigen::Vector3d & p) const
 {
   if (!p.allFinite()) {return 0.0;}
   double best_obstacle2 = std::numeric_limits<double>::max();
-  for (const auto & o : obstacles_) {
+  auto boxes = obstacles_;
+  if (!moving_.empty()) {
+    const auto m = moving_.boxesAt((p - moving_.origin).norm());
+    boxes.insert(boxes.end(), m.begin(), m.end());
+  }
+  for (const auto & o : boxes) {
     const Eigen::Vector3d gap = (o.min() - (p + half_)).cwiseMax((p - half_) - o.max())
       .cwiseMax(Eigen::Vector3d::Zero());
     best_obstacle2 = std::min(best_obstacle2, gap.squaredNorm());
   }
   if (!map_ || map_->size() == 0) {
-    return obstacles_.empty() ? std::numeric_limits<double>::max() : std::sqrt(best_obstacle2);
+    return boxes.empty() ? std::numeric_limits<double>::max() : std::sqrt(best_obstacle2);
   }
   // Box-to-voxel distance, with the voxel as a cube of edge `res` around its centre.
   const Eigen::Vector3d reach = half_ + Eigen::Vector3d::Constant(0.5 * map_->resolution());

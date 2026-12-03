@@ -260,8 +260,8 @@ std::vector<Eigen::Vector3d> OmplLocalPlanner::plan(
     // instead of 32). Where no cut is that clear the tree's own path stays. Not with the
     // clearance objective, whose detours away from obstacles are wanted.
     constexpr double kShortcutSpacing = 0.5;  // [m]
-    const uav_nav_core::CollisionWorld clear(
-      w->map(), w->boxSize() + Eigen::Vector3d::Constant(2.0 * shortcut_clearance_), w->obstacles());
+    const auto clear =
+      w->withBoxSize(w->boxSize() + Eigen::Vector3d::Constant(2.0 * shortcut_clearance_));
     out = uav_nav_core::shortcut(clear, uav_nav_core::densify(out, kShortcutSpacing), check_resolution_);
   }
   RCLCPP_INFO(

@@ -19,6 +19,7 @@
 #include <Eigen/Geometry>
 
 #include "uav_nav_core/arc_length_path.hpp"
+#include "uav_nav_core/dynamic_obstacles.hpp"
 #include "uav_nav_core/occupancy_map.hpp"
 
 namespace uav_nav_core
@@ -37,12 +38,28 @@ public:
 
   static constexpr double kOverhangReach = 2.0;  // [m]
 
-  bool hasMap() const {return (map_ && map_->size() > 0) || !obstacles_.empty();}
+  // Moving objects checked in time (MovingObjects): a position is checked against the boxes
+  // they sweep while the vehicle may be there, |p - moving.origin| along its way.
+  void setMoving(MovingObjects moving) {moving_ = std::move(moving);}
+  const MovingObjects & moving() const {return moving_;}
+  // The same world for a box of another size.
+  CollisionWorld withBoxSize(const Eigen::Vector3d & box_size) const;
+
+  bool hasMap() const
+  {
+    return (map_ && map_->size() > 0) || !obstacles_.empty() || !moving_.empty();
+  }
   const std::shared_ptr<const OccupancySnapshot> & map() const {return map_;}
   const std::vector<Eigen::AlignedBox3d> & obstacles() const {return obstacles_;}
   // True if the box centred at `p` overlaps no occupied voxel, no obstacle box (touching
-  // faces do not count) and no unseen space under an obstacle (see above).
+  // faces do not count), no moving object while the vehicle may be there, and no unseen
+  // space under an obstacle (see above).
   bool isFree(const Eigen::Vector3d & p) const;
+  // isFree for a point the vehicle reaches after flying `travelled` metres (the controller
+  // knows it along its path; isFree takes the straight distance from moving().origin).
+  bool isFreeAt(const Eigen::Vector3d & p, double travelled) const;
+  // Free of the occupancy map and the fixed obstacle boxes only (not of moving objects).
+  bool isStaticFree(const Eigen::Vector3d & p) const;
   // isFree, and every voxel the box covers has been seen by the lidar (false when the map
   // has no seen layer).
   bool isKnownFree(const Eigen::Vector3d & p) const;
@@ -67,9 +84,13 @@ private:
   // overhang_reach, with only unseen voxels from the box's top layer up to it.
   bool underUnseenOverhang(const Bonxai::CoordT & lo, const Bonxai::CoordT & hi) const;
 
+  // The box centred at `p` overlaps one of `boxes` (touching faces do not count).
+  bool overlaps(const Eigen::Vector3d & p, const std::vector<Eigen::AlignedBox3d> & boxes) const;
+
   std::shared_ptr<const OccupancySnapshot> map_;
   Eigen::Vector3d half_;
   std::vector<Eigen::AlignedBox3d> obstacles_;
+  MovingObjects moving_;
   double overhang_reach_;
 };
 

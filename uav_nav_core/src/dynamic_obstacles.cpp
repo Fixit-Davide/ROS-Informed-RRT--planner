@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace uav_nav_core
 {
@@ -40,6 +41,23 @@ std::vector<Eigen::AlignedBox3d> sweptBoxes(
   return out;
 }
 
+std::pair<double, double> Arrival::window(double d) const
+{
+  d = std::max(d, 0.0);
+  const double earliest = fast_speed > 0.0 ? d / fast_speed : 0.0;
+  const double latest = slow_speed > 0.0 ? d / slow_speed : std::numeric_limits<double>::infinity();
+  return {std::max(0.0, earliest - slack), std::max(earliest, latest) + slack};
+}
+
+std::vector<Eigen::AlignedBox3d> MovingObjects::boxesAt(double d) const
+{
+  if (objects.empty()) {return {};}
+  const auto [from, to] = arrival.window(d);
+  const double end = std::min(to, horizon);
+  if (from > end) {return {};}
+  return sweptBoxes(objects, age + from, end - from, margin, ground_z);
+}
+
 DynamicObstacleSubscription::DynamicObstacleSubscription(
   rclcpp_lifecycle::LifecycleNode & node, const std::string & topic)
 : topic_(topic)
@@ -74,6 +92,20 @@ std::vector<Eigen::AlignedBox3d> DynamicObstacleSubscription::boxes(
   double age = 0.0;
   const auto obstacles = latest(now, timeout, &age);
   return sweptBoxes(obstacles, age, horizon, margin, ground_z_);
+}
+
+MovingObjects DynamicObstacleSubscription::moving(
+  const rclcpp::Time & now, double timeout, double horizon, double margin,
+  const Arrival & arrival, const Eigen::Vector3d & origin) const
+{
+  MovingObjects m;
+  m.objects = latest(now, timeout, &m.age);
+  m.arrival = arrival;
+  m.horizon = horizon;
+  m.margin = margin;
+  m.ground_z = ground_z_;
+  m.origin = origin;
+  return m;
 }
 
 size_t DynamicObstacleSubscription::received() const
