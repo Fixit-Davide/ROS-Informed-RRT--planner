@@ -28,6 +28,7 @@ import argparse
 import json
 import math
 import sys
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -277,6 +278,7 @@ def main():
     while node.t is None:
         rclpy.spin_once(node, timeout_sec=0.1)
     legs = []
+    wall0, sim0 = time.monotonic(), node.t
     for g in tour:
         legs.append(node.fly(g, a.leg_timeout))
         print(json.dumps(legs[-1]), flush=True)
@@ -284,7 +286,11 @@ def main():
            'time_s': round(sum(L['time_s'] for L in legs), 1),
            'distance_m': round(sum(L['distance_m'] for L in legs), 1),
            'mover_clear_m': min(L['mover_clear_m'] for L in legs),
-           'static_clear_m': min(L['static_clear_m'] for L in legs)}
+           'static_clear_m': min(L['static_clear_m'] for L in legs),
+           # Simulated seconds per wall-clock second over the tour: below 1 when the machine
+           # could not keep up (too many runs at once, say), which the stack then sees as
+           # more time to compute in.
+           'rtf': round((node.t - sim0) / max(time.monotonic() - wall0, 1e-6), 2)}
     for k in ('mover_contacts', 'mover_near_misses', 'static_contacts', 'static_near_misses',
               'close_samples', 'close_tracked'):
         run[k] = sum(L[k] for L in legs)
