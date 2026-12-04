@@ -1,0 +1,33 @@
+# Pass thresholds for compare.py: what a candidate (a PR) may not do worse than the baseline
+# (main), over the whole suite.
+#
+# A check fails only when the candidate is worse by more than the run-to-run spread explains
+# (one-sided p < alpha) and, for tour time, by more than max_slowdown as well. With ~20 runs a
+# side, alpha 0.1 still lets a real but small regression through now and then; a larger suite
+# (more runs per world in suite.txt) catches smaller ones.
+alpha: 0.1
+
+# Failed tours: runs that missed a goal or whose stack died (Fisher's exact test on runs, not
+# legs: a run that goes wrong misses all its remaining legs at once).
+failed_tours: {}
+
+# Contacts (drone centre within 0.35 m of an obstacle's surface), moving and static, per run
+# (the means, a permutation test: a run that goes wrong can pile up a dozen).
+contacts: {}
+
+# Tour time of completed tours, each divided by the baseline's median for its world (so the
+# worlds pool), compared as medians (a permutation test) and allowed max_slowdown more.
+tour_time:
+  max_slowdown: 0.10
+
+# Runs in which a stack process died (not at shutdown): any more than the baseline fails.
+crashes: {}
+
+# Runs slower than this share of real time (bench.py's rtf) are warned about: the stack then
+# had more time to compute than on a vehicle (too many runs at once: run_suite.sh BENCH_SLOTS).
+min_rtf: 0.9
+
+# Targets the stack does not have to meet yet: reported for both sides, never failing.
+targets:
+  goal_rate: 0.98
+  contacts_per_run: 0.1
