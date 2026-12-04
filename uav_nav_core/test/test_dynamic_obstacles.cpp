@@ -110,3 +110,26 @@ TEST(MovingObjects, BeyondTheHorizonNothingIsPredicted)
   // The world for a larger box keeps them.
   EXPECT_FALSE(w.withBoxSize({1.5, 1.5, 1.5}).isFreeAt({9.0, 0.0, 1.2}, 2.0));
 }
+
+TEST(MovingObjects, ObjectsTheVehicleStartsInAreLeftOut)
+{
+  // A ball crossing 0.6 m beside the start, and one 5 m ahead coming at the vehicle.
+  auto m = moving({ball({0.0, 0.6, 1.2}, {0.0, -1.5, 0.0}), ball({5.0, 0.0, 1.2}, {-1.5, 0.0, 0.0})});
+  m.origin = {0.0, 0.0, 1.2};
+  {
+    // With both, the start is not free: no way out of it.
+    uav_nav_core::CollisionWorld w(nullptr, kBox);
+    w.setMoving(m);
+    EXPECT_FALSE(w.isFree({0.0, 0.0, 1.2}));
+  }
+  EXPECT_EQ(m.dropCovering({0.0, 0.0, 1.2}, kBox), 1u);
+  ASSERT_EQ(m.objects.size(), 1u);
+  EXPECT_NEAR(m.objects[0].position.x(), 5.0, 1e-9);
+  uav_nav_core::CollisionWorld w(nullptr, kBox);
+  w.setMoving(m);
+  EXPECT_TRUE(w.isFree({0.0, 0.0, 1.2}));
+  // The other one still blocks where they meet.
+  EXPECT_FALSE(w.isFree({2.5, 0.0, 1.2}));
+  // Nothing at the start: nothing left out.
+  EXPECT_EQ(m.dropCovering({0.0, 0.0, 1.2}, kBox), 0u);
+}

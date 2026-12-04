@@ -64,7 +64,10 @@ it off.
 may be at a point (from the point's distance to the start; see
 [uav_nav_core](../uav_nav_core/README.md)), so routes and paths go around where they are
 heading, not around every place they pass in the next 2 s; a request logs "Planning around
-N moving objects".
+N moving objects". An object whose box the vehicle is already in at the start (one that
+came up to it) is left out of that plan, since every route would start blocked ("No
+route"); the safety filter and the dodge deal with it. Logged as "Starting inside N moving
+object(s)".
 
 **Common to both levels:**
 
