@@ -1,0 +1,12 @@
+# The benchmark suite (run_suite.sh): one world per line, the runs it gets, and bench.py's
+# arguments for it.
+# - dynamic_compact_1..4: four seeds of the compact dynamic field (make_dynamic_field.py
+#   --seed N --corner 9 --name dynamic_compact_N), so a change is not tuned to one layout.
+#   As many moving objects in the way as on the 36 m dynamic_field, on an 80 m tour (124 m).
+# - obstacle_course: static mazes, walls and unseen space.
+# 26 runs; about 35 min with 3 slots (run_suite.sh), 100 min one at a time.
+dynamic_compact_1  5
+dynamic_compact_2  5
+dynamic_compact_3  5
+dynamic_compact_4  5
+obstacle_course    6  --goals 8,13,2.24 0,0,2.24 0,-17,2.24 0,0,2.24
