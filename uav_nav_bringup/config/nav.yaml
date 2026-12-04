@@ -232,7 +232,8 @@ planner_server:
       descent_weight: 0.2
       # Moves into space the sensors have not seen cost up to (1 + this) times as much:
       # routes keep to mapped space when the detour is short. 0: unseen space is like seen.
-      unseen_weight: 1.0
+      # 3.0 rather than the planner's 1.0: benchmarked better on both test worlds (sim/bench).
+      unseen_weight: 3.0
       # Moves into nodes whose planning box clears the nearest obstacle by c < distance cost
       # up to (1 + weight * (1 - c / distance)^2) times as much, and a shortcut passes no
       # closer than the route it replaces: routes keep off walls and pillars where there is
