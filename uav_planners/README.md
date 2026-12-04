@@ -48,7 +48,9 @@ plugin.
   admissible. Shortcuts are then taken only when their cost, sampled every lattice step
   along them, is not higher than the chain they replace. In the unit test, with only a
   detour seen, the route takes the detour with weight 3 and goes straight with 0. A map
-  without a seen layer changes nothing; 0 turns it off.
+  without a seen layer changes nothing; 0 turns it off. `uav_nav_bringup/config/nav.yaml`
+  sets 3.0: on the obstacle course it stopped the drone from circling the maze through
+  unseen space (6/6 tours, against 5/6 with 1.0).
 - **Keeping off obstacles** (`clearance_weight` 2.0, `clearance_distance` 1 m): by length
   alone a route grazes every wall and pillar it passes, and each voxel newly mapped on that
   face blocks it again. A move into a node whose planning box clears the nearest obstacle by
