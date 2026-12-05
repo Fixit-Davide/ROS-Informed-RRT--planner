@@ -114,7 +114,7 @@ how close the drone came to them.
 spread (the same setup has varied by 30 % in tour time).
 
 **A pull request against main** (the gate; source `uav_nav_sitl_tools/env.sh` or the like
-first and run it under nohup: about 35 min per commit, each run starts its own Zenoh router):
+first and run it under nohup: about 40 min per commit, each run starts its own Zenoh router):
 
 ```bash
 B=uav_nav_bringup/sim/bench
@@ -132,10 +132,12 @@ $B/compare.py BASE_OUT CANDIDATE_OUT    # two suites' results: tables, checks, P
   (default 3). It resumes: running it again finishes an interrupted suite, and a larger count
   in `suite.txt` tops it up. A run the simulation broke is flown again (see below).
 - `bench_ref.sh REF`: builds REF in its own worktree under `~/.cache/uav_nav_bench`
-  (`BENCH_HOME`) with your colcon defaults, once per commit, and runs the suite with REF's
+  (`BENCH_HOME`), once per commit, optimized (`BENCH_BUILD_TYPE`, default `RelWithDebInfo`:
+  colcon defaults are not read there, and without a build type the stack ran unoptimized,
+  A* taking 2.5-6 s per route instead of 70-120 ms), and runs the suite with REF's
   `nav.yaml`. The worlds and these scripts are the current ones, so both sides of a
-  comparison fly the same suite. Results are kept per commit: main's serve every PR until
-  main moves.
+  comparison fly the same suite. Results are kept per commit and build type: main's serve
+  every PR until main moves.
 - `compare.py BASE CANDIDATE`: fails the candidate (exit 1) when, over the whole suite, it
   has more failed tours (a goal missed, or the stack died), more contacts per run, tours more
   than 10 % slower, or more runs with a crashed process, and the difference is larger than
@@ -154,7 +156,7 @@ $B/compare.py BASE_OUT CANDIDATE_OUT    # two suites' results: tables, checks, P
   GitHub (the repository has no runner that can fly PX4 and Gazebo); run `--open` on a
   machine that can, by hand or from a timer.
 
-**How a suite fits in 35 minutes** (100 min one run at a time, about 2 h with the old tours):
+**How a suite fits in 40 minutes** (about 2 h one run at a time):
 
 - *Runs in parallel.* `run_one.sh SLOT ...` flies one run in a slot of its own: its own Gazebo
   (`GZ_PARTITION`), PX4 instance (`-i SLOT`: ports and rootfs), ROS domain for the stack and
@@ -162,12 +164,14 @@ $B/compare.py BASE_OUT CANDIDATE_OUT    # two suites' results: tables, checks, P
   at it with `PX4_ZENOH_LOCATOR`, and its rootfs gets its usual locator back afterwards). One
   router for all slots broke a run's sessions now and then when another slot started or
   stopped. Each run's processes carry `UAV_BENCH_SLOT` in their environment and are stopped
-  by it, so a slot never stops another one (or a simulation you run by hand). One run takes
-  about 5 of this machine's 24 cores; with 3 slots the simulation still runs at 0.95 of real
-  time or more, which each run records (`rtf`) with the map server's time per scan
-  (`map_insert_ms`: 270 ms with 3 slots, 205 ms alone). The suite of main with 3 slots
-  against the same suite one run at a time passed every check (every p above 0.1). Both sides
-  of a comparison run with the same slots.
+  by it, so a slot never stops another one (or a simulation you run by hand). With 3 slots
+  on this machine's 24 cores the simulation runs at 0.97 of real time or more, which each run
+  records (`rtf`) with the map server's time per scan (`map_insert_ms`, 10-16 ms with 3
+  slots). The suite of main with 3 slots against the same suite one run at a time passed
+  every check (every p above 0.1), with an unoptimized build that needed several times the
+  CPU. Both sides of a comparison run with the same slots. Never run `ros2` commands against
+  a slot while it flies: a session joining or leaving its router breaks the run's sessions
+  the same way.
 - *Runs the simulation broke are flown again.* A Zenoh session error in a run's logs
   (`Received Data for unknown expr_id`: the stack lost PX4) is not a result of the stack:
   `run_one.sh` records it in `OUT/<world>/infra.jsonl` with its logs (`infra_*`) and
