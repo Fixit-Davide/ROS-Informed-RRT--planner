@@ -10,7 +10,7 @@
 # bench_ref.sh (cached per commit: the base's runs serve every PR until it moves), then
 # compare.py writes $BENCH_HOME/reports/pr<N>-<head>.md. Exits 1 when the gate fails.
 # Needs gh logged in to the repository, and what bench_ref.sh needs. One suite is about
-# 35 min with 3 slots, so a new PR on an unchanged base takes about that; run it under nohup.
+# 40 min with 3 slots, so a new PR on an unchanged base takes about that; run it under nohup.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(git -C "$HERE" rev-parse --show-toplevel)
